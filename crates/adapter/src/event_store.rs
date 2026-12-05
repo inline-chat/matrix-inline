@@ -10,7 +10,7 @@ use std::{
 use inline_client::{ClientEvent, EventReliability};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::protocol::SidecarEventEnvelope;
+use crate::protocol::{PROTOCOL_VERSION, SidecarEventEnvelope};
 
 const DEFAULT_NAMESPACE: &str = "default";
 const MAX_RETAINED_EVENTS_PER_NAMESPACE: u64 = 10_000;
@@ -373,6 +373,9 @@ impl AdapterEventStore {
             if envelope.generation.is_empty() {
                 envelope.generation.clone_from(&generation);
             }
+            // Events stored by an older adapter replay under the current
+            // version: protocol changes only add optional fields.
+            envelope.protocol_version = PROTOCOL_VERSION;
         }
         if !replay.is_empty() {
             log::debug!(
@@ -627,6 +630,30 @@ mod tests {
         assert_eq!(store.replay("team", 1).unwrap(), vec![second]);
         store.acknowledge("team", 2).unwrap();
         assert!(store.replay("team", 2).unwrap().is_empty());
+    }
+
+    #[test]
+    fn events_stored_by_an_older_adapter_replay_under_the_current_protocol() {
+        let store = AdapterEventStore::open_in_memory("team").unwrap();
+        store
+            .append(ClientEvent::ChatUpserted {
+                chat_id: InlineId::new(7),
+            })
+            .unwrap();
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE sidecar_events
+                 SET payload_json = json_set(payload_json, '$.protocol_version', 5)",
+                [],
+            )
+            .unwrap();
+
+        let replay = store.replay("team", 0).unwrap();
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].protocol_version, PROTOCOL_VERSION);
     }
 
     #[test]

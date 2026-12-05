@@ -59,6 +59,7 @@ type Config struct {
 
 	DMOnly                bool   `yaml:"dm_only" json:"dm_only"`
 	MuteChannelsByDefault bool   `yaml:"mute_channels_by_default" json:"mute_channels_by_default"`
+	ArchiveToLowPriority  bool   `yaml:"archive_to_low_priority" json:"archive_to_low_priority"`
 	DisplaynameTemplate   string `yaml:"displayname_template" json:"displayname_template"`
 	ChatNameTemplate      string `yaml:"chat_name_template" json:"chat_name_template"`
 	WorkspaceNameTemplate string `yaml:"workspace_name_template" json:"workspace_name_template"`
@@ -67,6 +68,7 @@ type Config struct {
 type UserLoginMetadata struct {
 	AccountID              string                          `json:"account_id"`
 	RemoteName             string                          `json:"remote_name,omitempty"`
+	ProfileAvatarID        string                          `json:"profile_avatar_id,omitempty"`
 	SidecarURL             string                          `json:"sidecar_url,omitempty"`
 	StoreNamespace         string                          `json:"store_namespace,omitempty"`
 	LastSidecarSequence    uint64                          `json:"last_sidecar_sequence,omitempty"`
@@ -89,6 +91,8 @@ type MessageMetadata struct {
 	// MatrixSentTextDigest identifies the text last sent to Inline from Matrix
 	// for this message. Inline's copy of that text is not an edit.
 	MatrixSentTextDigest string `json:"matrix_sent_text_digest,omitempty"`
+	// PreviewDigest names the link previews the message was bridged with.
+	PreviewDigest string `json:"preview_digest,omitempty"`
 }
 
 type PortalMetadata struct {
@@ -217,6 +221,11 @@ dm_only: false
 # Start new workspace channel rooms muted. Applied once, when the room is made,
 # so unmuting in Matrix sticks. Chats muted in Inline always start muted.
 mute_channels_by_default: false
+# Pinned Inline chats are Favourites in Matrix, both ways. Low priority in Matrix
+# archives the chat in Inline. Turn this on to also put chats archived in Inline
+# under Low priority. Tags are set when the room is made and when the chat is
+# pinned or archived; later Matrix changes stay.
+archive_to_low_priority: false
 # Go templates for names. {{.Name}} is the bridge's built-in name.
 # People: .Name, .DisplayName, .FirstName, .LastName, .Username, .ID, .IsBot
 # e.g. "{{.Name}}{{if .IsBot}} (bot){{end}}"
@@ -405,6 +414,7 @@ func newInlineClient(login *bridgev2.UserLogin, meta *UserLoginMetadata, sidecar
 	if connector := connectorForLogin(login); connector != nil {
 		client.dmOnly = connector.Config.DMOnly
 		client.muteChannelsByDefault = connector.Config.MuteChannelsByDefault
+		client.archiveToLowPriority = connector.Config.ArchiveToLowPriority
 		client.names = connector.names
 	}
 	return client

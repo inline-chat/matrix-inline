@@ -59,6 +59,12 @@ func TestRoomCapabilitiesOnlyAdvertiseWhatInlineAccepts(t *testing.T) {
 			t.Fatalf("max text length = %d, want %d", features.MaxTextLength, maxInlineTextUTF16Units)
 		}
 		for msgType, file := range features.File {
+			if msgType == event.CapMsgSticker {
+				if file.Caption != event.CapLevelRejected {
+					t.Fatal("stickers advertise captions")
+				}
+				continue
+			}
 			if file.MaxCaptionLength != maxInlineTextUTF16Units {
 				t.Fatalf("%s max caption length = %d, want %d", msgType, file.MaxCaptionLength, maxInlineTextUTF16Units)
 			}

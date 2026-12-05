@@ -10,14 +10,14 @@ use inline_client::{
     DeleteChatRequest, DeleteMessageRequest, DialogsPage, DialogsRequest, EditMessageRequest,
     EventReliability, HistoryPage, HistoryRequest, InlineId, MessageMutation, ReactRequest,
     ReadRequest, RemoveChatParticipantRequest, SearchUsersRequest, SendTextRequest,
-    SetMarkedUnreadRequest, SpaceMembersPage, SpaceMembersRequest, TypingRequest,
-    UpdateChatInfoRequest, UpdateDialogNotificationsRequest, UploadHandle, UploadRequest,
-    UsersPage, UsersRequest,
+    SetDialogArchivedRequest, SetDialogPinnedRequest, SetMarkedUnreadRequest, SpaceMembersPage,
+    SpaceMembersRequest, TypingRequest, UpdateChatInfoRequest, UpdateDialogNotificationsRequest,
+    UploadHandle, UploadRequest, UsersPage, UsersRequest,
 };
 use serde::{Deserialize, Serialize};
 
 /// Current bridge adapter command/event protocol version.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// Version metadata returned by health/status endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +242,10 @@ pub enum SidecarCommand {
     SetMarkedUnread(SetMarkedUnreadRequest),
     /// Set or clear a per-dialog notification override.
     UpdateDialogNotifications(UpdateDialogNotificationsRequest),
+    /// Pin or unpin a chat in the chat list.
+    SetDialogPinned(SetDialogPinnedRequest),
+    /// Archive or unarchive a chat.
+    SetDialogArchived(SetDialogArchivedRequest),
     /// Set typing state.
     Typing(TypingRequest),
     /// Upload and send media.
@@ -283,6 +287,8 @@ impl SidecarCommand {
             Self::Read(_) => "read",
             Self::SetMarkedUnread(_) => "set_marked_unread",
             Self::UpdateDialogNotifications(_) => "update_dialog_notifications",
+            Self::SetDialogPinned(_) => "set_dialog_pinned",
+            Self::SetDialogArchived(_) => "set_dialog_archived",
             Self::Typing(_) => "typing",
             Self::Upload(_) => "upload",
         }

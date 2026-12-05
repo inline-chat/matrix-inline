@@ -8,7 +8,7 @@ import (
 const (
 	// ProtocolVersion is the sidecar command/event protocol version expected by
 	// this bridge.
-	ProtocolVersion = 5
+	ProtocolVersion = 6
 
 	// DefaultBaseURL is the loopback sidecar endpoint.
 	DefaultBaseURL = "http://127.0.0.1:29342"
@@ -197,6 +197,9 @@ type SpaceRecord struct {
 	IsPublic    *bool  `json:"is_public,omitempty"`
 	Seq         *int32 `json:"seq,omitempty"`
 	GridEnabled *bool  `json:"grid_enabled,omitempty"`
+	// PhotoURL is signed and expires; PhotoFileUniqueID names the photo.
+	PhotoURL          *string `json:"photo_url,omitempty"`
+	PhotoFileUniqueID *string `json:"photo_file_unique_id,omitempty"`
 }
 
 type SpaceMemberRecord struct {
@@ -387,12 +390,25 @@ type MessageAttachmentRecord struct {
 	Title        *string `json:"title,omitempty"`
 	URL          *string `json:"url,omitempty"`
 	Provider     *string `json:"provider,omitempty"`
+	// Link preview card fields (kind url_preview).
+	Description *string `json:"description,omitempty"`
+	ImageURL    *string `json:"image_url,omitempty"`
+	ImageWidth  *uint32 `json:"image_width,omitempty"`
+	ImageHeight *uint32 `json:"image_height,omitempty"`
 }
 
 type MessageActionRecord struct {
-	ActionID string `json:"action_id"`
-	Label    string `json:"label"`
-	Kind     string `json:"kind"`
+	ActionID string  `json:"action_id"`
+	Label    string  `json:"label"`
+	Kind     string  `json:"kind"`
+	URL      *string `json:"url,omitempty"` // open_url buttons
+}
+
+// MessageForwardRecord says where a forwarded message came from.
+type MessageForwardRecord struct {
+	FromUserID    *int64 `json:"from_user_id,omitempty"`
+	FromChatID    *int64 `json:"from_chat_id,omitempty"` // nil when forwarded from a DM
+	FromMessageID *int64 `json:"from_message_id,omitempty"`
 }
 
 type AgentSessionMessageMetadata struct {
@@ -412,6 +428,12 @@ type MessageMetadata struct {
 	Attachments   []MessageAttachmentRecord    `json:"attachments"`
 	Actions       []MessageActionRecord        `json:"actions"`
 	AgentSession  *AgentSessionMessageMetadata `json:"agent_session,omitempty"`
+	Forward       *MessageForwardRecord        `json:"forward,omitempty"`
+	IsSticker     bool                         `json:"is_sticker,omitempty"`
+	IsAnimated    bool                         `json:"is_animated,omitempty"` // a GIF sent as video
+	// Voice waveform, one value (0-255) per sample. Not []byte, which JSON
+	// would encode as base64.
+	Waveform []int `json:"waveform,omitempty"`
 	// Retain future source metadata while persisting or forwarding this record.
 	Extra map[string]json.RawMessage `json:"-"`
 }
@@ -427,7 +449,7 @@ func (m *MessageMetadata) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*m = MessageMetadata(value)
-	for _, name := range []string{"mentioned", "edit_timestamp", "revision", "sender_is_bot", "is_service", "entities", "attachments", "actions", "agent_session"} {
+	for _, name := range []string{"mentioned", "edit_timestamp", "revision", "sender_is_bot", "is_service", "entities", "attachments", "actions", "agent_session", "forward", "is_sticker", "is_animated", "waveform"} {
 		delete(fields, name)
 	}
 	m.Extra = fields
@@ -511,6 +533,9 @@ type UploadRequest struct {
 	ExternalID       *ExternalID           `json:"external_id,omitempty"`
 	RandomID         *int64                `json:"random_id,omitempty"`
 	ReplyToMessageID *int64                `json:"reply_to_message_id,omitempty"`
+	IsSticker        bool                  `json:"is_sticker,omitempty"`
+	IsAnimated       bool                  `json:"is_animated,omitempty"`
+	Waveform         []int                 `json:"waveform,omitempty"` // 0-255 per sample
 }
 
 type EditMessageRequest struct {
@@ -543,6 +568,16 @@ type ReadRequest struct {
 type SetMarkedUnreadRequest struct {
 	ChatID int64 `json:"chat_id"`
 	Unread bool  `json:"unread"`
+}
+
+type SetDialogPinnedRequest struct {
+	ChatID int64 `json:"chat_id"`
+	Pinned bool  `json:"pinned"`
+}
+
+type SetDialogArchivedRequest struct {
+	ChatID   int64 `json:"chat_id"`
+	Archived bool  `json:"archived"`
 }
 
 type DialogNotificationMode string

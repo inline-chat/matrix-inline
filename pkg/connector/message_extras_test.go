@@ -34,7 +34,7 @@ func TestMatrixListsHeadingsAndQuotesReachInline(t *testing.T) {
 
 func TestInlineBlockquoteRendersInMatrix(t *testing.T) {
 	content := &event.MessageEventContent{MsgType: event.MsgText, Body: "said: hi"}
-	applyInlineEntities(content, "said: hi", []sidecar.MessageEntityRecord{{Kind: "TYPE_BLOCKQUOTE", Offset: 6, Length: 2}}, nil)
+	applyInlineEntities(content, "said: hi", []sidecar.MessageEntityRecord{{Kind: "TYPE_BLOCKQUOTE", Offset: 6, Length: 2}}, nil, nil)
 	if !strings.Contains(content.FormattedBody, "<blockquote>hi</blockquote>") {
 		t.Fatalf("formatted = %q", content.FormattedBody)
 	}

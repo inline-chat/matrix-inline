@@ -69,13 +69,13 @@ func inlineMentionResolver(portal *bridgev2.Portal) nativeMentionResolver {
 		if userID <= 0 || portal == nil || portal.Bridge == nil || portal.Bridge.Matrix == nil {
 			return ""
 		}
-		login := portal.Bridge.GetCachedUserLoginByID(portal.Receiver)
-		if login == nil {
+		client := inlineClientForPortal(portal)
+		if client == nil || client.UserLogin == nil {
 			return ""
 		}
-		client, ok := login.Client.(*InlineClient)
-		if !ok {
-			return ""
+		if strconv.FormatInt(userID, 10) == client.AccountID && client.UserLogin.UserMXID != "" {
+			// Mentioning the logged-in user pings their real account.
+			return client.UserLogin.UserMXID
 		}
 		if _, known := client.cachedUser(userID); !known {
 			return ""
@@ -164,6 +164,14 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		switch tag {
 		case "script", "style", "mx-reply":
 			return nil
+		}
+		for _, a := range node.Attr {
+			if a.Key == "data-mx-forwarded-notice" {
+				// The bridge's own "Forwarded from" line, back in an edit.
+				return nil
+			}
+		}
+		switch tag {
 		case "br":
 			write("\n")
 			return nil
@@ -298,7 +306,7 @@ type formattedSpan struct {
 	mention     id.UserID
 }
 
-func applyInlineEntities(content *event.MessageEventContent, text string, entities []sidecar.MessageEntityRecord, resolve nativeMentionResolver) {
+func applyInlineEntities(content *event.MessageEventContent, text string, entities []sidecar.MessageEntityRecord, resolve nativeMentionResolver, chatLink func(int64) string) {
 	// An explicit empty mention set disables legacy @room/display-name inference.
 	content.Mentions = &event.Mentions{}
 	if text == "" || !utf8.ValidString(text) || len(text) > 1<<20 || len(entities) > 2048 {
@@ -363,6 +371,16 @@ func applyInlineEntities(content *event.MessageEventContent, text string, entiti
 			}
 			span.open, span.close = "<a href=\"https://matrix.to/#/"+html.EscapeString(url.PathEscape(string(span.mention)))+"\">", "</a>"
 			content.Mentions.Add(span.mention)
+		case "TYPE_THREAD":
+			// A link to another Inline chat goes to its room when it is bridged.
+			if entity.ChatID == nil || chatLink == nil {
+				continue
+			}
+			href := chatLink(*entity.ChatID)
+			if href == "" {
+				continue
+			}
+			span.open, span.close = "<a href=\""+html.EscapeString(href)+"\">", "</a>"
 		default:
 			continue
 		}
@@ -450,7 +468,8 @@ func applyInlineRecordEntities(ctx context.Context, portal *bridgev2.Portal, con
 				text = *data.Content.Caption
 			}
 		}
-		applyInlineEntities(part.Content, text, data.Metadata.Entities, inlineMentionResolver(portal))
+		applyInlineEntities(part.Content, text, data.Metadata.Entities, inlineMentionResolver(portal), chatLinkResolver(ctx, portal))
+		addViewerMention(portal, part.Content, data)
 	}
 }
 

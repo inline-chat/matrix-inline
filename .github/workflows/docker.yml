@@ -41,7 +41,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: inline-chat/inline
-          ref: 83b7ab7489976bb9aa19aead2e9e06ba2a965601
+          ref: a3c19c1ed13c4bf6e1dcbb4370b3b6e6cdb2289d
           path: inline-public
 
       - name: Set build time

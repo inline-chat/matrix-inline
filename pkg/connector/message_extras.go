@@ -109,24 +109,50 @@ func vCardCaption(data []byte) string {
 }
 
 // appendInlineActionsNotice lists a bot message's buttons, which Matrix can't
-// show or press, so the message doesn't read as a dead end.
+// show or press, so the message doesn't read as a dead end. Buttons that open
+// a web page become links.
 func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, actions []sidecar.MessageActionRecord) {
 	if converted == nil || len(converted.Parts) == 0 || converted.Parts[0].Content == nil {
 		return
 	}
-	labels := make([]string, 0, len(actions))
+	plain := make([]string, 0, len(actions))
+	rich := make([]string, 0, len(actions))
+	pressable, linked := false, false
 	for _, action := range actions {
-		if label := strings.TrimSpace(action.Label); label != "" {
-			labels = append(labels, label)
+		label := strings.TrimSpace(action.Label)
+		if label == "" {
+			continue
 		}
+		href := ""
+		if action.URL != nil {
+			if href = safeEntityURL(*action.URL); !strings.HasPrefix(href, "http") {
+				href = ""
+			}
+		}
+		if href == "" {
+			pressable = true
+			plain = append(plain, label)
+			rich = append(rich, html.EscapeString(label))
+			continue
+		}
+		linked = true
+		plain = append(plain, label+" ("+href+")")
+		rich = append(rich, `<a href="`+html.EscapeString(href)+`">`+html.EscapeString(label)+`</a>`)
 	}
 	content := converted.Parts[0].Content
-	if len(labels) == 0 || (content.MsgType != event.MsgText && content.MsgType != event.MsgNotice) {
+	if len(plain) == 0 || (content.MsgType != event.MsgText && content.MsgType != event.MsgNotice) {
 		return
 	}
-	notice := "Buttons: " + strings.Join(labels, ", ") + ". Open Inline to use them."
-	if content.Format == event.FormatHTML {
-		content.FormattedBody += "<br><br><em>" + html.EscapeString(notice) + "</em>"
+	prefix, suffix := "Links: ", ""
+	if pressable {
+		prefix, suffix = "Buttons: ", ". Open Inline to use them."
 	}
-	content.Body += "\n\n" + notice
+	if content.Format != event.FormatHTML && linked {
+		content.Format = event.FormatHTML
+		content.FormattedBody = strings.ReplaceAll(html.EscapeString(content.Body), "\n", "<br>")
+	}
+	if content.Format == event.FormatHTML {
+		content.FormattedBody += "<br><br><em>" + prefix + strings.Join(rich, ", ") + html.EscapeString(suffix) + "</em>"
+	}
+	content.Body += "\n\n" + prefix + strings.Join(plain, ", ") + suffix
 }

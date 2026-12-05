@@ -80,8 +80,11 @@ request fails without changing Inline.
 
 Supported formatting includes bold, italic, underline, strikethrough, code,
 preformatted text and safe links. Supported user mentions retain verified
-identity; unknown identities and group mentions remain readable without
-broadcast notifications. Unicode ranges use checked UTF-16 coordinates.
+identity; unknown identities remain readable text. When Inline says a message
+mentions the logged-in user (a group mention, for one), the Matrix event
+mentions them too, never `@room`. A link to another Inline chat links to its
+room when that chat is bridged for the login. Unicode ranges use checked UTF-16
+coordinates.
 
 Text and captions from Matrix are accepted up to Inline's 100,000 UTF-16 unit
 limit. Inline text that would not fit in a Matrix event first loses its
@@ -94,7 +97,13 @@ indented by nesting, and headings become bold lines. A Matrix location is sent
 as an Apple Maps link with its description; a contact card keeps its file and
 gets a caption with the name, phone numbers and emails. Reactions use the
 fully-qualified emoji form. A bot message's buttons are listed under its text,
-since Matrix can't show or press them.
+since Matrix can't show or press them; buttons that open a web page are links.
+A forwarded Inline message starts with "↷ Forwarded from <name>" (marked
+`data-mx-forwarded-notice`, linked to the original when it is bridged), and the
+line isn't sent back when the message is edited in Matrix. Inline link preview
+cards arrive as Beeper link previews; a card Inline adds after the message
+edits it in. Messages bridged before this, and messages sent from Matrix, are
+not edited for previews.
 
 Failed Matrix actions get a status by cause, with a fixed message: permission,
 rejected input, a missing message or an expired session are final; rate limits
@@ -116,7 +125,15 @@ explicitly; transient network errors remain retryable. An unsupported Matrix
 backend without bounded transport fails explicitly rather than downloading
 without a limit. Ordinary audio uses a file with its audio MIME type; explicit
 voice-note metadata is retained where supported. Invalid video metadata uses a
-file fallback. Dedicated sticker/GIF semantics are not advertised.
+file fallback.
+
+Stickers, GIFs and voice messages bridge as themselves both ways. An Inline
+sticker is an `m.sticker` (with a caption it stays an image); a Matrix sticker
+goes to Inline as a sticker photo, converted like any photo, or as a file when
+it can't be. An Inline GIF is an `m.video` marked `fi.mau.gif`; a Matrix GIF in
+MP4 is sent as an animated video. Voice messages carry their waveform, scaled
+between Inline's 0-255 and Matrix's 0-1024. Voice in Ogg or MP4 is sent as
+voice, other recordings as audio files.
 
 Inline takes JPEG and PNG photos, and its apps remove camera and location
 metadata before upload; the bridge does the same. JPEG and PNG keep their
@@ -129,6 +146,13 @@ into the bridge (WebAssembly; no system libraries needed). GIFs, SVGs, images ov
 original bytes. Videos other than MP4 and QuickTime also go as files, since
 Inline's apps can't play them. As before, a Matrix file with an image type is
 sent as a photo.
+
+A workspace Space shows the workspace photo, which is uploaded once per photo
+and removed when the photo is cleared. The connected account shows the user's
+own Inline name and photo (the Inline logo without one), so two accounts can
+be told apart. Ghost avatars are keyed on the photo URL without its signature,
+which Inline renews, so they upload only when the photo changes; existing
+ghosts re-upload once.
 
 ## Delivery and read state
 
@@ -168,11 +192,19 @@ Matrix timeline order. A lower source message delivered later must not be read
 by an earlier Matrix receipt. Opening/viewing a room alone performs no source
 read mutation. Unverifiable timelines withhold receipts rather than guessing.
 
-Automatic source-driven marked-unread and mute/tag writes are not performed:
+Automatic source-driven marked-unread and mute writes are not performed:
 they can overwrite later Matrix user choices. The one exception is a new room,
 which starts muted if the chat is muted in Inline, or if it's a workspace
 channel and `mute_channels_by_default` is on. That mute is never reapplied, and
-it isn't echoed back to Inline. Private marker writes do not
+it isn't echoed back to Inline.
+
+A pinned Inline chat is a Favourite in Matrix, and Low priority in Matrix
+archives the chat in Inline. Chats archived in Inline go to Low priority only
+with `archive_to_low_priority`. Inline sets the tag when the room is made and
+when the chat is pinned, unpinned, archived or unarchived while the bridge is
+running; resyncs leave tags alone. From Matrix, only the tag that changed is
+sent, and tags Inline already matches are skipped, so the bridge's own writes
+don't loop. Private marker writes do not
 clear the Matrix marked-unread flag. Explicit Matrix user unread/mute changes
 still reach Inline. The pinned framework forwards public Matrix receipts but
 not private user receipts; that direction remains a framework limitation.
