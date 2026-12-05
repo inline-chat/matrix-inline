@@ -78,6 +78,13 @@ formatting, then is cut with a notice pointing to Inline for the rest. Matrix
 thread replies, custom-emoji reactions and polls fail with an explicit status
 instead of reaching the parent chat or being dropped.
 
+Blockquotes bridge both ways. Matrix lists become written markers (`•`, `1.`)
+indented by nesting, and headings become bold lines. A Matrix location is sent
+as an Apple Maps link with its description; a contact card keeps its file and
+gets a caption with the name, phone numbers and emails. Reactions use the
+fully-qualified emoji form. A bot message's buttons are listed under its text,
+since Matrix can't show or press them.
+
 Failed Matrix actions get a status by cause, with a fixed message: permission,
 rejected input, a missing message or an expired session are final; rate limits
 and an unreachable Inline are retriable; an unknown outcome asks the user to

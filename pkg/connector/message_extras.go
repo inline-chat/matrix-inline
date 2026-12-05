@@ -1,0 +1,132 @@
+package connector
+
+import (
+	"errors"
+	"fmt"
+	"html"
+	"strconv"
+	"strings"
+
+	"go.mau.fi/util/variationselector"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/event"
+
+	"github.com/inline-chat/matrix-inline/pkg/sidecar"
+)
+
+// normalizeReaction uses the fully-qualified emoji form Inline's own clients
+// send, so the same emoji from either side is one reaction.
+func normalizeReaction(reaction string) string {
+	return variationselector.FullyQualify(strings.TrimSpace(reaction))
+}
+
+// matrixLocationText turns an m.location event into a description and an
+// Apple Maps link, which opens in Maps on Apple devices and on the web
+// elsewhere.
+func matrixLocationText(content *event.MessageEventContent) (string, error) {
+	geo := strings.TrimPrefix(strings.TrimSpace(content.GeoURI), "geo:")
+	coords := strings.Split(strings.SplitN(geo, ";", 2)[0], ",")
+	if len(coords) < 2 {
+		return "", errors.New("This location has no coordinates")
+	}
+	lat, latErr := strconv.ParseFloat(strings.TrimSpace(coords[0]), 64)
+	lon, lonErr := strconv.ParseFloat(strings.TrimSpace(coords[1]), 64)
+	if latErr != nil || lonErr != nil || lat < -90 || lat > 90 || lon < -180 || lon > 180 {
+		return "", errors.New("This location has invalid coordinates")
+	}
+	link := fmt.Sprintf("https://maps.apple.com/?ll=%.6f,%.6f", lat, lon)
+	description := strings.TrimSpace(content.Body)
+	if description == "" || strings.Contains(description, "geo:") {
+		return link, nil
+	}
+	return description + "\n" + link, nil
+}
+
+func isMatrixVCard(content *event.MessageEventContent) bool {
+	if content == nil || content.MsgType != event.MsgFile {
+		return false
+	}
+	if content.Info != nil {
+		switch strings.ToLower(strings.TrimSpace(strings.SplitN(content.Info.MimeType, ";", 2)[0])) {
+		case "text/vcard", "text/x-vcard", "text/directory":
+			return true
+		}
+	}
+	return strings.HasSuffix(strings.ToLower(content.GetFileName()), ".vcf")
+}
+
+// vCardCaption summarizes a contact card as a few readable lines: the name,
+// phone numbers and email addresses. Other fields stay in the attached file.
+func vCardCaption(data []byte) string {
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	// Folded lines continue with a leading space or tab.
+	text = strings.NewReplacer("\n ", "", "\n\t", "").Replace(text)
+	var name string
+	var phones, emails []string
+	for _, line := range strings.Split(text, "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key = strings.ToUpper(strings.SplitN(key, ";", 2)[0])
+		if dot := strings.LastIndexByte(key, '.'); dot >= 0 {
+			key = key[dot+1:] // grouped property, e.g. item1.TEL
+		}
+		value = strings.TrimSpace(strings.NewReplacer(`\n`, " ", `\N`, " ", `\,`, ",", `\;`, ";", `\\`, `\`).Replace(value))
+		if value == "" {
+			continue
+		}
+		switch key {
+		case "FN":
+			if name == "" {
+				name = value
+			}
+		case "TEL":
+			if len(phones) < 5 {
+				phones = append(phones, strings.TrimPrefix(value, "tel:"))
+			}
+		case "EMAIL":
+			if len(emails) < 5 {
+				emails = append(emails, value)
+			}
+		}
+	}
+	lines := []string{"Contact: " + name}
+	if name == "" {
+		lines[0] = "Contact card"
+	}
+	for _, phone := range phones {
+		lines = append(lines, "Phone: "+phone)
+	}
+	for _, email := range emails {
+		lines = append(lines, "Email: "+email)
+	}
+	caption := strings.Join(lines, "\n")
+	if utf16Length(caption) > 2000 {
+		return "Contact card"
+	}
+	return caption
+}
+
+// appendInlineActionsNotice lists a bot message's buttons, which Matrix can't
+// show or press, so the message doesn't read as a dead end.
+func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, actions []sidecar.MessageActionRecord) {
+	if converted == nil || len(converted.Parts) == 0 || converted.Parts[0].Content == nil {
+		return
+	}
+	labels := make([]string, 0, len(actions))
+	for _, action := range actions {
+		if label := strings.TrimSpace(action.Label); label != "" {
+			labels = append(labels, label)
+		}
+	}
+	content := converted.Parts[0].Content
+	if len(labels) == 0 || (content.MsgType != event.MsgText && content.MsgType != event.MsgNotice) {
+		return
+	}
+	notice := "Buttons: " + strings.Join(labels, ", ") + ". Open Inline to use them."
+	if content.Format == event.FormatHTML {
+		content.FormattedBody += "<br><br><em>" + html.EscapeString(notice) + "</em>"
+	}
+	content.Body += "\n\n" + notice
+}
