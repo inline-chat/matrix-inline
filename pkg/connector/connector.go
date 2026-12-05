@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"go.mau.fi/util/configupgrade"
 
@@ -77,6 +78,9 @@ type MessageMetadata struct {
 	SourceEditTimestamp *int64                     `json:"source_edit_timestamp,omitempty"`
 	MatrixContent       *event.MessageEventContent `json:"matrix_content,omitempty"`
 	MediaIdentity       string                     `json:"media_identity,omitempty"`
+	// MatrixSentTextDigest identifies the text last sent to Inline from Matrix
+	// for this message. Inline's copy of that text is not an edit.
+	MatrixSentTextDigest string `json:"matrix_sent_text_digest,omitempty"`
 }
 
 type PortalMetadata struct {
@@ -153,6 +157,13 @@ func (ic *InlineConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilitie
 	return &bridgev2.NetworkGeneralCapabilities{
 		AggressiveUpdateInfo: true,
 		ImplicitReadReceipts: true,
+		// A send Inline hasn't confirmed when the request returns waits for its
+		// echo or failure; this bounds how long the Matrix event stays pending.
+		OutgoingMessageTimeouts: &bridgev2.OutgoingTimeoutConfig{
+			CheckInterval: 30 * time.Second,
+			NoEchoTimeout: pendingSendTimeout,
+			NoEchoMessage: "Inline didn't confirm this message. Check Inline before sending it again.",
+		},
 		Provisioning: bridgev2.ProvisioningCapabilities{
 			ResolveIdentifier: bridgev2.ResolveIdentifierCapabilities{
 				LookupUsername: true,

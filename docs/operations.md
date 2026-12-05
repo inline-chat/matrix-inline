@@ -223,6 +223,11 @@ ireconnect
 
 ### Adapter Unreachable
 
+The bridge keeps retrying with backoff (2 seconds up to 5 minutes) while the
+adapter is unreachable or its session is still resuming, and starts syncing as
+soon as it is ready. No restart is needed once the adapter is up. If it stays
+down:
+
 - Confirm the adapter process is running.
 - Confirm it is bound to `127.0.0.1:29342`.
 - Confirm `network.sidecar_url` or `INLINE_SIDECAR_URL` points to the same URL.
@@ -248,6 +253,17 @@ ireconnect
 - Check adapter logs for send or upload errors.
 - Check whether the message contains unsupported media.
 - Run `inline-reconnect` and try again.
+
+### Messages Stop Arriving From Inline
+
+Events from Inline are delivered in order and never skipped. If one keeps
+failing, the bridge replays it with backoff (3 seconds up to 1 minute) and logs
+`Inline event stream interrupted` with the event type, sequence, chat and
+message, so later messages wait behind it.
+
+- Search the bridge log for that line to find the stuck event.
+- Check the homeserver is reachable and accepting events from the bridge.
+- Check adapter logs for errors on the same chat or message.
 
 ### Rooms Have Missing Members
 
