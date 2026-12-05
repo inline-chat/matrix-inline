@@ -254,7 +254,7 @@ func (ic *InlineConnector) CreateLogin(ctx context.Context, user *bridgev2.User,
 	case loginFlowPhone:
 		kind = sidecar.AuthContactPhone
 	default:
-		return nil, fmt.Errorf("unsupported Inline login flow %q", flowID)
+		return nil, bridgev2.ErrInvalidLoginFlowID
 	}
 	storeNamespace, err := newLoginStoreNamespace()
 	if err != nil {

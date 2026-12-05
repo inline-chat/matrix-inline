@@ -4,10 +4,15 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 
+	"github.com/rs/zerolog"
+
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -52,13 +57,17 @@ func (login *InlineCodeLogin) submitContact(ctx context.Context, input map[strin
 		DeviceName: inlineLoginDeviceName,
 	})
 	if err != nil {
-		return login.contactStep(fmt.Sprintf("Inline login failed: %v", err)), nil
+		if serviceErr := loginServiceError(err); serviceErr != nil {
+			return nil, serviceErr
+		}
+		zerolog.Ctx(ctx).Debug().Err(err).Msg("Inline login contact was rejected")
+		return login.contactStep(login.contactRejectedInstructions()), nil
 	}
 	if start.NeedsInviteCode {
-		return login.contactStep("This Inline account requires an invite code. Complete signup in Inline, then log in through the bridge."), nil
+		return nil, errLoginInviteRequired
 	}
 	if !start.ExistingUser {
-		return login.contactStep("No existing Inline account was found for that contact. Create or join Inline first, then try again."), nil
+		return nil, errLoginNoAccount
 	}
 	login.contact = contact
 	login.challengeToken = start.ChallengeToken
@@ -80,7 +89,11 @@ func (login *InlineCodeLogin) submitCode(ctx context.Context, input map[string]s
 		AccountNamespace: login.StoreNamespace,
 	})
 	if err != nil {
-		return login.codeStep(fmt.Sprintf("Inline login failed: %v", err)), nil
+		if serviceErr := loginServiceError(err); serviceErr != nil {
+			return nil, serviceErr
+		}
+		zerolog.Ctx(ctx).Debug().Err(err).Msg("Inline login code was rejected")
+		return login.codeStep("That code is wrong or expired. Check it and try again, or start the login again for a new code."), nil
 	}
 	accountID := strconv.FormatInt(verify.UserID, 10)
 	storeNamespace := strings.TrimSpace(verify.AccountNamespace)
@@ -204,4 +217,37 @@ func (login *InlineCodeLogin) contactRequiredInstructions() string {
 		return "Inline phone number is required."
 	}
 	return "Inline email is required."
+}
+
+func (login *InlineCodeLogin) contactRejectedInstructions() string {
+	if login.Kind == sidecar.AuthContactPhone {
+		return "Inline didn't accept that phone number. Check it and try again."
+	}
+	return "Inline didn't accept that email address. Check it and try again."
+}
+
+var (
+	errLoginInviteRequired = bridgev2.RespError{ErrCode: "FI.MAU.INLINE.INVITE_REQUIRED", StatusCode: http.StatusForbidden,
+		Err: "This Inline account requires an invite code. Complete signup in Inline, then log in through the bridge."}
+	errLoginNoAccount = bridgev2.RespError{ErrCode: "FI.MAU.INLINE.NO_ACCOUNT", StatusCode: http.StatusNotFound,
+		Err: "No Inline account was found for that contact. Create or join Inline first, then try again."}
+	errLoginRateLimited = bridgev2.RespError(mautrix.MLimitExceeded.WithMessage("Inline is limiting sign-ins. Try again in a minute.").WithStatus(http.StatusBadRequest))
+)
+
+// loginServiceError is set when a login step failed for a reason retrying the
+// same input can't fix right now. Other failures are about the input, so the
+// step is shown again.
+func loginServiceError(err error) error {
+	var sidecarErr *sidecar.Error
+	if !errors.As(err, &sidecarErr) {
+		return errInlineUnavailable.WithInternalError(err)
+	}
+	switch sidecarErr.Category {
+	case "RateLimited":
+		return errLoginRateLimited.WithInternalError(err)
+	case "Network", "Timeout", "Internal", "ProtocolMismatch", "CommitOutcomeUnknown":
+		return errInlineUnavailable.WithInternalError(err)
+	default:
+		return nil
+	}
 }

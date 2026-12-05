@@ -1353,15 +1353,43 @@ func TestMatrixSendResponseRejectsTerminalOrUnknownTransactionState(t *testing.T
 	}
 }
 
-func TestSidecarErrorCertaintyOnlyMarksPermanentFailures(t *testing.T) {
-	if sidecarErrorIsCertain(&sidecar.Error{Category: "Timeout", Message: "timed out"}) {
-		t.Fatal("Timeout should be uncertain and retryable")
+func TestInlineMutationErrorsAreClassifiedWithFixedMessages(t *testing.T) {
+	retryAfter := uint64(7)
+	for name, tc := range map[string]struct {
+		action  inlineAction
+		err     error
+		status  event.MessageStatus
+		reason  event.MessageStatusReason
+		certain bool
+		message string
+	}{
+		"permission":     {actionSend, &sidecar.Error{Category: "PermissionDenied", Message: "raw"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You don't have permission to do that in this Inline chat."},
+		"admin delete":   {actionDelete, &sidecar.Error{Category: "PermissionDenied", Message: "SpaceAdminRequired"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You can't delete this message in Inline. In workspaces, only admins can delete other people's messages."},
+		"invalid":        {actionReact, &sidecar.Error{Category: "InvalidInput", Message: "raw"}, event.MessageStatusFail, event.MessageStatusUnsupported, true, "Inline doesn't accept this reaction."},
+		"gone":           {actionEdit, &sidecar.Error{Category: "NotFound", Message: "raw"}, event.MessageStatusFail, event.MessageStatusGenericError, true, "That message no longer exists in Inline."},
+		"session":        {actionSend, &sidecar.Error{Category: "AuthExpired", Message: "raw"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "Your Inline session expired. Log in to the bridge again."},
+		"rate limited":   {actionSend, &sidecar.Error{Category: "RateLimited", Message: "raw", RetryAfterSeconds: &retryAfter}, event.MessageStatusRetriable, event.MessageStatusNetworkError, true, "Inline is limiting requests. Try again in 7 seconds."},
+		"timeout":        {actionSend, &sidecar.Error{Category: "Timeout", Message: "raw"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Couldn't reach Inline. Try again."},
+		"transport":      {actionDelete, errors.New("connection reset"), event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Couldn't reach Inline. Try again."},
+		"maybe received": {actionSend, &sidecar.Error{Category: "CommitOutcomeUnknown", Message: "raw"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, unconfirmedSendMessage},
+	} {
+		t.Run(name, func(t *testing.T) {
+			status := inlineMutationError(tc.action, tc.err)
+			if status.Status != tc.status || status.ErrorReason != tc.reason || status.IsCertain != tc.certain || status.Message != tc.message || !status.SendNotice {
+				t.Fatalf("status = %+v", status)
+			}
+			if !errors.Is(status, tc.err) {
+				t.Fatal("raw error is not kept for logs")
+			}
+		})
 	}
-	if !sidecarErrorIsCertain(&sidecar.Error{Category: "PermissionDenied", Message: "denied"}) {
-		t.Fatal("PermissionDenied should be certain")
+	cancelled := failedTransactionError(sidecar.TransactionCancelled, nil)
+	if cancelled.Status != event.MessageStatusFail || !cancelled.IsCertain || cancelled.Message != "The message was cancelled before Inline accepted it." {
+		t.Fatalf("cancelled = %+v", cancelled)
 	}
-	if sidecarErrorIsCertain(errors.New("connection reset")) {
-		t.Fatal("transport error should be uncertain")
+	failedOffline := failedTransactionError(sidecar.TransactionFailed, &sidecar.Failure{Category: "Network", Message: "raw"})
+	if failedOffline.Status != event.MessageStatusFail || !failedOffline.IsCertain {
+		t.Fatalf("a failed transaction is final: %+v", failedOffline)
 	}
 }
 

@@ -39,7 +39,7 @@ func (ic *InlineClient) resolveInlineIdentifier(ctx context.Context, identifier 
 		}
 		page, err := ic.Sidecar.Users(ctx, sidecar.UsersRequest{UserIDs: []int64{userID}})
 		if err != nil {
-			return nil, fmt.Errorf("Inline user lookup failed: %w", err)
+			return nil, inlineRespError(fmt.Errorf("Inline user lookup failed: %w", err))
 		}
 		for _, candidate := range page.Users {
 			if candidate.UserID == userID {
@@ -58,7 +58,7 @@ func (ic *InlineClient) resolveInlineIdentifier(ctx context.Context, identifier 
 		limit := inlineDirectoryLimit
 		page, err := ic.Sidecar.SearchUsers(ctx, sidecar.SearchUsersRequest{Query: username, Limit: &limit})
 		if err != nil {
-			return nil, fmt.Errorf("Inline username lookup failed: %w", err)
+			return nil, inlineRespError(fmt.Errorf("Inline username lookup failed: %w", err))
 		}
 		matches := make(map[int64]sidecar.UserRecord)
 		for _, candidate := range page.Users {
@@ -96,7 +96,7 @@ func (ic *InlineClient) SearchUsers(ctx context.Context, query string) ([]*bridg
 	limit := inlineDirectoryLimit
 	page, err := ic.Sidecar.SearchUsers(ctx, sidecar.SearchUsersRequest{Query: query, Limit: &limit})
 	if err != nil {
-		return nil, fmt.Errorf("Inline people search failed: %w", err)
+		return nil, inlineRespError(fmt.Errorf("Inline people search failed: %w", err))
 	}
 	// Only source-account results are exposed. The shared ghost cache is never a directory.
 	unique := make(map[int64]sidecar.UserRecord)

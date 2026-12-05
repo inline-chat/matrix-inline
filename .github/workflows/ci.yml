@@ -45,3 +45,11 @@ jobs:
       - name: Run checks
         working-directory: matrix-inline
         run: scripts/check.sh
+
+      - name: Run bridgelint
+        working-directory: matrix-inline
+        env:
+          GOFLAGS: -tags=goolm
+        run: |
+          go install github.com/beeper/pre-commit-go/bridgelint@v0.5.1
+          "$(go env GOPATH)/bin/bridgelint" -no-color ./...

@@ -354,6 +354,8 @@ func (ic *InlineClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) 
 
 func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
 	features := &event.RoomFeatures{
+		// Clients cache features by ID: bump the date when they change.
+		ID:            "chat.inline.capabilities.2026_12_05+dm",
 		MaxTextLength: maxInlineTextUTF16Units,
 		Formatting: event.FormattingFeatureMap{
 			event.FmtBold: event.CapLevelFullySupported, event.FmtItalic: event.CapLevelFullySupported, event.FmtUnderline: event.CapLevelFullySupported, event.FmtStrikethrough: event.CapLevelFullySupported, event.FmtInlineCode: event.CapLevelFullySupported, event.FmtCodeBlock: event.CapLevelFullySupported, event.FmtSyntaxHighlighting: event.CapLevelFullySupported, event.FmtInlineLink: event.CapLevelFullySupported, event.FmtUserLink: event.CapLevelPartialSupport,
@@ -408,6 +410,7 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 		MarkAsUnread:         true,
 	}
 	if portal != nil && portal.OtherUserID == "" {
+		features.ID = "chat.inline.capabilities.2026_12_05+group"
 		features.State = event.StateFeatureMap{
 			event.StateRoomName.Type: {Level: event.CapLevelFullySupported},
 		}
@@ -481,7 +484,7 @@ func (ic *InlineClient) handleMatrixTextMessage(ctx context.Context, msg *bridge
 	request := sidecar.SendTextRequest{Peer: sidecar.ChatPeer(chatID), Text: text, Entities: entities, ExternalID: matrixExternalID(msg), RandomID: matrixRandomID(msg), ReplyToMessageID: reply}
 	mutation, err := ic.Sidecar.SendText(ctx, request)
 	if err != nil {
-		return nil, bridgev2.WrapErrorInStatus(fmt.Errorf("Inline sidecar send failed: %w", err)).WithErrorAsMessage().WithIsCertain(sidecarErrorIsCertain(err)).WithSendNotice(true).WithErrorReason(event.MessageStatusGenericError)
+		return nil, inlineMutationError(actionSend, err)
 	}
 	return ic.matrixSendResponse(msg, chatID, mutation, text)
 }
@@ -497,7 +500,11 @@ func (ic *InlineClient) handleMatrixMediaMessage(ctx context.Context, msg *bridg
 	}
 	data, err := ic.downloadMatrixMedia(ctx, msg.Content)
 	if err != nil {
-		return nil, bridgev2.WrapErrorInStatus(fmt.Errorf("failed to download Matrix media: %w", err)).WithErrorAsMessage().WithIsCertain(isPermanentMediaFailure(err)).WithSendNotice(true).WithErrorReason(event.MessageStatusGenericError)
+		status := event.MessageStatusRetriable
+		if isPermanentMediaFailure(err) {
+			status = event.MessageStatusFail
+		}
+		return nil, bridgev2.WrapErrorInStatus(fmt.Errorf("failed to download Matrix media: %w", err)).WithStatus(status).WithIsCertain(true).WithSendNotice(true).WithErrorReason(event.MessageStatusGenericError).WithMessage("The bridge couldn't download this file from Matrix.")
 	}
 	request := sidecar.UploadRequest{Peer: sidecar.ChatPeer(chatID), Kind: sidecarUploadKindForMatrix(msg.Content), FileName: optionalString(sanitizeMatrixFileName(msg.Content.GetFileName())), MimeType: optionalString(matrixMediaMimeType(msg.Content)), SizeBytes: uint64Ptr(uint64(len(data))), Caption: nonemptyCaption(caption), Entities: entities, ExternalID: matrixExternalID(msg), RandomID: matrixRandomID(msg), ReplyToMessageID: reply}
 	if msg.Content.Info != nil {
@@ -507,31 +514,18 @@ func (ic *InlineClient) handleMatrixMediaMessage(ctx context.Context, msg *bridg
 	}
 	mutation, err := ic.Sidecar.Upload(ctx, request, data)
 	if err != nil {
-		return nil, bridgev2.WrapErrorInStatus(fmt.Errorf("Inline sidecar media send failed: %w", err)).WithErrorAsMessage().WithIsCertain(sidecarErrorIsCertain(err)).WithSendNotice(true).WithErrorReason(event.MessageStatusGenericError)
+		return nil, inlineMutationError(actionSend, err)
 	}
 	return ic.matrixSendResponse(msg, chatID, mutation, caption)
 }
 
 func (ic *InlineClient) matrixSendResponse(msg *bridgev2.MatrixMessage, chatID int64, mutation *sidecar.MessageMutation, sentText string) (*bridgev2.MatrixMessageResponse, error) {
 	if mutation == nil {
-		return nil, bridgev2.WrapErrorInStatus(errors.New("Inline sidecar send returned an empty mutation")).
-			WithErrorAsMessage().
-			WithIsCertain(false).
-			WithSendNotice(true).
-			WithErrorReason(event.MessageStatusGenericError)
+		return nil, unconfirmedSendError(errors.New("Inline sidecar send returned an empty mutation"))
 	}
 	switch mutation.State {
 	case sidecar.TransactionFailed, sidecar.TransactionCancelled:
-		message := "Inline rejected the message"
-		if mutation.Failure != nil && strings.TrimSpace(mutation.Failure.Message) != "" {
-			message = mutation.Failure.Message
-		}
-		return nil, bridgev2.WrapErrorInStatus(errors.New(message)).
-			WithErrorAsMessage().
-			WithStatus(event.MessageStatusFail).
-			WithIsCertain(true).
-			WithSendNotice(true).
-			WithErrorReason(event.MessageStatusGenericError)
+		return nil, failedTransactionError(mutation.State, mutation.Failure)
 	case sidecar.TransactionQueued, sidecar.TransactionSent, sidecar.TransactionAcked:
 		txnID := networkid.TransactionID(mutation.Transaction.TransactionID)
 		if msg == nil || msg.Event == nil || msg.Portal == nil || txnID == "" {
@@ -553,18 +547,10 @@ func (ic *InlineClient) matrixSendResponse(msg *bridgev2.MatrixMessage, chatID i
 		return &bridgev2.MatrixMessageResponse{DB: pending, Pending: true}, nil
 	case sidecar.TransactionCompleted:
 		if mutation.MessageID == nil {
-			return nil, bridgev2.WrapErrorInStatus(errors.New("completed Inline send did not include a message ID")).
-				WithErrorAsMessage().
-				WithIsCertain(false).
-				WithSendNotice(true).
-				WithErrorReason(event.MessageStatusGenericError)
+			return nil, unconfirmedSendError(errors.New("completed Inline send did not include a message ID"))
 		}
 	default:
-		return nil, bridgev2.WrapErrorInStatus(fmt.Errorf("Inline sidecar send returned unknown transaction state %q", mutation.State)).
-			WithErrorAsMessage().
-			WithIsCertain(false).
-			WithSendNotice(true).
-			WithErrorReason(event.MessageStatusGenericError)
+		return nil, unconfirmedSendError(fmt.Errorf("Inline sidecar send returned unknown transaction state %q", mutation.State))
 	}
 
 	txnID := networkid.TransactionID(mutation.Transaction.TransactionID)
@@ -594,7 +580,7 @@ func (ic *InlineClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.Matr
 	metadata, _ := msg.EditTarget.Metadata.(*MessageMetadata)
 	original, err := ic.originalEditContent(ctx, msg, metadata)
 	if err != nil {
-		return bridgev2.WrapErrorInStatus(err).WithErrorAsMessage().WithIsCertain(false).WithSendNotice(true).WithErrorReason(event.MessageStatusGenericError)
+		return bridgev2.WrapErrorInStatus(err).WithStatus(event.MessageStatusRetriable).WithIsCertain(true).WithSendNotice(true).WithErrorReason(event.MessageStatusGenericError).WithMessage("The bridge couldn't load the original message to edit it.")
 	}
 	caption := false
 	switch effectiveMatrixMessageType(msg.Content) {
@@ -615,7 +601,7 @@ func (ic *InlineClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.Matr
 		return unsupportedMatrixOperation(err)
 	}
 	if err := ic.Sidecar.EditMessage(ctx, sidecar.EditMessageRequest{ChatID: chatID, MessageID: messageID, Text: text, Entities: entities, ExternalID: matrixEventExternalID(msg.Event)}); err != nil {
-		return bridgev2.WrapErrorInStatus(fmt.Errorf("Inline sidecar edit failed: %w", err)).WithErrorAsMessage().WithIsCertain(sidecarErrorIsCertain(err)).WithSendNotice(true).WithErrorReason(event.MessageStatusGenericError)
+		return inlineMutationError(actionEdit, err)
 	}
 	if metadata == nil {
 		metadata = &MessageMetadata{}
@@ -633,22 +619,14 @@ func (ic *InlineClient) HandleMatrixMessageRemove(ctx context.Context, msg *brid
 	}
 	chatID, messageID, err := ic.validatedTarget(msg.Portal, msg.TargetMessage)
 	if err != nil {
-		return bridgev2.WrapErrorInStatus(fmt.Errorf("Inline redaction target is invalid: %w", err)).
-			WithErrorAsMessage().
-			WithIsCertain(true).
-			WithSendNotice(true).
-			WithErrorReason(event.MessageStatusUnsupported)
+		return untargetableError(fmt.Errorf("Inline redaction target is invalid: %w", err))
 	}
 	if err := ic.Sidecar.DeleteMessage(ctx, sidecar.DeleteMessageRequest{
 		ChatID:     chatID,
 		MessageID:  messageID,
 		ExternalID: matrixEventExternalID(msg.Event),
 	}); err != nil {
-		return bridgev2.WrapErrorInStatus(fmt.Errorf("Inline sidecar delete failed: %w", err)).
-			WithErrorAsMessage().
-			WithIsCertain(true).
-			WithSendNotice(true).
-			WithErrorReason(event.MessageStatusGenericError)
+		return inlineMutationError(actionDelete, err)
 	}
 	return nil
 }
@@ -675,11 +653,7 @@ func (ic *InlineClient) HandleMatrixReaction(ctx context.Context, msg *bridgev2.
 	}
 	chatID, messageID, err := ic.validatedTarget(msg.Portal, msg.TargetMessage)
 	if err != nil {
-		return nil, bridgev2.WrapErrorInStatus(fmt.Errorf("Inline reaction target is invalid: %w", err)).
-			WithErrorAsMessage().
-			WithIsCertain(true).
-			WithSendNotice(true).
-			WithErrorReason(event.MessageStatusUnsupported)
+		return nil, untargetableError(fmt.Errorf("Inline reaction target is invalid: %w", err))
 	}
 	reaction := strings.TrimSpace(msg.Content.RelatesTo.Key)
 	if err := ic.Sidecar.React(ctx, sidecar.ReactRequest{
@@ -689,11 +663,7 @@ func (ic *InlineClient) HandleMatrixReaction(ctx context.Context, msg *bridgev2.
 		Remove:     false,
 		ExternalID: matrixEventExternalID(msg.Event),
 	}); err != nil {
-		return nil, bridgev2.WrapErrorInStatus(fmt.Errorf("Inline sidecar reaction failed: %w", err)).
-			WithErrorAsMessage().
-			WithIsCertain(true).
-			WithSendNotice(true).
-			WithErrorReason(event.MessageStatusGenericError)
+		return nil, inlineMutationError(actionReact, err)
 	}
 	return &database.Reaction{}, nil
 }
@@ -704,22 +674,14 @@ func (ic *InlineClient) HandleMatrixReactionRemove(ctx context.Context, msg *bri
 	}
 	chatID, messageID, err := ic.validatedTarget(msg.Portal, &database.Message{ID: msg.TargetReaction.MessageID, Room: msg.TargetReaction.Room})
 	if err != nil {
-		return bridgev2.WrapErrorInStatus(fmt.Errorf("Inline reaction remove target is invalid: %w", err)).
-			WithErrorAsMessage().
-			WithIsCertain(true).
-			WithSendNotice(true).
-			WithErrorReason(event.MessageStatusUnsupported)
+		return untargetableError(fmt.Errorf("Inline reaction remove target is invalid: %w", err))
 	}
 	reaction := strings.TrimSpace(string(msg.TargetReaction.EmojiID))
 	if reaction == "" {
 		reaction = strings.TrimSpace(msg.TargetReaction.Emoji)
 	}
 	if reaction == "" {
-		return bridgev2.WrapErrorInStatus(fmt.Errorf("Inline reaction remove is missing emoji metadata")).
-			WithErrorAsMessage().
-			WithIsCertain(true).
-			WithSendNotice(true).
-			WithErrorReason(event.MessageStatusUnsupported)
+		return untargetableError(errors.New("Inline reaction remove is missing emoji metadata"))
 	}
 	if err := ic.Sidecar.React(ctx, sidecar.ReactRequest{
 		ChatID:     chatID,
@@ -728,11 +690,7 @@ func (ic *InlineClient) HandleMatrixReactionRemove(ctx context.Context, msg *bri
 		Remove:     true,
 		ExternalID: matrixEventExternalID(msg.Event),
 	}); err != nil {
-		return bridgev2.WrapErrorInStatus(fmt.Errorf("Inline sidecar reaction remove failed: %w", err)).
-			WithErrorAsMessage().
-			WithIsCertain(true).
-			WithSendNotice(true).
-			WithErrorReason(event.MessageStatusGenericError)
+		return inlineMutationError(actionReact, err)
 	}
 	return nil
 }
@@ -810,7 +768,7 @@ func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.
 		ChatID: chatID,
 		Title:  &title,
 	}); err != nil {
-		return false, fmt.Errorf("Inline sidecar chat name update failed: %w", err)
+		return false, inlineMutationError(actionChat, err)
 	}
 	msg.Portal.Name = title
 	msg.Portal.NameSet = true
@@ -850,7 +808,7 @@ func (ic *InlineClient) HandleMatrixMembership(ctx context.Context, msg *bridgev
 		return nil, fmt.Errorf("%w: %s to %s", bridgev2.ErrMembershipNotSupported, msg.Type.From, msg.Type.To)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("Inline sidecar membership update failed: %w", err)
+		return nil, inlineMutationError(actionChat, err)
 	}
 	return &bridgev2.MatrixMembershipResult{}, nil
 }
@@ -869,7 +827,7 @@ func (ic *InlineClient) HandleMatrixDeleteChat(ctx context.Context, msg *bridgev
 		return err
 	}
 	if err := ic.Sidecar.DeleteChat(ctx, sidecar.DeleteChatRequest{ChatID: chatID}); err != nil {
-		return fmt.Errorf("Inline sidecar chat delete failed: %w", err)
+		return inlineMutationError(actionChat, err)
 	}
 	return nil
 }
@@ -1605,19 +1563,6 @@ func isRateLimitedError(err error) bool {
 		strings.Contains(message, "returned http 420") ||
 		strings.Contains(message, "flood") ||
 		strings.Contains(message, "rate limit")
-}
-
-func sidecarErrorIsCertain(err error) bool {
-	var sidecarErr *sidecar.Error
-	if !errors.As(err, &sidecarErr) {
-		return false
-	}
-	switch sidecarErr.Category {
-	case "InvalidInput", "ProtocolMismatch", "NotFound", "PermissionDenied", "Unsupported", "Conflict":
-		return true
-	default:
-		return false
-	}
 }
 
 func rateLimitRetryDelay(err error, fallback time.Duration) time.Duration {
@@ -3046,7 +2991,7 @@ func (ic *InlineClient) chatMemberListForKnownSelf(ctx context.Context) *bridgev
 func (ic *InlineClient) createDMWithUserID(ctx context.Context, userID int64) (*bridgev2.CreateChatResponse, error) {
 	chat, err := ic.Sidecar.CreateDM(ctx, sidecar.CreateDMRequest{UserID: userID})
 	if err != nil {
-		return nil, fmt.Errorf("Inline sidecar create DM failed: %w", err)
+		return nil, inlineRespError(fmt.Errorf("Inline sidecar create DM failed: %w", err))
 	}
 	if chat != nil {
 		ic.rememberDialog(sidecar.DialogRecord{

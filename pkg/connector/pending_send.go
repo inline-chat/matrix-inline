@@ -2,14 +2,11 @@ package connector
 
 import (
 	"context"
-	"errors"
-	"strings"
 	"time"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
-	"maunium.net/go/mautrix/event"
 )
 
 // pendingSendTimeout is how long a Matrix send that Inline hadn't confirmed
@@ -58,17 +55,6 @@ func (ic *InlineClient) resolvePendingSend(ctx context.Context, txn *sidecar.Tra
 		return
 	}
 	pending.msg.RemovePending(txnID)
-	message := "Inline rejected the message"
-	if txn.Failure != nil && strings.TrimSpace(txn.Failure.Message) != "" {
-		message = txn.Failure.Message
-	} else if state == sidecar.TransactionCancelled {
-		message = "The message was cancelled before Inline accepted it"
-	}
-	status := bridgev2.WrapErrorInStatus(errors.New(message)).
-		WithErrorAsMessage().
-		WithStatus(event.MessageStatusFail).
-		WithIsCertain(true).
-		WithSendNotice(true).
-		WithErrorReason(event.MessageStatusGenericError)
+	status := failedTransactionError(state, txn.Failure)
 	pending.msg.Portal.Bridge.Matrix.SendMessageStatus(ctx, &status, bridgev2.StatusEventInfoFromEvent(pending.msg.Event))
 }
