@@ -109,7 +109,9 @@ arrives as an edit.
 
 A failing source event is replayed with backoff rather than skipped. An update
 for a message that is no longer in history, or a profile update for a user not
-in durable state, has nothing to project and is acknowledged.
+in durable state, has nothing to project and is acknowledged. So is an event
+type from a newer adapter that this connector doesn't know; it is logged once
+per type. Malformed events still stall the stream.
 
 Source read intents are stored durably per login and account namespace. With the
 supported double-puppet transport, the bridge sends private read/fully-read

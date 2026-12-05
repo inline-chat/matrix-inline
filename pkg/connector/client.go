@@ -2611,9 +2611,19 @@ func (ic *InlineClient) handleSidecarEvent(ctx context.Context, envelope *sideca
 		}
 		return eventHandlingResultError("message notification", ic.queueInlineMessage(ctx, envelope.Event.NewMessageNotification.Message))
 	default:
-		return fmt.Errorf("unsupported Inline sidecar event variant %q", envelope.Event.Type)
+		// A newer adapter sent an event this connector doesn't know. Holding
+		// it would stall every later event, so it's logged and acknowledged.
+		logEvt := ic.loginLog().Debug()
+		if _, seen := loggedUnknownSidecarEvents.LoadOrStore(envelope.Event.Type, struct{}{}); !seen {
+			logEvt = ic.loginLog().Warn()
+		}
+		logEvt.Str("event_type", envelope.Event.Type).Msg("Skipping Inline sidecar event this bridge version doesn't know")
+		return nil
 	}
 }
+
+// loggedUnknownSidecarEvents keeps unknown event types to warn about each once.
+var loggedUnknownSidecarEvents sync.Map
 
 func (ic *InlineClient) refreshInlineUserProfile(ctx context.Context, userID int64) error {
 	limit := uint32(1)

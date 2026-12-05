@@ -260,6 +260,10 @@ func TestEventsThatCanNeverSucceedAreAcknowledged(t *testing.T) {
 	if err := ic.refreshInlineUserProfile(t.Context(), 99); err != nil {
 		t.Fatalf("refresh of a user missing from durable state = %v, want handled", err)
 	}
+	unknown := &sidecar.EventEnvelope{Event: sidecar.ClientEvent{Type: "FutureLosslessEvent"}}
+	if err := ic.handleSidecarEvent(t.Context(), unknown); err != nil {
+		t.Fatalf("event type from a newer adapter = %v, want skipped", err)
+	}
 }
 
 func TestInlineCopyOfMatrixSentTextIsNotAnEdit(t *testing.T) {

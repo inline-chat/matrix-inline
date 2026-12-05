@@ -524,9 +524,18 @@ func TestClientEventDecoderCoversEveryClientVariant(t *testing.T) {
 	}
 }
 
-func TestClientEventDecoderRejectsUnknownAndAmbiguousVariants(t *testing.T) {
+func TestClientEventDecoderKeepsUnknownVariantType(t *testing.T) {
+	var event ClientEvent
+	if err := json.Unmarshal([]byte(`{"FutureLosslessEvent":{"chat_id":7}}`), &event); err != nil {
+		t.Fatalf("Unmarshal() error = %v, want unknown variant decoded", err)
+	}
+	if event.Type != "FutureLosslessEvent" {
+		t.Fatalf("event type = %q, want FutureLosslessEvent", event.Type)
+	}
+}
+
+func TestClientEventDecoderRejectsEmptyAndAmbiguousVariants(t *testing.T) {
 	for name, payload := range map[string]string{
-		"unknown":   `{"FutureLosslessEvent":{}}`,
 		"empty":     `{}`,
 		"ambiguous": `{"ChatUpserted":{"chat_id":7},"ChatDeleted":{"chat_id":7}}`,
 	} {
