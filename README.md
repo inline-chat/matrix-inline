@@ -49,7 +49,7 @@ formatting, read-state limits, workspace access and repairing existing channel r
 
 - An existing Inline account
 - A Matrix homeserver or Beeper bridge deployment
-- Docker and Docker Compose, or Go 1.25 plus Rust 1.96 for native builds
+- Docker and Docker Compose, or Go 1.26 plus Rust 1.96 for native builds
 - A published container image from `ghcr.io/inline-chat/matrix-inline`
 
 Source builds require a local checkout of `inline-chat/inline` named `inline-public` next to this repo

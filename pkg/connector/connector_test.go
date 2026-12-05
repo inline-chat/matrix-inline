@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/id"
 )
 
@@ -89,12 +90,8 @@ func TestValidateConfigRejectsInvalidHiddenDialogsPolicy(t *testing.T) {
 }
 
 func TestStartRequiresSynchronousPortalDelivery(t *testing.T) {
-	previous := bridgev2.PortalEventBuffer
-	bridgev2.PortalEventBuffer = 64
-	t.Cleanup(func() { bridgev2.PortalEventBuffer = previous })
-
-	err := validatePortalEventDelivery()
-	if err == nil || !strings.Contains(err.Error(), "MAUTRIX_PORTAL_EVENT_BUFFER must be 0") {
+	err := validatePortalEventDelivery(&bridgeconfig.BridgeConfig{PortalEventBuffer: 64})
+	if err == nil || !strings.Contains(err.Error(), "portal_event_buffer must be 0") {
 		t.Fatalf("Start() error = %v, want synchronous portal delivery error", err)
 	}
 }

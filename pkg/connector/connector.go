@@ -12,6 +12,7 @@ import (
 	"go.mau.fi/util/configupgrade"
 
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
@@ -120,6 +121,12 @@ var _ bridgev2.NetworkConnector = (*InlineConnector)(nil)
 
 func (ic *InlineConnector) Init(bridge *bridgev2.Bridge) {
 	ic.br = bridge
+	// A buffered portal queue reports success while an event only sits in
+	// memory, which would let a crash lose an acknowledged lossless event.
+	// Portals are created after Init, so they all see the unbuffered value.
+	if bridge.Config != nil {
+		bridge.Config.PortalEventBuffer = 0
+	}
 	registerInlineCommands(bridge)
 }
 
@@ -130,22 +137,22 @@ func (ic *InlineConnector) Start(ctx context.Context) error {
 	if err := ic.validateConfig(); err != nil {
 		return err
 	}
-	if err := validatePortalEventDelivery(); err != nil {
+	if err := validatePortalEventDelivery(ic.br.Config); err != nil {
 		return err
 	}
 	return nil
 }
 
-func validatePortalEventDelivery() error {
-	if bridgev2.PortalEventBuffer == 0 {
+func validatePortalEventDelivery(cfg *bridgeconfig.BridgeConfig) error {
+	if cfg == nil || cfg.PortalEventBuffer == 0 {
 		if bridgev2.EventHandlingTimeoutTicks != int(^uint(0)>>1) {
 			return fmt.Errorf("Inline delivery requires waiting for handler completion without backgrounding")
 		}
 		return nil
 	}
 	return fmt.Errorf(
-		"MAUTRIX_PORTAL_EVENT_BUFFER must be 0 for durable Inline event delivery (got %d)",
-		bridgev2.PortalEventBuffer,
+		"bridge.portal_event_buffer must be 0 for durable Inline event delivery (got %d)",
+		cfg.PortalEventBuffer,
 	)
 }
 

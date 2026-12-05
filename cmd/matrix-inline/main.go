@@ -16,12 +16,9 @@ var (
 
 func main() {
 	// Lossless Inline events are acknowledged only after mautrix has finished
-	// handling them. A buffered portal queue reports success when an event is
-	// merely resident in memory, which creates a crash-loss window between that
-	// report and Matrix projection. Operators may still set the corresponding
-	// mautrix environment variable, but the connector will reject non-zero
-	// values at startup to preserve this delivery invariant.
-	bridgev2.PortalEventBuffer = 0
+	// handling them, so the connector turns the portal event buffer off when
+	// it initializes (see InlineConnector.Init).
+	//
 	// A slow synchronous handler must never be acknowledged while it is still
 	// running. Transport cancellation/timeouts remain responsible for failures.
 	bridgev2.EventHandlingTimeoutTicks = int(^uint(0) >> 1)

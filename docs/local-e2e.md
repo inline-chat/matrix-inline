@@ -14,7 +14,7 @@ account tests.
 ## Requirements
 
 - Docker and Docker Compose
-- Go 1.25
+- Go 1.26
 - Rust 1.96
 - `curl`
 - `jq`
