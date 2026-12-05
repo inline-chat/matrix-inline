@@ -28,7 +28,7 @@ chats into Matrix rooms, and send messages between Matrix/Beeper and Inline.
 - [x] Private chats and public/private workspace channel creation from Matrix
 - [x] Add/remove Inline thread participants from Matrix membership changes
 - [x] Rename Inline threads from Matrix
-- [x] Explicit Inline thread deletion from Beeper/Matrix
+- [x] Explicit Inline thread deletion from Beeper/Matrix (for everyone)
 - [x] Management commands for status and reconnect
 - [ ] New Inline account signup or invite-code onboarding
 - [ ] Matrix-native thread UI for Inline reply-thread chats

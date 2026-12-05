@@ -61,12 +61,22 @@ as the parent. Source permissions decide creation and participant access.
 Native child creation, Matrix thread routing, and true group-DM creation are not
 advertised; unsupported thread-history requests return an error.
 
+Deleting a thread or channel room from Matrix deletes it in Inline for every
+participant, so rooms offer only "delete for everyone". A "delete for me"
+request fails without changing Inline.
+
 ## Rich messages, edits and media
 
 Supported formatting includes bold, italic, underline, strikethrough, code,
 preformatted text and safe links. Supported user mentions retain verified
 identity; unknown identities and group mentions remain readable without
 broadcast notifications. Unicode ranges use checked UTF-16 coordinates.
+
+Text and captions from Matrix are accepted up to Inline's 100,000 UTF-16 unit
+limit. Inline text that would not fit in a Matrix event first loses its
+formatting, then is cut with a notice pointing to Inline for the rest. Matrix
+thread replies, custom-emoji reactions and polls fail with an explicit status
+instead of reaching the parent chat or being dropped.
 
 Source revisions prevent stale edits from overwriting accepted content, including
 formatting-only changes. Attachment caption edits reuse the saved Matrix media
