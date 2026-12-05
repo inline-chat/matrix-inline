@@ -363,7 +363,7 @@ func (ic *InlineClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) 
 func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
 	features := &event.RoomFeatures{
 		// Clients cache features by ID: bump the date when they change.
-		ID:            "chat.inline.capabilities.2026_12_05+dm",
+		ID:            "chat.inline.capabilities.2026_12_05_2+dm",
 		MaxTextLength: maxInlineTextUTF16Units,
 		Formatting: event.FormattingFeatureMap{
 			event.FmtBold: event.CapLevelFullySupported, event.FmtItalic: event.CapLevelFullySupported, event.FmtUnderline: event.CapLevelFullySupported, event.FmtStrikethrough: event.CapLevelFullySupported, event.FmtInlineCode: event.CapLevelFullySupported, event.FmtCodeBlock: event.CapLevelFullySupported, event.FmtSyntaxHighlighting: event.CapLevelFullySupported, event.FmtInlineLink: event.CapLevelFullySupported, event.FmtUserLink: event.CapLevelPartialSupport,
@@ -375,16 +375,22 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 		LocationMessage: event.CapLevelPartialSupport,
 		File: event.FileFeatureMap{
 			event.MsgImage: {
+				// Other images arrive converted to JPEG, or as files.
 				MimeTypes: map[string]event.CapabilitySupportLevel{
-					"image/*": event.CapLevelFullySupported,
+					"image/jpeg": event.CapLevelFullySupported,
+					"image/png":  event.CapLevelFullySupported,
+					"image/*":    event.CapLevelPartialSupport,
 				},
 				Caption:          event.CapLevelFullySupported,
 				MaxCaptionLength: maxInlineTextUTF16Units,
 				MaxSize:          int64(maxInlineMediaDownload),
 			},
 			event.MsgVideo: {
+				// Other videos arrive as files.
 				MimeTypes: map[string]event.CapabilitySupportLevel{
-					"video/*": event.CapLevelFullySupported,
+					"video/mp4":       event.CapLevelFullySupported,
+					"video/quicktime": event.CapLevelFullySupported,
+					"video/*":         event.CapLevelPartialSupport,
 				},
 				Caption:          event.CapLevelFullySupported,
 				MaxCaptionLength: maxInlineTextUTF16Units,
@@ -423,7 +429,7 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 		MarkAsUnread:         true,
 	}
 	if portal != nil && portal.OtherUserID == "" {
-		features.ID = "chat.inline.capabilities.2026_12_05+group"
+		features.ID = "chat.inline.capabilities.2026_12_05_2+group"
 		features.State = event.StateFeatureMap{
 			event.StateRoomName.Type: {Level: event.CapLevelFullySupported},
 		}
@@ -544,11 +550,25 @@ func (ic *InlineClient) handleMatrixMediaMessage(ctx context.Context, msg *bridg
 		}
 		return nil, bridgev2.WrapErrorInStatus(fmt.Errorf("failed to download Matrix media: %w", err)).WithStatus(status).WithIsCertain(true).WithSendNotice(true).WithErrorReason(event.MessageStatusGenericError).WithMessage("The bridge couldn't download this file from Matrix.")
 	}
-	request := sidecar.UploadRequest{Peer: sidecar.ChatPeer(chatID), Kind: sidecarUploadKindForMatrix(msg.Content), FileName: optionalString(sanitizeMatrixFileName(msg.Content.GetFileName())), MimeType: optionalString(matrixMediaMimeType(msg.Content)), SizeBytes: uint64Ptr(uint64(len(data))), Caption: nonemptyCaption(caption), Entities: entities, ExternalID: matrixExternalID(msg), RandomID: matrixRandomID(msg), ReplyToMessageID: reply}
+	kind, fileName, mimeType := sidecarUploadKindForMatrix(msg.Content), sanitizeMatrixFileName(msg.Content.GetFileName()), matrixMediaMimeType(msg.Content)
+	var photo preparedPhoto
+	if kind == "photo" {
+		var ok bool
+		if photo, ok = preparePhoto(data, fileName); ok {
+			data, fileName, mimeType = photo.Data, photo.FileName, photo.MimeType
+		} else {
+			// Inline only takes JPEG and PNG photos; the original still arrives as a file.
+			kind = "document"
+		}
+	}
+	request := sidecar.UploadRequest{Peer: sidecar.ChatPeer(chatID), Kind: kind, FileName: optionalString(fileName), MimeType: optionalString(mimeType), SizeBytes: uint64Ptr(uint64(len(data))), Caption: nonemptyCaption(caption), Entities: entities, ExternalID: matrixExternalID(msg), RandomID: matrixRandomID(msg), ReplyToMessageID: reply}
 	if msg.Content.Info != nil {
 		request.Width = uint32PtrFromInt(msg.Content.Info.Width)
 		request.Height = uint32PtrFromInt(msg.Content.Info.Height)
 		request.DurationMS = uint64PtrFromInt(msg.Content.Info.Duration)
+	}
+	if photo.Width > 0 && photo.Height > 0 {
+		request.Width, request.Height = uint32PtrFromInt(photo.Width), uint32PtrFromInt(photo.Height)
 	}
 	mutation, err := ic.Sidecar.Upload(ctx, request, data)
 	if err != nil {
@@ -3772,7 +3792,11 @@ func sidecarUploadKindForMatrix(content *event.MessageEventContent) string {
 	case event.MsgImage:
 		return "photo"
 	case event.MsgVideo:
-		return "video"
+		if inlinePlayableVideo(matrixMediaMimeType(content)) {
+			return "video"
+		}
+		// Inline's apps can't play it; a file still arrives.
+		return "document"
 	case event.MsgAudio:
 		if content.MSC3245Voice != nil {
 			return "voice"
@@ -3781,6 +3805,14 @@ func sidecarUploadKindForMatrix(content *event.MessageEventContent) string {
 	default:
 		return "document"
 	}
+}
+
+func inlinePlayableVideo(mimeType string) bool {
+	switch strings.ToLower(strings.TrimSpace(strings.SplitN(mimeType, ";", 2)[0])) {
+	case "video/mp4", "video/quicktime", "video/x-m4v":
+		return true
+	}
+	return false
 }
 
 func matrixMediaMimeType(content *event.MessageEventContent) string {
