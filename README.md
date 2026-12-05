@@ -198,6 +198,9 @@ network:
 
 Changing the policy does not delete Matrix rooms that were already created.
 
+`dm_only`, `mute_channels_by_default` and name templates are described in
+[operations](docs/operations.md#dms-only-muted-channels-and-names).
+
 ## Configuration
 
 The Docker entrypoint stores bridge state in `/data`:

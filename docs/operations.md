@@ -135,6 +135,34 @@ not left or deleted automatically, but new Inline events for the hidden dialog
 are no longer projected. If the Inline dialog later becomes visible, normal
 reconciliation resumes and fills its missing history from durable state.
 
+### DMs only, muted channels and names
+
+These network options default to the bridge's built-in behavior:
+
+```yaml
+network:
+  # Bridge only direct messages. Threads, workspace channels and workspace
+  # Spaces are skipped, and creating group chats from Matrix is turned off.
+  dm_only: false
+  # Start new workspace channel rooms muted, once, when the room is made.
+  mute_channels_by_default: false
+  # Go templates. {{.Name}} is the built-in name.
+  displayname_template: "{{.Name}}{{if .IsBot}} (bot){{end}}"
+  chat_name_template: "{{if .IsPublic}}#{{end}}{{.Title}}"
+  workspace_name_template: "{{.Name}}"
+```
+
+`dm_only` works like `hidden_dialogs: exclude` for every chat that isn't a DM:
+rooms that already exist are kept, and nothing is changed in Inline.
+
+Templates can use `.Name`, `.DisplayName`, `.FirstName`, `.LastName`,
+`.Username`, `.ID` and `.IsBot` for people; `.Name`, `.Title`, `.Emoji`,
+`.IsPublic` and `.ID` for chats; `.Name` and `.ID` for workspaces. DM rooms take
+the other person's name. A template that doesn't parse, or names a field that
+doesn't exist, stops the bridge at startup. A template that renders blank falls
+back to the built-in name. Existing rooms and ghosts pick up a change on their
+next info refresh.
+
 ## Backups
 
 Stop the bridge before making filesystem-level backups.

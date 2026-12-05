@@ -24,7 +24,7 @@ func (ic *InlineClient) retryIdentityProjection(ctx context.Context) {
 	ic.mu.Lock()
 	dialogs := make([]sidecar.DialogRecord, 0, len(ic.dialogs))
 	for _, dialog := range ic.dialogs {
-		if dialog.StructureKnown && (policy == hiddenDialogsInclude || dialog.ChatListHidden == nil || !*dialog.ChatListHidden) {
+		if dialog.StructureKnown && (!ic.dmOnly || isDMDialog(dialog)) && (policy == hiddenDialogsInclude || dialog.ChatListHidden == nil || !*dialog.ChatListHidden) {
 			dialogs = append(dialogs, dialog)
 		}
 	}

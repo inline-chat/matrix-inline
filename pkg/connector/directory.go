@@ -77,7 +77,7 @@ func (ic *InlineClient) resolveInlineIdentifier(ctx context.Context, identifier 
 		}
 	}
 	ic.cacheUsers([]sidecar.UserRecord{user})
-	response := &bridgev2.ResolveIdentifierResponse{UserID: makeUserID(strconv.FormatInt(user.UserID, 10)), UserInfo: userInfoFromRecord(user)}
+	response := &bridgev2.ResolveIdentifierResponse{UserID: makeUserID(strconv.FormatInt(user.UserID, 10)), UserInfo: ic.userInfoFromRecord(user)}
 	if createChat {
 		chat, err := ic.createDMWithUserID(ctx, user.UserID)
 		if err != nil {
@@ -117,7 +117,7 @@ func (ic *InlineClient) SearchUsers(ctx context.Context, query string) ([]*bridg
 	for _, userID := range ids {
 		user := unique[userID]
 		ic.cacheUsers([]sidecar.UserRecord{user})
-		result = append(result, &bridgev2.ResolveIdentifierResponse{UserID: networkid.UserID(strconv.FormatInt(userID, 10)), UserInfo: userInfoFromRecord(user)})
+		result = append(result, &bridgev2.ResolveIdentifierResponse{UserID: networkid.UserID(strconv.FormatInt(userID, 10)), UserInfo: ic.userInfoFromRecord(user)})
 	}
 	return result, nil
 }

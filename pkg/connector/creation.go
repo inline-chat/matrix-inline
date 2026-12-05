@@ -30,6 +30,9 @@ func inlineGroupCreationCapabilities() map[string]bridgev2.GroupTypeCapabilities
 }
 
 func (ic *InlineClient) createInlineGroup(ctx context.Context, params *bridgev2.GroupCreateParams) (*bridgev2.CreateChatResponse, error) {
+	if ic.dmOnly {
+		return nil, errDMOnlyGroupCreation
+	}
 	request, participantIDs, err := ic.inlineGroupRequest(params)
 	if err != nil {
 		return nil, err

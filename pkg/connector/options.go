@@ -1,0 +1,218 @@
+package connector
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"strings"
+	"text/template"
+	"time"
+
+	"github.com/inline-chat/matrix-inline/pkg/sidecar"
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/event"
+)
+
+// Operator options from the network config. Every default keeps the bridge's
+// built-in behavior, because older configs are not upgraded with new keys.
+
+type userNameParams struct {
+	Name        string // the bridge's built-in name
+	DisplayName string
+	FirstName   string
+	LastName    string
+	Username    string
+	ID          int64
+	IsBot       bool
+}
+
+type chatNameParams struct {
+	Name     string // emoji and title, the bridge's built-in name
+	Title    string
+	Emoji    string
+	IsPublic bool
+	ID       int64
+}
+
+type workspaceNameParams struct {
+	Name string
+	ID   int64
+}
+
+// nameTemplates is nil when every template is the default. A template that
+// fails or renders blank falls back to the built-in name, so one bad record
+// never blanks a room or a ghost.
+type nameTemplates struct {
+	user      *template.Template
+	chat      *template.Template
+	workspace *template.Template
+}
+
+func parseNameTemplates(cfg Config) (*nameTemplates, error) {
+	names := &nameTemplates{}
+	for _, field := range []struct {
+		key    string
+		value  string
+		sample any
+		dest   **template.Template
+	}{
+		{"displayname_template", cfg.DisplaynameTemplate, userNameParams{}, &names.user},
+		{"chat_name_template", cfg.ChatNameTemplate, chatNameParams{}, &names.chat},
+		{"workspace_name_template", cfg.WorkspaceNameTemplate, workspaceNameParams{}, &names.workspace},
+	} {
+		value := strings.TrimSpace(field.value)
+		if value == "" || value == "{{.Name}}" {
+			continue
+		}
+		parsed, err := template.New(field.key).Parse(value)
+		if err == nil {
+			// A misspelled field only fails when run, so run it once now.
+			err = parsed.Execute(io.Discard, field.sample)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("invalid %s: %w", field.key, err)
+		}
+		*field.dest = parsed
+	}
+	if names.user == nil && names.chat == nil && names.workspace == nil {
+		return nil, nil
+	}
+	return names, nil
+}
+
+func renderName(tpl *template.Template, data any, fallback string) string {
+	if tpl == nil {
+		return fallback
+	}
+	var out bytes.Buffer
+	if err := tpl.Execute(&out, data); err != nil {
+		return fallback
+	}
+	if name := strings.TrimSpace(out.String()); name != "" {
+		return name
+	}
+	return fallback
+}
+
+func (n *nameTemplates) userName(user sidecar.UserRecord) string {
+	name := inlineUserDisplayName(user)
+	if n == nil || n.user == nil {
+		return name
+	}
+	return renderName(n.user, userNameParams{
+		Name:        name,
+		DisplayName: optionalStringValue(user.DisplayName),
+		FirstName:   optionalStringValue(user.FirstName),
+		LastName:    optionalStringValue(user.LastName),
+		Username:    optionalStringValue(user.Username),
+		ID:          user.UserID,
+		IsBot:       user.IsBot != nil && *user.IsBot,
+	}, name)
+}
+
+// chatName is empty when the chat has no title, as before, so callers keep
+// falling back to the chat ID.
+func (n *nameTemplates) chatName(dialog sidecar.DialogRecord) string {
+	name := dialogDisplayName(dialog)
+	if n == nil || n.chat == nil || name == "" {
+		return name
+	}
+	return renderName(n.chat, chatNameParams{
+		Name:     name,
+		Title:    optionalStringValue(dialog.Title),
+		Emoji:    optionalStringValue(dialog.Emoji),
+		IsPublic: dialog.IsPublic != nil && *dialog.IsPublic,
+		ID:       dialog.ChatID,
+	}, name)
+}
+
+func (n *nameTemplates) workspaceName(space *WorkspaceNavigation) string {
+	if n == nil || n.workspace == nil {
+		return space.Name
+	}
+	return renderName(n.workspace, workspaceNameParams{Name: space.Name, ID: space.SpaceID}, space.Name)
+}
+
+func (ic *InlineClient) userInfoFromRecord(user sidecar.UserRecord) *bridgev2.UserInfo {
+	name := ic.names.userName(user)
+	return &bridgev2.UserInfo{
+		Name:   &name,
+		Avatar: inlineUserAvatar(user),
+		IsBot:  user.IsBot,
+	}
+}
+
+func (ic *InlineClient) dialogName(dialog sidecar.DialogRecord) *string {
+	if displayName := ic.names.chatName(dialog); displayName != "" {
+		return optionalString(displayName)
+	}
+	return optionalString(fmt.Sprint(dialog.ChatID))
+}
+
+// With dm_only a new group chat would never reach Matrix, so none is offered.
+func (ic *InlineConnector) groupCreationCapabilities() map[string]bridgev2.GroupTypeCapabilities {
+	if ic.Config.DMOnly {
+		return nil
+	}
+	return inlineGroupCreationCapabilities()
+}
+
+var errDMOnlyGroupCreation = mautrix.MForbidden.WithMessage("This bridge only bridges Inline direct messages, so it can't create group chats.")
+
+func connectorForLogin(login *bridgev2.UserLogin) *InlineConnector {
+	if login != nil && login.Bridge != nil {
+		if connector, ok := login.Bridge.Network.(*InlineConnector); ok {
+			return connector
+		}
+	}
+	return nil
+}
+
+// A new room starts muted when Inline already mutes the chat, or when it is a
+// workspace channel and mute_channels_by_default is on. Only room creation
+// applies it (see chatInfoForPortal), so a later unmute in Matrix stays.
+func (ic *InlineClient) mutedAtCreation(dialog sidecar.DialogRecord) bool {
+	if dialog.NotificationMode != nil && *dialog.NotificationMode == string(sidecar.DialogNotificationNone) {
+		return true
+	}
+	return ic.muteChannelsByDefault && !isDMDialog(dialog) && dialog.SpaceID != nil
+}
+
+// The creation mute comes back from Matrix as a mute event. Recording it lets
+// HandleMute skip that echo instead of muting the chat in Inline too.
+const seededMuteEchoWindow = 10 * time.Minute
+
+func (ic *InlineClient) chatInfoForPortal(portal *bridgev2.Portal, info *bridgev2.ChatInfo) *bridgev2.ChatInfo {
+	info = preserveExistingRoomClassification(portal, info)
+	if info == nil || info.UserLocal == nil || portal == nil {
+		return info
+	}
+	if portal.MXID != "" {
+		copy := *info
+		copy.UserLocal = nil
+		return &copy
+	}
+	if chatID, err := chatIDFromPortal(portal); err == nil {
+		ic.mu.Lock()
+		if ic.seededMutes == nil {
+			ic.seededMutes = make(map[int64]time.Time)
+		}
+		ic.seededMutes[chatID] = time.Now()
+		ic.mu.Unlock()
+	}
+	return info
+}
+
+func (ic *InlineClient) takeSeededMute(chatID int64) bool {
+	ic.mu.Lock()
+	defer ic.mu.Unlock()
+	seededAt, ok := ic.seededMutes[chatID]
+	delete(ic.seededMutes, chatID)
+	return ok && time.Since(seededAt) < seededMuteEchoWindow
+}
+
+func mutedForeverInfo() *bridgev2.UserLocalPortalInfo {
+	mutedUntil := event.MutedForever
+	return &bridgev2.UserLocalPortalInfo{MutedUntil: &mutedUntil}
+}
