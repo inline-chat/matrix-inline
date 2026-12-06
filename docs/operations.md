@@ -229,6 +229,11 @@ deploying a server that omits `core_sync_schema_revision`. The sidecar continues
 to validate explicit sequence accounting and page structure; the health field
 with that name is informational and retained only for protocol-v4 compatibility.
 
+`v0.3.0` moves the adapter to protocol 6 and mautrix-go to `v0.33.0`, which
+migrates the bridge database from schema v29 to v33 on first start. Keep the
+backup until the update is verified; see
+[agent-update-v0.3.0.md](agent-update-v0.3.0.md).
+
 Docker image updates:
 
 ```sh
@@ -313,5 +318,5 @@ message, so later messages wait behind it.
 - Run:
 
 ```sh
-curl -fsS -H "X-Inline-Protocol-Version: 5" -X POST http://127.0.0.1:29342/rpc/resume | jq .
+curl -fsS -H "X-Inline-Protocol-Version: 6" -X POST http://127.0.0.1:29342/rpc/resume | jq .
 ```
