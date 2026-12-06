@@ -776,7 +776,8 @@ func (evt *ClientEvent) UnmarshalJSON(data []byte) error {
 			}
 			evt.NewMessageNotification = &value
 		default:
-			return fmt.Errorf("unsupported Inline sidecar event variant %q", typ)
+			// A newer adapter's event: keep the type so the connector can log
+			// and acknowledge it instead of stalling the stream.
 		}
 		return nil
 	}

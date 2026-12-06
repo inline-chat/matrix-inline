@@ -1346,7 +1346,7 @@ func TestMatrixSendResponseRejectsTerminalOrUnknownTransactionState(t *testing.T
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := ic.matrixSendResponse(nil, 7, mutation); err == nil {
+			if _, err := ic.matrixSendResponse(nil, 7, mutation, ""); err == nil {
 				t.Fatal("matrixSendResponse() error = nil, want explicit failure")
 			}
 		})

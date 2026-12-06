@@ -101,6 +101,18 @@ work. History coverage is separate from live arrivals; a newer live message does
 not skip an older history page. Failed backfill conversion returns an error so
 its cursor does not silently advance. Backfill itself does not mark the room read.
 
+A send that Inline hasn't confirmed when the request returns stays pending
+until Inline's copy of the message arrives or the transaction fails, for at most
+two minutes. Inline's copy of text sent or edited from Matrix is recorded as the
+baseline rather than shown as an edit; only text Inline changed afterwards
+arrives as an edit.
+
+A failing source event is replayed with backoff rather than skipped. An update
+for a message that is no longer in history, or a profile update for a user not
+in durable state, has nothing to project and is acknowledged. So is an event
+type from a newer adapter that this connector doesn't know; it is logged once
+per type. Malformed events still stall the stream.
+
 Source read intents are stored durably per login and account namespace. With the
 supported double-puppet transport, the bridge sends private read/fully-read
 markers only for a verified prefix of the Matrix timeline. An unread or unmapped

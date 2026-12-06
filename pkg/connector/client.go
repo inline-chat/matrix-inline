@@ -26,6 +26,7 @@ import (
 	"maunium.net/go/mautrix/event"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
+	"github.com/rs/zerolog"
 )
 
 const (
@@ -45,6 +46,17 @@ const (
 	maxInlineMediaDownload    = 100 << 20
 	maxInlineAvatarDownload   = 8 << 20
 )
+
+// Variables rather than constants so tests can shorten them.
+var (
+	connectRetryInitialDelay    = 2 * time.Second
+	connectRetryMaxDelay        = 5 * time.Minute
+	sidecarEventReconnectMaxLag = time.Minute
+)
+
+// A healthy stream drops now and then; only repeated failures are worth
+// reporting as a disconnect.
+const sidecarEventDisconnectReportAfter = 3
 
 var errInlineRateLimited = errors.New("inline rate limited")
 var errBridgeRecoveryIncomplete = errors.New("Inline bridge recovery pass incomplete")
@@ -98,8 +110,12 @@ type InlineClient struct {
 	readProjectionCursor   int64
 	readProjectionAttempts map[int64]time.Time
 
-	runCancel context.CancelFunc
-	wg        sync.WaitGroup
+	pendingSendsMu sync.Mutex
+	pendingSends   map[networkid.TransactionID]pendingSend
+
+	runCancel    context.CancelFunc
+	connectRetry *connectRetryRun
+	wg           sync.WaitGroup
 }
 
 var _ bridgev2.NetworkAPI = (*InlineClient)(nil)
@@ -122,28 +138,46 @@ var _ bridgev2.GroupCreatingNetworkAPI = (*InlineClient)(nil)
 
 func (ic *InlineClient) Connect(ctx context.Context) {
 	ic.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnecting})
+	switch ic.connectAttempt(ctx, 1) {
+	case connectReady:
+		ic.startSidecarLoops(ctx)
+	case connectNotReady:
+		ic.startConnectRetry(ctx)
+	}
+}
+
+type connectOutcome int
+
+const (
+	// connectNotReady: the adapter isn't reachable or ready yet. No user action
+	// helps, so keep trying.
+	connectNotReady connectOutcome = iota
+	connectReady
+	// connectStopped: the session needs a new login.
+	connectStopped
+)
+
+// connectRetryRun is one background retry of Connect. Disconnect cancels it.
+type connectRetryRun struct {
+	cancel context.CancelFunc
+}
+
+func (ic *InlineClient) connectAttempt(ctx context.Context, attempt int) connectOutcome {
+	log := ic.loginLog().With().Int("connect_attempt", attempt).Logger()
 	current, err := ic.Sidecar.Status(ctx)
 	if err != nil {
 		ic.setLoggedIn(false)
-		ic.UserLogin.BridgeState.Send(status.BridgeState{
-			StateEvent: status.StateTransientDisconnect,
-			Error:      "inline-sidecar-unreachable",
-			Message:    err.Error(),
-			UserAction: status.UserActionRestart,
-		})
-		return
+		log.Warn().Err(err).Msg("Inline adapter is unreachable; will retry connecting")
+		ic.sendConnectRetryState("inline-sidecar-unreachable", "Waiting for the Inline adapter to start")
+		return connectNotReady
 	}
 	if current.Status == sidecar.StatusDisconnected {
 		current, err = ic.Sidecar.Resume(ctx)
 		if err != nil {
 			ic.setLoggedIn(false)
-			ic.UserLogin.BridgeState.Send(status.BridgeState{
-				StateEvent: status.StateTransientDisconnect,
-				Error:      "inline-sidecar-resume-failed",
-				Message:    err.Error(),
-				UserAction: status.UserActionRestart,
-			})
-			return
+			log.Warn().Err(err).Msg("Inline session resume failed; will retry connecting")
+			ic.sendConnectRetryState("inline-sidecar-resume-failed", "Waiting for the Inline session to resume")
+			return connectNotReady
 		}
 	}
 
@@ -152,7 +186,7 @@ func (ic *InlineClient) Connect(ctx context.Context) {
 		ic.setLoggedIn(true)
 		ic.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
 		ic.ensureRemoteProfile(ctx)
-		ic.startSidecarLoops(ctx)
+		return connectReady
 	case sidecar.StatusReconnecting:
 		ic.setLoggedIn(true)
 		ic.UserLogin.BridgeState.Send(status.BridgeState{
@@ -161,29 +195,88 @@ func (ic *InlineClient) Connect(ctx context.Context) {
 			Message:    "Inline sidecar is reconnecting",
 		})
 		ic.ensureRemoteProfile(ctx)
-		ic.startSidecarLoops(ctx)
+		return connectReady
 	case sidecar.StatusAuthRequired, sidecar.StatusAuthExpired, sidecar.StatusLoggedOut:
 		ic.setLoggedIn(false)
 		ic.markBadCredentials("inline-auth-required", "Inline session needs relogin")
+		return connectStopped
 	default:
 		ic.setLoggedIn(false)
-		ic.UserLogin.BridgeState.Send(status.BridgeState{
-			StateEvent: status.StateTransientDisconnect,
-			Error:      "inline-not-connected",
-			Message:    fmt.Sprintf("Inline sidecar status is %s", current.Status),
-			UserAction: status.UserActionRestart,
-		})
+		log.Info().Str("sidecar_status", string(current.Status)).Msg("Inline session isn't connected yet; will retry connecting")
+		ic.sendConnectRetryState("inline-not-connected", "Waiting for Inline to connect")
+		return connectNotReady
 	}
+}
+
+func (ic *InlineClient) sendConnectRetryState(code status.BridgeStateErrorCode, message string) {
+	ic.UserLogin.BridgeState.Send(status.BridgeState{
+		StateEvent: status.StateTransientDisconnect,
+		Error:      code,
+		Message:    message,
+	})
+}
+
+func (ic *InlineClient) startConnectRetry(ctx context.Context) {
+	ic.mu.Lock()
+	if ic.runCancel != nil || ic.connectRetry != nil {
+		ic.mu.Unlock()
+		return
+	}
+	retryCtx, cancel := context.WithCancel(ctx)
+	run := &connectRetryRun{cancel: cancel}
+	ic.connectRetry = run
+	ic.wg.Add(1)
+	ic.mu.Unlock()
+
+	go ic.retryConnect(ctx, retryCtx, run)
+}
+
+// retryConnect keeps trying with exponential backoff until the adapter is
+// ready (then starts the sync loops) or the session needs a new login.
+func (ic *InlineClient) retryConnect(parent, ctx context.Context, run *connectRetryRun) {
+	defer ic.wg.Done()
+	defer run.cancel()
+	delay := connectRetryInitialDelay
+	for attempt := 2; ; attempt++ {
+		select {
+		case <-ctx.Done():
+			ic.endConnectRetry(run)
+			return
+		case <-time.After(delay):
+		}
+		switch ic.connectAttempt(ctx, attempt) {
+		case connectReady:
+			ic.startSidecarLoopsFor(parent, run)
+			return
+		case connectStopped:
+			ic.endConnectRetry(run)
+			return
+		}
+		delay = min(delay*2, connectRetryMaxDelay)
+	}
+}
+
+func (ic *InlineClient) endConnectRetry(run *connectRetryRun) {
+	ic.mu.Lock()
+	if ic.connectRetry == run {
+		ic.connectRetry = nil
+	}
+	ic.mu.Unlock()
 }
 
 func (ic *InlineClient) Disconnect() {
 	ic.mu.Lock()
 	cancel := ic.runCancel
 	ic.runCancel = nil
+	retry := ic.connectRetry
+	ic.connectRetry = nil
 	ic.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
+	}
+	if retry != nil {
+		retry.cancel()
 	}
 	ic.wg.Wait()
 }
@@ -390,7 +483,7 @@ func (ic *InlineClient) handleMatrixTextMessage(ctx context.Context, msg *bridge
 	if err != nil {
 		return nil, bridgev2.WrapErrorInStatus(fmt.Errorf("Inline sidecar send failed: %w", err)).WithErrorAsMessage().WithIsCertain(sidecarErrorIsCertain(err)).WithSendNotice(true).WithErrorReason(event.MessageStatusGenericError)
 	}
-	return ic.matrixSendResponse(msg, chatID, mutation)
+	return ic.matrixSendResponse(msg, chatID, mutation, text)
 }
 
 func (ic *InlineClient) handleMatrixMediaMessage(ctx context.Context, msg *bridgev2.MatrixMessage, chatID int64) (*bridgev2.MatrixMessageResponse, error) {
@@ -416,10 +509,10 @@ func (ic *InlineClient) handleMatrixMediaMessage(ctx context.Context, msg *bridg
 	if err != nil {
 		return nil, bridgev2.WrapErrorInStatus(fmt.Errorf("Inline sidecar media send failed: %w", err)).WithErrorAsMessage().WithIsCertain(sidecarErrorIsCertain(err)).WithSendNotice(true).WithErrorReason(event.MessageStatusGenericError)
 	}
-	return ic.matrixSendResponse(msg, chatID, mutation)
+	return ic.matrixSendResponse(msg, chatID, mutation, caption)
 }
 
-func (ic *InlineClient) matrixSendResponse(msg *bridgev2.MatrixMessage, chatID int64, mutation *sidecar.MessageMutation) (*bridgev2.MatrixMessageResponse, error) {
+func (ic *InlineClient) matrixSendResponse(msg *bridgev2.MatrixMessage, chatID int64, mutation *sidecar.MessageMutation, sentText string) (*bridgev2.MatrixMessageResponse, error) {
 	if mutation == nil {
 		return nil, bridgev2.WrapErrorInStatus(errors.New("Inline sidecar send returned an empty mutation")).
 			WithErrorAsMessage().
@@ -440,14 +533,24 @@ func (ic *InlineClient) matrixSendResponse(msg *bridgev2.MatrixMessage, chatID i
 			WithSendNotice(true).
 			WithErrorReason(event.MessageStatusGenericError)
 	case sidecar.TransactionQueued, sidecar.TransactionSent, sidecar.TransactionAcked:
-		return nil, bridgev2.WrapErrorInStatus(fmt.Errorf(
-			"Inline send %s is not final yet; retrying with the same transaction",
-			mutation.Transaction.TransactionID,
-		)).
-			WithErrorAsMessage().
-			WithIsCertain(false).
-			WithSendNotice(false).
-			WithErrorReason(event.MessageStatusGenericError)
+		txnID := networkid.TransactionID(mutation.Transaction.TransactionID)
+		if msg == nil || msg.Event == nil || msg.Portal == nil || txnID == "" {
+			return nil, bridgev2.WrapErrorInStatus(fmt.Errorf("Inline send %q is not final yet", txnID)).
+				WithMessage("Inline hasn't confirmed this message yet").
+				WithIsCertain(false).
+				WithSendNotice(false).
+				WithErrorReason(event.MessageStatusGenericError)
+		}
+		// Inline's copy of the message (matched by transaction) or a failed
+		// transaction resolves the Matrix event; the outgoing timeout bounds it.
+		pending := &database.Message{
+			SenderID:  ic.GetUserID(),
+			Timestamp: time.Now(),
+			Metadata:  matrixSentMetadata(msg.Content, sentText),
+		}
+		msg.AddPendingToSave(pending, txnID, nil)
+		ic.trackPendingSend(txnID, msg)
+		return &bridgev2.MatrixMessageResponse{DB: pending, Pending: true}, nil
 	case sidecar.TransactionCompleted:
 		if mutation.MessageID == nil {
 			return nil, bridgev2.WrapErrorInStatus(errors.New("completed Inline send did not include a message ID")).
@@ -472,7 +575,7 @@ func (ic *InlineClient) matrixSendResponse(msg *bridgev2.MatrixMessage, chatID i
 	return &bridgev2.MatrixMessageResponse{
 		DB: &database.Message{
 			ID:        makeMessageID(chatID, *mutation.MessageID),
-			Metadata:  &MessageMetadata{MatrixContent: cloneMatrixContent(msg.Content), MediaHandled: effectiveMatrixMessageType(msg.Content) != event.MsgText},
+			Metadata:  matrixSentMetadata(msg.Content, sentText),
 			SenderID:  ic.GetUserID(),
 			Timestamp: time.Now(),
 		},
@@ -519,6 +622,7 @@ func (ic *InlineClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.Matr
 		msg.EditTarget.Metadata = metadata
 	}
 	metadata.MatrixContent = cloneMatrixContent(msg.Content)
+	metadata.MatrixSentTextDigest = matrixSentTextDigest(text)
 	msg.EditTarget.EditCount++
 	return nil
 }
@@ -795,7 +899,24 @@ func (ic *InlineClient) HandleMatrixTyping(ctx context.Context, msg *bridgev2.Ma
 }
 
 func (ic *InlineClient) startSidecarLoops(ctx context.Context) {
+	ic.startSidecarLoopsFor(ctx, nil)
+}
+
+// startSidecarLoopsFor starts the loops unless they already run. A connect
+// retry may start them only while it is still current, so a Disconnect that
+// raced the retry wins.
+func (ic *InlineClient) startSidecarLoopsFor(ctx context.Context, retry *connectRetryRun) {
 	ic.mu.Lock()
+	if retry != nil {
+		if ic.connectRetry != retry {
+			ic.mu.Unlock()
+			return
+		}
+		ic.connectRetry = nil
+	} else if ic.connectRetry != nil {
+		ic.connectRetry.cancel()
+		ic.connectRetry = nil
+	}
 	if ic.runCancel != nil {
 		ic.mu.Unlock()
 		return
@@ -1685,6 +1806,14 @@ func (ic *InlineClient) logBackfillConversionError(err error, record sidecar.Mes
 func (ic *InlineClient) consumeSidecarEvents(ctx context.Context) {
 	defer ic.wg.Done()
 
+	// failures counts consecutive reconnects without progress. It drives the
+	// backoff and decides when a drop is worth reporting as a disconnect.
+	failures := 0
+	wait := func(reason string, err error, envelope *sidecar.EventEnvelope) bool {
+		failures++
+		return ic.waitBeforeEventReconnect(ctx, reason, err, failures, envelope) == nil
+	}
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return
@@ -1692,7 +1821,7 @@ func (ic *InlineClient) consumeSidecarEvents(ctx context.Context) {
 
 		health, err := ic.Sidecar.Health(ctx)
 		if err != nil {
-			if err := ic.waitBeforeEventReconnect(ctx, err); err != nil {
+			if !wait("health check failed", err, nil) {
 				return
 			}
 			continue
@@ -1700,7 +1829,7 @@ func (ic *InlineClient) consumeSidecarEvents(ctx context.Context) {
 		namespace, generation, afterSequence := ic.sidecarEventCursor()
 		if generation == "" {
 			if err := ic.persistSidecarEventCursor(ctx, health.EventGeneration, afterSequence); err != nil {
-				if err := ic.waitBeforeEventReconnect(ctx, err); err != nil {
+				if !wait("cursor save failed", err, nil) {
 					return
 				}
 				continue
@@ -1708,7 +1837,7 @@ func (ic *InlineClient) consumeSidecarEvents(ctx context.Context) {
 			generation = health.EventGeneration
 		} else if health.EventGeneration != generation {
 			if err := ic.recoverSidecarGenerationChange(ctx, health.EventGeneration); err != nil {
-				if err := ic.waitBeforeEventReconnect(ctx, err); err != nil {
+				if !wait("generation recovery failed", err, nil) {
 					return
 				}
 				continue
@@ -1724,7 +1853,7 @@ func (ic *InlineClient) consumeSidecarEvents(ctx context.Context) {
 					err = recoveryErr
 				}
 			}
-			if err := ic.waitBeforeEventReconnect(ctx, err); err != nil {
+			if !wait("stream open failed", err, nil) {
 				return
 			}
 			continue
@@ -1732,26 +1861,36 @@ func (ic *InlineClient) consumeSidecarEvents(ctx context.Context) {
 
 		if err := ic.refreshSidecarStatus(ctx); err != nil {
 			_ = stream.Close(websocket.StatusNormalClosure, "status check failed")
-			if err := ic.waitBeforeEventReconnect(ctx, err); err != nil {
+			if !wait("status check failed", err, nil) {
 				return
 			}
 			continue
 		}
+		openedAt := time.Now()
 		for {
 			envelope, err := stream.Recv(ctx)
 			if err != nil {
 				_ = stream.Close(websocket.StatusNormalClosure, "reconnect")
-				if err := ic.waitBeforeEventReconnect(ctx, err); err != nil {
+				if time.Since(openedAt) > sidecarEventReconnectMaxLag {
+					// A stream that stayed up for a while dropped once; that's
+					// a fresh blip, not part of an earlier failure streak.
+					failures = 0
+				}
+				if !wait("stream dropped", err, nil) {
 					return
 				}
 				break
 			}
+			_, _, before := ic.sidecarEventCursor()
 			if err := ic.handleSequencedSidecarEvent(ctx, envelope); err != nil {
 				_ = stream.Close(websocket.StatusNormalClosure, "sequence recovery")
-				if err := ic.waitBeforeEventReconnect(ctx, err); err != nil {
+				if !wait("event handling failed", err, envelope) {
 					return
 				}
 				break
+			}
+			if _, _, after := ic.sidecarEventCursor(); after > before {
+				failures = 0
 			}
 		}
 	}
@@ -1769,24 +1908,50 @@ func (ic *InlineClient) refreshSidecarStatus(ctx context.Context) error {
 	return nil
 }
 
-func (ic *InlineClient) waitBeforeEventReconnect(ctx context.Context, err error) error {
+// waitBeforeEventReconnect backs off before the stream is reopened. A failing
+// lossless event is replayed, not skipped, so its replays slow down and get
+// logged with what the event was.
+func (ic *InlineClient) waitBeforeEventReconnect(ctx context.Context, reason string, err error, failures int, envelope *sidecar.EventEnvelope) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	bridgeError := status.BridgeStateErrorCode("inline-sidecar-events-disconnected")
-	message := err.Error()
-	if errors.Is(err, sidecar.ErrEventReplayUnavailable) {
-		bridgeError = status.BridgeStateErrorCode("inline-sidecar-replay-unavailable")
-		message = "Inline sidecar event history is no longer retained; bridge reconciliation is required"
-	}
-	ic.UserLogin.BridgeState.Send(status.BridgeState{
-		StateEvent: status.StateTransientDisconnect,
-		Error:      bridgeError,
-		Message:    message,
-	})
-	delay := sidecarEventReconnectLag
+	delay := sidecarEventReconnectDelay(failures)
 	if isRateLimitedError(err) {
 		delay = rateLimitRetryDelay(err, dialogRateLimitCooldown)
+	}
+	replayGap := errors.Is(err, sidecar.ErrEventReplayUnavailable)
+
+	logEvt := ic.loginLog().Info()
+	if failures >= sidecarEventDisconnectReportAfter || replayGap {
+		logEvt = ic.loginLog().Warn()
+	}
+	logEvt = logEvt.Err(err).Str("reason", reason).Int("attempt", failures).Dur("retry_in", delay)
+	if envelope != nil {
+		logEvt = logEvt.Str("event_type", envelope.Event.Type)
+		if envelope.Sequence != nil {
+			logEvt = logEvt.Uint64("sequence", *envelope.Sequence)
+		}
+		if chatID, messageID := sidecarEventTarget(envelope); chatID != 0 {
+			logEvt = logEvt.Int64("chat_id", chatID)
+			if messageID != 0 {
+				logEvt = logEvt.Int64("message_id", messageID)
+			}
+		}
+	}
+	logEvt.Msg("Inline event stream interrupted; reconnecting")
+
+	if replayGap {
+		ic.UserLogin.BridgeState.Send(status.BridgeState{
+			StateEvent: status.StateTransientDisconnect,
+			Error:      "inline-sidecar-replay-unavailable",
+			Message:    "Inline sidecar event history is no longer retained; bridge reconciliation is required",
+		})
+	} else if failures >= sidecarEventDisconnectReportAfter {
+		ic.UserLogin.BridgeState.Send(status.BridgeState{
+			StateEvent: status.StateTransientDisconnect,
+			Error:      "inline-sidecar-events-disconnected",
+			Message:    "Reconnecting to the Inline adapter",
+		})
 	}
 	select {
 	case <-ctx.Done():
@@ -1794,6 +1959,41 @@ func (ic *InlineClient) waitBeforeEventReconnect(ctx context.Context, err error)
 	case <-time.After(delay):
 		return nil
 	}
+}
+
+func sidecarEventReconnectDelay(failures int) time.Duration {
+	delay := sidecarEventReconnectLag
+	for i := 1; i < failures && delay < sidecarEventReconnectMaxLag; i++ {
+		delay *= 2
+	}
+	return min(delay, sidecarEventReconnectMaxLag)
+}
+
+// sidecarEventTarget names the chat and message an event is about, for logs.
+func sidecarEventTarget(envelope *sidecar.EventEnvelope) (chatID, messageID int64) {
+	if envelope == nil {
+		return 0, 0
+	}
+	evt := envelope.Event
+	switch {
+	case evt.MessageStored != nil:
+		return evt.MessageStored.Message.ChatID, evt.MessageStored.Message.MessageID
+	case evt.NewMessageNotification != nil:
+		return evt.NewMessageNotification.Message.ChatID, evt.NewMessageNotification.Message.MessageID
+	case evt.MessageUpserted != nil:
+		return evt.MessageUpserted.ChatID, evt.MessageUpserted.MessageID
+	case evt.MessageDeleted != nil:
+		return evt.MessageDeleted.ChatID, evt.MessageDeleted.MessageID
+	case evt.ReactionChanged != nil:
+		return evt.ReactionChanged.ChatID, evt.ReactionChanged.MessageID
+	case evt.ChatUpserted != nil:
+		return evt.ChatUpserted.ChatID, 0
+	case evt.ChatParticipantsChanged != nil:
+		return evt.ChatParticipantsChanged.ChatID, 0
+	case evt.ChatHistoryCleared != nil:
+		return evt.ChatHistoryCleared.ChatID, 0
+	}
+	return 0, 0
 }
 
 func (ic *InlineClient) recoverSidecarReplayGap(ctx context.Context, eventErr error) error {
@@ -2248,12 +2448,11 @@ func (ic *InlineClient) handleSidecarEvent(ctx context.Context, envelope *sideca
 		if envelope.Event.TransactionChanged == nil {
 			return errors.New("malformed TransactionChanged sidecar event")
 		}
-		switch sidecar.TransactionState(envelope.Event.TransactionChanged.State) {
-		case sidecar.TransactionQueued, sidecar.TransactionSent, sidecar.TransactionAcked,
-			sidecar.TransactionCompleted, sidecar.TransactionFailed, sidecar.TransactionCancelled:
-			ic.UserLogin.Bridge.Log.Debug().
-				Str("transaction_state", envelope.Event.TransactionChanged.State).
-				Msg("Handled Inline transaction state event")
+		switch state := sidecar.TransactionState(envelope.Event.TransactionChanged.State); state {
+		case sidecar.TransactionQueued, sidecar.TransactionSent, sidecar.TransactionAcked:
+			return nil
+		case sidecar.TransactionCompleted, sidecar.TransactionFailed, sidecar.TransactionCancelled:
+			ic.resolvePendingSend(ctx, envelope.Event.TransactionChanged, state)
 			return nil
 		default:
 			return fmt.Errorf("unsupported Inline transaction state %q", envelope.Event.TransactionChanged.State)
@@ -2412,9 +2611,19 @@ func (ic *InlineClient) handleSidecarEvent(ctx context.Context, envelope *sideca
 		}
 		return eventHandlingResultError("message notification", ic.queueInlineMessage(ctx, envelope.Event.NewMessageNotification.Message))
 	default:
-		return fmt.Errorf("unsupported Inline sidecar event variant %q", envelope.Event.Type)
+		// A newer adapter sent an event this connector doesn't know. Holding
+		// it would stall every later event, so it's logged and acknowledged.
+		logEvt := ic.loginLog().Debug()
+		if _, seen := loggedUnknownSidecarEvents.LoadOrStore(envelope.Event.Type, struct{}{}); !seen {
+			logEvt = ic.loginLog().Warn()
+		}
+		logEvt.Str("event_type", envelope.Event.Type).Msg("Skipping Inline sidecar event this bridge version doesn't know")
+		return nil
 	}
 }
+
+// loggedUnknownSidecarEvents keeps unknown event types to warn about each once.
+var loggedUnknownSidecarEvents sync.Map
 
 func (ic *InlineClient) refreshInlineUserProfile(ctx context.Context, userID int64) error {
 	limit := uint32(1)
@@ -2425,7 +2634,11 @@ func (ic *InlineClient) refreshInlineUserProfile(ctx context.Context, userID int
 	ic.cacheUsers(page.Users)
 	user, ok := ic.cachedUser(userID)
 	if !ok {
-		return fmt.Errorf("updated Inline user %d was not found in durable state", userID)
+		// Nothing durable to project. Failing would replay this event forever
+		// and hold up every later event; the ghost picks up the profile on the
+		// next sync that includes the user.
+		ic.loginLog().Debug().Int64("user_id", userID).Msg("Updated Inline user isn't in durable state; skipping ghost refresh")
+		return nil
 	}
 	ghost, err := ic.UserLogin.Bridge.GetGhostByID(ctx, makeUserID(strconv.FormatInt(userID, 10)))
 	if err != nil {
@@ -2448,11 +2661,26 @@ func (ic *InlineClient) syncMessageUpsert(ctx context.Context, chatID, messageID
 	}
 	ic.cacheUsers(page.Users)
 	for _, msg := range page.Messages {
-		if msg.ChatID == chatID && msg.MessageID == messageID {
+		if msg.ChatID != chatID {
+			return fmt.Errorf("Inline history for chat %d returned a row from chat %d", chatID, msg.ChatID)
+		}
+		if msg.MessageID == messageID {
 			return eventHandlingResultError("message upsert", ic.queueInlineMessage(ctx, msg))
 		}
 	}
-	return fmt.Errorf("Inline message upsert %d/%d was not found in client history", chatID, messageID)
+	// The message is no longer in history (deleted since the update). There is
+	// nothing to bridge, and failing would replay this event forever.
+	ic.loginLog().Debug().Int64("chat_id", chatID).Int64("message_id", messageID).Msg("Updated Inline message is no longer in history; skipping")
+	return nil
+}
+
+// loginLog is the login's logger, or a no-op one for a client without a login.
+func (ic *InlineClient) loginLog() *zerolog.Logger {
+	if ic == nil || ic.UserLogin == nil {
+		nop := zerolog.Nop()
+		return &nop
+	}
+	return &ic.UserLogin.Log
 }
 
 func (ic *InlineClient) handleStatusChanged(evt *sidecar.StatusChangedEvent) {
@@ -3098,11 +3326,59 @@ func upsertExistingInlineMessage(ctx context.Context, portal *bridgev2.Portal, i
 		if fingerprintMatches && (data.Content.Type != "media" || metadata.MediaHandled) {
 			return bridgev2.UpsertResult{}, nil
 		}
+		if adoptInlineCopyOfMatrixText(metadata, data) {
+			return bridgev2.UpsertResult{SaveParts: true}, nil
+		}
 	}
 	return bridgev2.UpsertResult{SubEvents: []bridgev2.RemoteEvent{&simplevent.Message[sidecar.MessageRecord]{
 		EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventEdit, PortalKey: portal.PortalKey, Sender: bridgev2.EventSender{Sender: makeUserID(strconv.FormatInt(data.SenderID, 10)), IsFromMe: data.IsOutgoing}, Timestamp: inlineTimestamp(inlineEditTimestamp(data))},
 		Data:      data, TargetMessage: makeMessageID(data.ChatID, data.MessageID), ConvertEditFunc: convertInlineMessageEdit,
 	}}}, nil
+}
+
+// adoptInlineCopyOfMatrixText recognises Inline's copy of text this bridge sent
+// or edited from Matrix. Matrix already shows that text, so instead of posting
+// an edit it records Inline's version as the new baseline. Text the server
+// changed on the way in still arrives as an edit.
+func adoptInlineCopyOfMatrixText(metadata *MessageMetadata, data sidecar.MessageRecord) bool {
+	if metadata.MatrixSentTextDigest == "" || metadata.MatrixSentTextDigest != matrixSentTextDigest(inlineRecordText(data)) {
+		return false
+	}
+	if data.Content.Type == "media" && !metadata.MediaHandled {
+		return false
+	}
+	metadata.InlineFingerprint = inlineMessageFingerprint(data)
+	metadata.SourceRevision = data.Metadata.Revision
+	metadata.SourceEditTimestamp = data.Metadata.EditTimestamp
+	if data.Content.Type == "media" {
+		metadata.MediaIdentity = inlineMediaIdentity(data.Content)
+	}
+	metadata.MatrixSentTextDigest = ""
+	return true
+}
+
+// inlineRecordText is the text Inline shows for a message: the caption for media.
+func inlineRecordText(data sidecar.MessageRecord) string {
+	if data.Content.Type == "media" {
+		if data.Content.Caption != nil {
+			return *data.Content.Caption
+		}
+		return ""
+	}
+	return data.Content.Text
+}
+
+func matrixSentMetadata(content *event.MessageEventContent, sentText string) *MessageMetadata {
+	return &MessageMetadata{
+		MatrixContent:        cloneMatrixContent(content),
+		MediaHandled:         effectiveMatrixMessageType(content) != event.MsgText,
+		MatrixSentTextDigest: matrixSentTextDigest(sentText),
+	}
+}
+
+func matrixSentTextDigest(text string) string {
+	digest := sha256.Sum256([]byte(strings.TrimSpace(text)))
+	return fmt.Sprintf("%x", digest[:16])
 }
 
 func convertInlineMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data sidecar.MessageRecord) (*bridgev2.ConvertedMessage, error) {
