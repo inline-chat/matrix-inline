@@ -13,7 +13,8 @@ import (
 )
 
 func unsupportedMatrixOperation(err error) error {
-	return bridgev2.WrapErrorInStatus(err).WithErrorAsMessage().WithIsCertain(true).WithSendNotice(true).WithErrorReason(event.MessageStatusUnsupported)
+	// Unsupported is final: retrying the same event cannot succeed.
+	return bridgev2.WrapErrorInStatus(err).WithErrorAsMessage().WithStatus(event.MessageStatusFail).WithIsCertain(true).WithSendNotice(true).WithErrorReason(event.MessageStatusUnsupported)
 }
 
 func (ic *InlineClient) validateMessagePortal(portal *bridgev2.Portal) (int64, error) {

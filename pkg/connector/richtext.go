@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"net/url"
@@ -17,6 +18,12 @@ import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
+
+// Inline's server accepts message text and captions up to 100,000 UTF-16 units
+// (MAX_MESSAGE_TEXT_UTF16_UNITS).
+const maxInlineTextUTF16Units = 100_000
+
+var errInlineTextTooLong = errors.New("This message is too long for Inline (100,000 characters at most)")
 
 // Native entity offsets count UTF-16 code units, not bytes or Unicode scalars.
 // A -1 boundary is the middle of a surrogate pair and must never be sliced.
@@ -111,8 +118,11 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		text = content.GetCaption()
 	}
 	if content.Format != event.FormatHTML || content.FormattedBody == "" || (caption && text == "") {
-		if !utf8.ValidString(text) || utf16Length(text) > 5000 {
-			return "", nil, fmt.Errorf("Inline text must be valid UTF-8 and at most 5000 UTF-16 units")
+		if !utf8.ValidString(text) {
+			return "", nil, fmt.Errorf("Inline text must be valid UTF-8")
+		}
+		if utf16Length(text) > maxInlineTextUTF16Units {
+			return "", nil, errInlineTextTooLong
 		}
 		return text, entities, nil
 	}
@@ -223,8 +233,8 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		if block && node.NextSibling != nil {
 			newline()
 		}
-		if units > 5000 {
-			return fmt.Errorf("Inline text exceeds 5000 UTF-16 units")
+		if units > maxInlineTextUTF16Units {
+			return errInlineTextTooLong
 		}
 		return nil
 	}
@@ -234,8 +244,11 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		}
 	}
 	text = body.String()
-	if !utf8.ValidString(text) || units > 5000 {
+	if !utf8.ValidString(text) {
 		return "", nil, fmt.Errorf("invalid Inline message text")
+	}
+	if units > maxInlineTextUTF16Units {
+		return "", nil, errInlineTextTooLong
 	}
 	sort.SliceStable(entities, func(i, j int) bool {
 		if entities[i].Offset == entities[j].Offset {
@@ -403,5 +416,72 @@ func applyInlineRecordEntities(ctx context.Context, portal *bridgev2.Portal, con
 			}
 		}
 		applyInlineEntities(part.Content, text, data.Metadata.Entities, inlineMentionResolver(portal))
+	}
+}
+
+// Matrix rejects events over 64 KiB, and Inline allows far longer text. An
+// edit carries its text twice (the fallback and m.new_content), so one budget
+// that fits twice keeps both new messages and edits deliverable.
+const maxMatrixTextBytes = 28_000
+
+const matrixTextCutOffNotice = "\n\n… (message cut off, open Inline to read the rest)"
+
+// fitInlineTextForMatrix keeps converted text under maxMatrixTextBytes. It
+// drops the formatted body first and cuts the plain body only when that alone
+// is still too long.
+func fitInlineTextForMatrix(converted *bridgev2.ConvertedMessage) {
+	if converted == nil {
+		return
+	}
+	for _, part := range converted.Parts {
+		if part != nil && part.Content != nil {
+			fitMatrixContentText(part.Content)
+		}
+	}
+}
+
+func fitMatrixContentText(content *event.MessageEventContent) bool {
+	if jsonStringLen(content.Body)+jsonStringLen(content.FormattedBody) <= maxMatrixTextBytes {
+		return false
+	}
+	content.Format = ""
+	content.FormattedBody = ""
+	if jsonStringLen(content.Body) <= maxMatrixTextBytes {
+		return true
+	}
+	budget := maxMatrixTextBytes - jsonStringLen(matrixTextCutOffNotice)
+	used, cut := 0, 0
+	for offset, r := range content.Body {
+		size := jsonRuneLen(r, utf8.RuneLen(r))
+		if used+size > budget {
+			break
+		}
+		used += size
+		cut = offset + utf8.RuneLen(r)
+	}
+	content.Body = strings.TrimRightFunc(content.Body[:cut], func(r rune) bool { return r == ' ' || r == '\n' || r == '\t' }) + matrixTextCutOffNotice
+	return true
+}
+
+// jsonStringLen approximates the encoded size of s inside a JSON event, using
+// encoding/json's escaping (including its HTML escapes).
+func jsonStringLen(s string) int {
+	total := 0
+	for _, r := range s {
+		total += jsonRuneLen(r, utf8.RuneLen(r))
+	}
+	return total
+}
+
+func jsonRuneLen(r rune, size int) int {
+	switch {
+	case r == '"' || r == '\\' || r == '\n' || r == '\r' || r == '\t':
+		return 2
+	case r < 0x20, r == '<', r == '>', r == '&', r == ' ', r == ' ', r == utf8.RuneError:
+		return 6
+	case size < 1:
+		return 6
+	default:
+		return size
 	}
 }

@@ -507,8 +507,8 @@ func TestChatManagementCapabilitiesAreScopedToInlineThreads(t *testing.T) {
 	ic := &InlineClient{}
 	group := testPortal("7")
 	features := ic.GetCapabilities(context.Background(), group)
-	if !features.MarkAsUnread || !features.DeleteChat || !features.DeleteChatForEveryone {
-		t.Fatalf("group capabilities = %#v, want marked unread and delete-chat support", features)
+	if !features.MarkAsUnread || features.DeleteChat || !features.DeleteChatForEveryone {
+		t.Fatalf("group capabilities = %#v, want marked unread and delete-for-everyone only", features)
 	}
 	if name := features.State[event.StateRoomName.Type]; name == nil || name.Level != event.CapLevelFullySupported {
 		t.Fatalf("room-name capability = %#v, want fully supported", name)
@@ -722,7 +722,8 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 		}
 	}
 	if err := ic.HandleMatrixDeleteChat(context.Background(), &bridgev2.MatrixDeleteChat{
-		Portal: portal,
+		Portal:  portal,
+		Content: &event.BeeperChatDeleteEventContent{DeleteForEveryone: true},
 	}); err != nil {
 		t.Fatalf("HandleMatrixDeleteChat() error = %v", err)
 	}

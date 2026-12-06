@@ -261,7 +261,7 @@ func (ic *InlineClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) 
 
 func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
 	features := &event.RoomFeatures{
-		MaxTextLength: 5000,
+		MaxTextLength: maxInlineTextUTF16Units,
 		Formatting: event.FormattingFeatureMap{
 			event.FmtBold: event.CapLevelFullySupported, event.FmtItalic: event.CapLevelFullySupported, event.FmtUnderline: event.CapLevelFullySupported, event.FmtStrikethrough: event.CapLevelFullySupported, event.FmtInlineCode: event.CapLevelFullySupported, event.FmtCodeBlock: event.CapLevelFullySupported, event.FmtSyntaxHighlighting: event.CapLevelFullySupported, event.FmtInlineLink: event.CapLevelFullySupported, event.FmtUserLink: event.CapLevelPartialSupport,
 		},
@@ -271,7 +271,7 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 					"image/*": event.CapLevelFullySupported,
 				},
 				Caption:          event.CapLevelFullySupported,
-				MaxCaptionLength: 5000,
+				MaxCaptionLength: maxInlineTextUTF16Units,
 				MaxSize:          int64(maxInlineMediaDownload),
 			},
 			event.MsgVideo: {
@@ -279,7 +279,7 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 					"video/*": event.CapLevelFullySupported,
 				},
 				Caption:          event.CapLevelFullySupported,
-				MaxCaptionLength: 5000,
+				MaxCaptionLength: maxInlineTextUTF16Units,
 				MaxSize:          int64(maxInlineMediaDownload),
 			},
 			event.MsgAudio: {
@@ -287,7 +287,7 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 					"audio/*": event.CapLevelFullySupported,
 				},
 				Caption:          event.CapLevelPartialSupport,
-				MaxCaptionLength: 5000,
+				MaxCaptionLength: maxInlineTextUTF16Units,
 				MaxSize:          int64(maxInlineMediaDownload),
 			},
 			event.MsgFile: {
@@ -295,16 +295,21 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 					"*/*": event.CapLevelFullySupported,
 				},
 				Caption:          event.CapLevelFullySupported,
-				MaxCaptionLength: 5000,
+				MaxCaptionLength: maxInlineTextUTF16Units,
 				MaxSize:          int64(maxInlineMediaDownload),
 			},
 		},
-		Reply:                event.CapLevelPartialSupport,
-		Edit:                 event.CapLevelFullySupported,
-		Delete:               event.CapLevelFullySupported,
-		Reaction:             event.CapLevelFullySupported,
-		ReactionCount:        1,
-		CustomEmojiReactions: true,
+		Reply: event.CapLevelPartialSupport,
+		// Inline reply threads are separate chats and stay separate rooms, so a
+		// Matrix thread has nowhere to go. Inline has no poll message yet.
+		Thread:        event.CapLevelRejected,
+		Poll:          event.CapLevelRejected,
+		Edit:          event.CapLevelFullySupported,
+		Delete:        event.CapLevelFullySupported,
+		Reaction:      event.CapLevelFullySupported,
+		ReactionCount: 1,
+		// Inline only accepts a single Unicode emoji as a reaction.
+		CustomEmojiReactions: false,
 		ReadReceipts:         true,
 		TypingNotifications:  true,
 		MarkAsUnread:         true,
@@ -318,7 +323,9 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 			event.MemberActionKick:         event.CapLevelFullySupported,
 			event.MemberActionRevokeInvite: event.CapLevelFullySupported,
 		}
-		features.DeleteChat = true
+		// Inline has no personal thread delete: deleting removes the thread for
+		// every participant, so only the for-everyone option is offered.
+		features.DeleteChat = false
 		features.DeleteChatForEveryone = true
 	}
 	return features
@@ -350,6 +357,11 @@ func (ic *InlineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.M
 	chatID, err := ic.validateMessagePortal(msg.Portal)
 	if err != nil {
 		return nil, unsupportedMatrixOperation(err)
+	}
+	if msg.Content.RelatesTo.GetThreadParent() != "" {
+		// Inline reply threads are separate chats. Posting a Matrix thread
+		// reply to the parent chat would show it to everyone there.
+		return nil, unsupportedMatrixOperation(errors.New("Inline doesn't support Matrix threads. Reply in the main chat instead"))
 	}
 	if _, err := ic.validatedReply(msg.Portal, msg.ReplyTo); err != nil {
 		return nil, unsupportedMatrixOperation(err)
@@ -540,11 +552,10 @@ func (ic *InlineClient) HandleMatrixMessageRemove(ctx context.Context, msg *brid
 func (ic *InlineClient) PreHandleMatrixReaction(ctx context.Context, msg *bridgev2.MatrixReaction) (bridgev2.MatrixReactionPreResponse, error) {
 	reaction := strings.TrimSpace(msg.Content.RelatesTo.Key)
 	if reaction == "" {
-		return bridgev2.MatrixReactionPreResponse{}, bridgev2.WrapErrorInStatus(fmt.Errorf("Inline reactions require a non-empty emoji")).
-			WithErrorAsMessage().
-			WithIsCertain(true).
-			WithSendNotice(true).
-			WithErrorReason(event.MessageStatusUnsupported)
+		return bridgev2.MatrixReactionPreResponse{}, unsupportedMatrixOperation(errors.New("Inline reactions require a non-empty emoji"))
+	}
+	if strings.HasPrefix(reaction, "mxc://") {
+		return bridgev2.MatrixReactionPreResponse{}, unsupportedMatrixOperation(errors.New("Inline doesn't support custom emoji reactions"))
 	}
 	return bridgev2.MatrixReactionPreResponse{
 		SenderID:     ic.GetUserID(),
@@ -743,6 +754,11 @@ func (ic *InlineClient) HandleMatrixMembership(ctx context.Context, msg *bridgev
 func (ic *InlineClient) HandleMatrixDeleteChat(ctx context.Context, msg *bridgev2.MatrixDeleteChat) error {
 	if msg.Portal == nil || msg.Portal.OtherUserID != "" {
 		return bridgev2.ErrDeleteChatNotSupported
+	}
+	if msg.Content == nil || !msg.Content.DeleteForEveryone {
+		// Inline deletes a thread for every participant. Never turn a
+		// personal "delete for me" into that.
+		return unsupportedMatrixOperation(errors.New("Inline can only delete this chat for everyone"))
 	}
 	chatID, err := chatIDFromPortal(msg.Portal)
 	if err != nil {
@@ -3098,6 +3114,7 @@ func convertInlineMessage(ctx context.Context, portal *bridgev2.Portal, intent b
 		converted.ReplyTo = &networkid.MessageOptionalPartID{MessageID: makeMessageID(data.ChatID, *data.ReplyToMessageID)}
 	}
 	applyInlineRecordEntities(ctx, portal, converted, data)
+	fitInlineTextForMatrix(converted)
 	setInlineMessageFingerprint(converted, data)
 	return converted, nil
 }
@@ -3124,6 +3141,7 @@ func convertInlineMessageEdit(ctx context.Context, portal *bridgev2.Portal, inte
 		return &bridgev2.ConvertedEdit{}, nil
 	}
 	applyInlineRecordEntities(ctx, portal, converted, data)
+	fitInlineTextForMatrix(converted)
 	setInlineMessageFingerprint(converted, data)
 	return &bridgev2.ConvertedEdit{ModifiedParts: []*bridgev2.ConvertedEditPart{converted.Parts[0].ToEditPart(existing[0])}}, nil
 }
