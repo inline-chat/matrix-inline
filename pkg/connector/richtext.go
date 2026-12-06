@@ -141,6 +141,13 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			write("\n")
 		}
 	}
+	// Open lists, innermost last: Inline has no list entity, so items get
+	// written markers, indented by nesting.
+	type openList struct {
+		ordered bool
+		next    int
+	}
+	var lists []openList
 	var walk func(*xhtml.Node, int, bool) error
 	walk = func(node *xhtml.Node, depth int, inPre bool) error {
 		if depth > 128 {
@@ -161,12 +168,11 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			write("\n")
 			return nil
 		}
-		block := tag == "p" || tag == "div" || tag == "blockquote" || tag == "li" || tag == "pre"
+		heading := len(tag) == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6'
+		block := heading || tag == "p" || tag == "div" || tag == "blockquote" || tag == "li" || tag == "pre" || tag == "ul" || tag == "ol"
 		if block {
 			newline()
 		}
-		start := units
-		entity := sidecar.MessageEntityRecord{Offset: start}
 		attr := func(name string) string {
 			for _, a := range node.Attr {
 				if a.Key == name {
@@ -176,6 +182,33 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			return ""
 		}
 		switch tag {
+		case "ul", "ol":
+			list := openList{ordered: tag == "ol", next: 1}
+			if n, err := strconv.Atoi(attr("start")); err == nil && list.ordered {
+				list.next = n
+			}
+			lists = append(lists, list)
+			defer func() { lists = lists[:len(lists)-1] }()
+		case "li":
+			if len(lists) > 0 {
+				list := &lists[len(lists)-1]
+				write(strings.Repeat("  ", len(lists)-1))
+				if list.ordered {
+					write(strconv.Itoa(list.next) + ". ")
+					list.next++
+				} else {
+					write("• ")
+				}
+			}
+		}
+		start := units
+		entity := sidecar.MessageEntityRecord{Offset: start}
+		if heading {
+			entity.Kind = "TYPE_BOLD"
+		}
+		switch tag {
+		case "blockquote":
+			entity.Kind = "TYPE_BLOCKQUOTE"
 		case "b", "strong":
 			entity.Kind = "TYPE_BOLD"
 		case "i", "em":
@@ -294,6 +327,8 @@ func applyInlineEntities(content *event.MessageEventContent, text string, entiti
 			span.open, span.close = "<del>", "</del>"
 		case "TYPE_CODE":
 			span.open, span.close = "<code>", "</code>"
+		case "TYPE_BLOCKQUOTE":
+			span.open, span.close = "<blockquote>", "</blockquote>"
 		case "TYPE_PRE":
 			span.open, span.close = "<pre><code>", "</code></pre>"
 			if entity.Value != nil && *entity.Value != "" {

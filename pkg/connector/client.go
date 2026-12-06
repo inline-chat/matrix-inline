@@ -359,7 +359,12 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 		MaxTextLength: maxInlineTextUTF16Units,
 		Formatting: event.FormattingFeatureMap{
 			event.FmtBold: event.CapLevelFullySupported, event.FmtItalic: event.CapLevelFullySupported, event.FmtUnderline: event.CapLevelFullySupported, event.FmtStrikethrough: event.CapLevelFullySupported, event.FmtInlineCode: event.CapLevelFullySupported, event.FmtCodeBlock: event.CapLevelFullySupported, event.FmtSyntaxHighlighting: event.CapLevelFullySupported, event.FmtInlineLink: event.CapLevelFullySupported, event.FmtUserLink: event.CapLevelPartialSupport,
+			event.FmtBlockquote: event.CapLevelFullySupported,
+			// Lists become written markers and headings bold lines.
+			event.FmtUnorderedList: event.CapLevelPartialSupport, event.FmtOrderedList: event.CapLevelPartialSupport, event.FmtListStart: event.CapLevelPartialSupport, event.FmtHeaders: event.CapLevelPartialSupport,
 		},
+		// A location arrives in Inline as a map link.
+		LocationMessage: event.CapLevelPartialSupport,
 		File: event.FileFeatureMap{
 			event.MsgImage: {
 				MimeTypes: map[string]event.CapabilitySupportLevel{
@@ -467,9 +472,29 @@ func (ic *InlineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.M
 		return ic.handleMatrixTextMessage(ctx, msg, chatID)
 	case event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile:
 		return ic.handleMatrixMediaMessage(ctx, msg, chatID)
+	case event.MsgLocation:
+		return ic.handleMatrixLocationMessage(ctx, msg, chatID)
 	default:
 		return nil, bridgev2.ErrUnsupportedMessageType
 	}
+}
+
+// handleMatrixLocationMessage sends a location as a map link, since Inline has
+// no location message. Inline shows its usual link preview for it.
+func (ic *InlineClient) handleMatrixLocationMessage(ctx context.Context, msg *bridgev2.MatrixMessage, chatID int64) (*bridgev2.MatrixMessageResponse, error) {
+	text, err := matrixLocationText(msg.Content)
+	if err != nil {
+		return nil, unsupportedMatrixOperation(err)
+	}
+	reply, err := ic.validatedReply(msg.Portal, msg.ReplyTo)
+	if err != nil {
+		return nil, unsupportedMatrixOperation(err)
+	}
+	mutation, err := ic.Sidecar.SendText(ctx, sidecar.SendTextRequest{Peer: sidecar.ChatPeer(chatID), Text: text, ExternalID: matrixExternalID(msg), RandomID: matrixRandomID(msg), ReplyToMessageID: reply})
+	if err != nil {
+		return nil, inlineMutationError(actionSend, err)
+	}
+	return ic.matrixSendResponse(msg, chatID, mutation, text)
 }
 
 func (ic *InlineClient) handleMatrixTextMessage(ctx context.Context, msg *bridgev2.MatrixMessage, chatID int64) (*bridgev2.MatrixMessageResponse, error) {
@@ -499,6 +524,11 @@ func (ic *InlineClient) handleMatrixMediaMessage(ctx context.Context, msg *bridg
 		return nil, unsupportedMatrixOperation(err)
 	}
 	data, err := ic.downloadMatrixMedia(ctx, msg.Content)
+	if err == nil && caption == "" && isMatrixVCard(msg.Content) {
+		// Inline has no contact message: a readable caption keeps the card
+		// useful without opening the file.
+		caption, entities = vCardCaption(data), nil
+	}
 	if err != nil {
 		status := event.MessageStatusRetriable
 		if isPermanentMediaFailure(err) {
@@ -632,7 +662,7 @@ func (ic *InlineClient) HandleMatrixMessageRemove(ctx context.Context, msg *brid
 }
 
 func (ic *InlineClient) PreHandleMatrixReaction(ctx context.Context, msg *bridgev2.MatrixReaction) (bridgev2.MatrixReactionPreResponse, error) {
-	reaction := strings.TrimSpace(msg.Content.RelatesTo.Key)
+	reaction := normalizeReaction(msg.Content.RelatesTo.Key)
 	if reaction == "" {
 		return bridgev2.MatrixReactionPreResponse{}, unsupportedMatrixOperation(errors.New("Inline reactions require a non-empty emoji"))
 	}
@@ -655,7 +685,7 @@ func (ic *InlineClient) HandleMatrixReaction(ctx context.Context, msg *bridgev2.
 	if err != nil {
 		return nil, untargetableError(fmt.Errorf("Inline reaction target is invalid: %w", err))
 	}
-	reaction := strings.TrimSpace(msg.Content.RelatesTo.Key)
+	reaction := normalizeReaction(msg.Content.RelatesTo.Key)
 	if err := ic.Sidecar.React(ctx, sidecar.ReactRequest{
 		ChatID:     chatID,
 		MessageID:  messageID,
@@ -2257,8 +2287,8 @@ func (ic *InlineClient) reconcileReactions(state *sidecar.ChatStateSnapshot) err
 				Sender:   userID,
 				IsFromMe: strconv.FormatInt(reaction.UserID, 10) == ic.AccountID,
 			},
-			EmojiID: networkid.EmojiID(reaction.Reaction),
-			Emoji:   reaction.Reaction,
+			EmojiID: networkid.EmojiID(normalizeReaction(reaction.Reaction)),
+			Emoji:   normalizeReaction(reaction.Reaction),
 		})
 	}
 	for _, messageID := range state.ReactionSnapshotMessageIDs {
@@ -3207,8 +3237,8 @@ func (ic *InlineClient) queueInlineReaction(evt *sidecar.ReactionChangedEvent) b
 			Timestamp: time.Now(),
 		},
 		TargetMessage: makeMessageID(evt.ChatID, evt.MessageID),
-		EmojiID:       networkid.EmojiID(evt.Reaction),
-		Emoji:         evt.Reaction,
+		EmojiID:       networkid.EmojiID(normalizeReaction(evt.Reaction)),
+		Emoji:         normalizeReaction(evt.Reaction),
 	})
 }
 
@@ -3335,6 +3365,7 @@ func convertInlineMessage(ctx context.Context, portal *bridgev2.Portal, intent b
 		converted.ReplyTo = &networkid.MessageOptionalPartID{MessageID: makeMessageID(data.ChatID, *data.ReplyToMessageID)}
 	}
 	applyInlineRecordEntities(ctx, portal, converted, data)
+	appendInlineActionsNotice(converted, data.Metadata.Actions)
 	fitInlineTextForMatrix(converted)
 	setInlineMessageFingerprint(converted, data)
 	return converted, nil
@@ -3362,6 +3393,7 @@ func convertInlineMessageEdit(ctx context.Context, portal *bridgev2.Portal, inte
 		return &bridgev2.ConvertedEdit{}, nil
 	}
 	applyInlineRecordEntities(ctx, portal, converted, data)
+	appendInlineActionsNotice(converted, data.Metadata.Actions)
 	fitInlineTextForMatrix(converted)
 	setInlineMessageFingerprint(converted, data)
 	return &bridgev2.ConvertedEdit{ModifiedParts: []*bridgev2.ConvertedEditPart{converted.Parts[0].ToEditPart(existing[0])}}, nil
