@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -93,17 +94,44 @@ func TestInlineCodeLoginDefersInviteSignup(t *testing.T) {
 		SidecarURL: server.URL,
 		Kind:       sidecar.AuthContactPhone,
 	}
-	next, err := login.SubmitUserInput(context.Background(), map[string]string{
+	_, err := login.SubmitUserInput(context.Background(), map[string]string{
 		"phone_number": "+15551234567",
 	})
-	if err != nil {
-		t.Fatalf("SubmitUserInput() error = %v", err)
-	}
-	if next.StepID != "chat.inline.matrix.enter_contact" {
-		t.Fatalf("step = %q, want contact retry", next.StepID)
+	var respErr bridgev2.RespError
+	if !errors.As(err, &respErr) || respErr.ErrCode != "FI.MAU.INLINE.INVITE_REQUIRED" {
+		t.Fatalf("SubmitUserInput() error = %v, want invite-required error", err)
 	}
 	if login.contact != "" || login.challengeToken != "" {
 		t.Fatalf("login state contact=%q challenge=%q, want empty", login.contact, login.challengeToken)
+	}
+}
+
+func TestInlineCodeLoginClassifiesFailures(t *testing.T) {
+	verifyErr := sidecar.Error{Category: "InvalidInput", Message: "raw server text"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		data, _ := json.Marshal(verifyErr)
+		json.NewEncoder(w).Encode(sidecar.Response{ProtocolVersion: sidecar.ProtocolVersion, ID: "1", Outcome: sidecar.ResponseOutcome{Status: "error", Data: data}})
+	}))
+	defer server.Close()
+	login := &InlineCodeLogin{SidecarURL: server.URL, Kind: sidecar.AuthContactEmail, contact: "mo@example.com", challengeToken: "token"}
+
+	next, err := login.SubmitUserInput(context.Background(), map[string]string{"verification_code": "000000"})
+	if err != nil || next == nil || !strings.Contains(next.Instructions, "wrong or expired") || strings.Contains(next.Instructions, "raw server text") {
+		t.Fatalf("wrong code = %+v, %v; want a re-prompt without raw text", next, err)
+	}
+
+	verifyErr = sidecar.Error{Category: "RateLimited", Message: "raw"}
+	_, err = login.SubmitUserInput(context.Background(), map[string]string{"verification_code": "000000"})
+	var respErr bridgev2.RespError
+	if !errors.As(err, &respErr) || respErr.ErrCode != "M_LIMIT_EXCEEDED" || strings.Contains(respErr.Err, "raw") {
+		t.Fatalf("rate limited = %v, want typed error", err)
+	}
+
+	login.SidecarURL = "http://127.0.0.1:1"
+	_, err = login.SubmitUserInput(context.Background(), map[string]string{"verification_code": "000000"})
+	if !errors.As(err, &respErr) || respErr.ErrCode != "FI.MAU.INLINE.SIDECAR_UNAVAILABLE" {
+		t.Fatalf("unreachable adapter = %v, want typed error", err)
 	}
 }
 

@@ -505,7 +505,7 @@ func (c *Client) doRequest(req *http.Request, out any) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("Inline sidecar %s %s returned HTTP %d", req.Method, req.URL.Path, resp.StatusCode)
+		return httpStatusError(req, resp)
 	}
 	if out == nil {
 		return nil
@@ -514,4 +514,38 @@ func (c *Client) doRequest(req *http.Request, out any) error {
 		return fmt.Errorf("decode Inline sidecar response: %w", err)
 	}
 	return nil
+}
+
+// httpStatusError returns the adapter's typed error when the body carries one,
+// so callers can tell a rejection from an outage. Otherwise it keeps a short
+// excerpt of the body for logs.
+func httpStatusError(req *http.Request, resp *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	var envelope Response
+	if json.Unmarshal(body, &envelope) == nil && envelope.Outcome.Status == "error" {
+		var sidecarErr Error
+		if json.Unmarshal(envelope.Outcome.Data, &sidecarErr) == nil && sidecarErr.Category != "" {
+			return &sidecarErr
+		}
+	}
+	excerpt := strings.TrimSpace(string(body))
+	if len(excerpt) > 200 {
+		excerpt = excerpt[:200] + "…"
+	}
+	return &HTTPError{Method: req.Method, Path: req.URL.Path, StatusCode: resp.StatusCode, Body: excerpt}
+}
+
+// HTTPError is a non-2xx adapter response that carried no typed error.
+type HTTPError struct {
+	Method     string
+	Path       string
+	StatusCode int
+	Body       string
+}
+
+func (err *HTTPError) Error() string {
+	if err.Body == "" {
+		return fmt.Sprintf("Inline sidecar %s %s returned HTTP %d", err.Method, err.Path, err.StatusCode)
+	}
+	return fmt.Sprintf("Inline sidecar %s %s returned HTTP %d: %s", err.Method, err.Path, err.StatusCode, err.Body)
 }

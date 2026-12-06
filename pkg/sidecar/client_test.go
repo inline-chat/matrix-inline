@@ -721,3 +721,26 @@ func stringPtr(value string) *string {
 func boolPtr(value bool) *bool {
 	return &value
 }
+
+func TestHTTPErrorKeepsTheAdapterErrorCategory(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprintf(w, `{"protocol_version":%d,"id":"1","outcome":{"status":"error","data":{"category":"RateLimited","message":"slow down","retry_after_seconds":3}}}`, ProtocolVersion)
+	}))
+	defer server.Close()
+	_, err := NewClient(server.URL).SendText(t.Context(), SendTextRequest{Peer: ChatPeer(7), Text: "hi"})
+	var sidecarErr *Error
+	if !errors.As(err, &sidecarErr) || sidecarErr.Category != "RateLimited" || sidecarErr.RetryAfterSeconds == nil || *sidecarErr.RetryAfterSeconds != 3 {
+		t.Fatalf("error = %v, want typed RateLimited error", err)
+	}
+
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "proxy down", http.StatusBadGateway)
+	}))
+	defer plain.Close()
+	_, err = NewClient(plain.URL).SendText(t.Context(), SendTextRequest{Peer: ChatPeer(7), Text: "hi"})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 502: proxy down") {
+		t.Fatalf("error = %v, want status and body excerpt", err)
+	}
+}

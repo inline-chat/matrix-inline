@@ -78,6 +78,13 @@ formatting, then is cut with a notice pointing to Inline for the rest. Matrix
 thread replies, custom-emoji reactions and polls fail with an explicit status
 instead of reaching the parent chat or being dropped.
 
+Failed Matrix actions get a status by cause, with a fixed message: permission,
+rejected input, a missing message or an expired session are final; rate limits
+and an unreachable Inline are retriable; an unknown outcome asks the user to
+check Inline before sending again. Adapter error text stays in the logs. Login
+re-prompts only for a wrong code or contact; rate limits, an unreachable Inline,
+a required invite and a missing account end the login with an error code.
+
 Source revisions prevent stale edits from overwriting accepted content, including
 formatting-only changes. Attachment caption edits reuse the saved Matrix media
 object and encryption envelope across restart. Replacing an attachment through

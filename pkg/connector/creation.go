@@ -36,7 +36,7 @@ func (ic *InlineClient) createInlineGroup(ctx context.Context, params *bridgev2.
 	}
 	chat, err := ic.Sidecar.CreateThread(ctx, request)
 	if err != nil {
-		return nil, fmt.Errorf("Inline sidecar create chat failed: %w", err)
+		return nil, inlineRespError(fmt.Errorf("Inline sidecar create chat failed: %w", err))
 	}
 	if chat == nil || chat.ChatID <= 0 {
 		return nil, fmt.Errorf("Inline returned no created chat")
