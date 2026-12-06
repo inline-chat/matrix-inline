@@ -126,7 +126,8 @@ func (ic *InlineClient) chatInfoForWorkspace(space *WorkspaceNavigation) *bridge
 	if members != nil {
 		members.CheckAllLogins = false
 	}
-	return &bridgev2.ChatInfo{Name: &space.Name, Type: &roomType, Members: members, ExcludeChangesFromTimeline: true}
+	name := ic.names.workspaceName(space)
+	return &bridgev2.ChatInfo{Name: &name, Type: &roomType, Members: members, ExcludeChangesFromTimeline: true}
 }
 
 func applyWorkspaceAccess(spaces map[string]*WorkspaceNavigation, snapshot *sidecar.AccountStateSnapshot, selfID int64) {
@@ -299,6 +300,10 @@ func (ic *InlineClient) reconcileWorkspaceNavigation(ctx context.Context, snapsh
 }
 
 func (ic *InlineClient) ensureWorkspaceRoom(ctx context.Context, space *WorkspaceNavigation) error {
+	if ic.dmOnly {
+		// DMs never join a workspace Space; Spaces made before stay as they are.
+		return nil
+	}
 	portal, err := ic.UserLogin.Bridge.GetPortalByKey(ctx, networkid.PortalKey{ID: ic.workspacePortalID(space.SpaceID), Receiver: ic.UserLogin.ID})
 	if err != nil {
 		return err

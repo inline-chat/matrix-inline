@@ -35,6 +35,17 @@ within a ten-second budget. Partial successes are retained, and an incomplete
 pass does not erase previously proven membership. Larger accounts may need
 multiple passes before every workspace has current detail.
 
+Leaving a bridged room in Matrix keeps you out of it: resyncs and participant
+refreshes don't add you back. A new message in that chat brings you back in,
+the same as other mautrix bridges.
+
+In a workspace chat, only workspace admins and owners can delete other people's
+messages, so only they get the Matrix power level to redact others. Roles are
+read from Inline when the room's members are synced and again after a workspace
+member changes. If they can't be read, the room keeps its power levels and
+Inline still enforces the rule. Someone demoted in Inline keeps the Matrix level
+until a member change refreshes the room.
+
 Existing rooms previously classified as group DMs require an explicit repair:
 
 ```text
@@ -146,7 +157,10 @@ by an earlier Matrix receipt. Opening/viewing a room alone performs no source
 read mutation. Unverifiable timelines withhold receipts rather than guessing.
 
 Automatic source-driven marked-unread and mute/tag writes are not performed:
-they can overwrite later Matrix user choices. Private marker writes do not
+they can overwrite later Matrix user choices. The one exception is a new room,
+which starts muted if the chat is muted in Inline, or if it's a workspace
+channel and `mute_channels_by_default` is on. That mute is never reapplied, and
+it isn't echoed back to Inline. Private marker writes do not
 clear the Matrix marked-unread flag. Explicit Matrix user unread/mute changes
 still reach Inline. The pinned framework forwards public Matrix receipts but
 not private user receipts; that direction remains a framework limitation.

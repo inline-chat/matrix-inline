@@ -113,6 +113,14 @@ type InlineClient struct {
 	pendingSendsMu sync.Mutex
 	pendingSends   map[networkid.TransactionID]pendingSend
 
+	dmOnly                bool
+	muteChannelsByDefault bool
+	names                 *nameTemplates
+	seededMutes           map[int64]time.Time
+
+	workspaceAdminsMu sync.Mutex
+	workspaceAdmins   map[int64]map[int64]bool
+
 	runCancel    context.CancelFunc
 	connectRetry *connectRetryRun
 	wg           sync.WaitGroup
@@ -325,27 +333,27 @@ func (ic *InlineClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal
 	}
 	name := optionalString(string(portal.ID))
 	if dialog, ok := ic.cachedDialog(chatID); ok {
-		if displayName := dialogDisplayName(dialog); displayName != "" {
+		if displayName := ic.names.chatName(dialog); displayName != "" {
 			name = optionalString(displayName)
 		}
 		if isDMDialog(dialog) {
-			return preserveExistingRoomClassification(portal, ic.chatInfoForDialog(ctx, dialog, name)), nil
+			return ic.chatInfoForPortal(portal, ic.chatInfoForDialog(ctx, dialog, name)), nil
 		}
 	}
 	info, err := ic.chatInfoForChat(ctx, chatID, name)
 	if err != nil {
 		if dialog, ok := ic.cachedDialog(chatID); ok {
-			return preserveExistingRoomClassification(portal, ic.chatInfoForDialog(ctx, dialog, name)), nil
+			return ic.chatInfoForPortal(portal, ic.chatInfoForDialog(ctx, dialog, name)), nil
 		}
 		return nil, err
 	}
-	return preserveExistingRoomClassification(portal, info), nil
+	return ic.chatInfoForPortal(portal, info), nil
 }
 
 func (ic *InlineClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) (*bridgev2.UserInfo, error) {
 	if userID, err := strconv.ParseInt(string(ghost.ID), 10, 64); err == nil {
 		if user, ok := ic.cachedUser(userID); ok {
-			return userInfoFromRecord(user), nil
+			return ic.userInfoFromRecord(user), nil
 		}
 	}
 	name := string(ghost.ID)
@@ -768,6 +776,10 @@ func (ic *InlineClient) HandleMute(ctx context.Context, msg *bridgev2.MatrixMute
 	if duration > 0 {
 		return fmt.Errorf("Inline does not support expiring per-chat mutes")
 	}
+	if duration < 0 && ic.takeSeededMute(chatID) {
+		// The mute the bridge set when it made the room, not a user choice.
+		return nil
+	}
 	var mode *sidecar.DialogNotificationMode
 	if duration < 0 {
 		muted := sidecar.DialogNotificationNone
@@ -1118,6 +1130,9 @@ func (ic *InlineClient) hiddenDialogsSettings() (defaults, override, effective h
 }
 
 func (ic *InlineClient) shouldProjectDialog(dialog sidecar.DialogRecord) bool {
+	if ic.dmOnly && !isDMDialog(dialog) {
+		return false
+	}
 	if ic.effectiveHiddenDialogsPolicy() == hiddenDialogsInclude {
 		return true
 	}
@@ -1125,7 +1140,7 @@ func (ic *InlineClient) shouldProjectDialog(dialog sidecar.DialogRecord) bool {
 }
 
 func (ic *InlineClient) shouldProjectChat(ctx context.Context, chatID int64, refresh bool) (bool, error) {
-	if ic.effectiveHiddenDialogsPolicy() == hiddenDialogsInclude {
+	if !ic.dmOnly && ic.effectiveHiddenDialogsPolicy() == hiddenDialogsInclude {
 		return true, nil
 	}
 	if !refresh {
@@ -1382,7 +1397,7 @@ func (ic *InlineClient) syncDialogDetails(ctx context.Context, dialog sidecar.Di
 	if !ic.shouldProjectDialog(dialog) {
 		return nil
 	}
-	name := dialogName(dialog)
+	name := ic.dialogName(dialog)
 	info, err := ic.chatInfoForChat(ctx, dialog.ChatID, name)
 	if err != nil {
 		return err
@@ -1395,7 +1410,7 @@ func (ic *InlineClient) syncDialogDetails(ctx context.Context, dialog sidecar.Di
 			CreatePortal: true,
 		},
 		ChatInfo:        info,
-		GetChatInfoFunc: guardedChatInfo(info),
+		GetChatInfoFunc: ic.guardedChatInfo(info),
 	})
 	return eventHandlingResultError("dialog details", result)
 }
@@ -2123,7 +2138,7 @@ func (ic *InlineClient) reconcileDialogState(ctx context.Context, dialog sidecar
 	if !ic.shouldProjectDialog(dialog) {
 		return nil
 	}
-	info, err := ic.chatInfoForChat(ctx, dialog.ChatID, dialogName(dialog))
+	info, err := ic.chatInfoForChat(ctx, dialog.ChatID, ic.dialogName(dialog))
 	if err != nil {
 		return fmt.Errorf("fetch Inline chat %d reconciliation info: %w", dialog.ChatID, err)
 	}
@@ -2135,7 +2150,7 @@ func (ic *InlineClient) reconcileDialogState(ctx context.Context, dialog sidecar
 			CreatePortal: true,
 		},
 		ChatInfo:        info,
-		GetChatInfoFunc: guardedChatInfo(info),
+		GetChatInfoFunc: ic.guardedChatInfo(info),
 	})
 	if err := eventHandlingResultError("reconciled chat resync", result); err != nil {
 		return err
@@ -2619,7 +2634,7 @@ func (ic *InlineClient) refreshInlineUserProfile(ctx context.Context, userID int
 	if err != nil {
 		return fmt.Errorf("load Matrix ghost for Inline user %d: %w", userID, err)
 	}
-	ghost.UpdateInfo(ctx, userInfoFromRecord(user))
+	ghost.UpdateInfo(ctx, ic.userInfoFromRecord(user))
 	return nil
 }
 
@@ -2699,7 +2714,7 @@ func (ic *InlineClient) queueDialogResync(ctx context.Context, dialog sidecar.Di
 	if !ic.shouldProjectDialog(dialog) {
 		return bridgev2.EventHandlingResultIgnored
 	}
-	chatInfo := ic.chatInfoForDialog(ctx, dialog, dialogName(dialog))
+	chatInfo := ic.chatInfoForDialog(ctx, dialog, ic.dialogName(dialog))
 	return ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, &simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatResync,
@@ -2708,15 +2723,8 @@ func (ic *InlineClient) queueDialogResync(ctx context.Context, dialog sidecar.Di
 			CreatePortal: true,
 		},
 		ChatInfo:        chatInfo,
-		GetChatInfoFunc: guardedChatInfo(chatInfo),
+		GetChatInfoFunc: ic.guardedChatInfo(chatInfo),
 	})
-}
-
-func dialogName(dialog sidecar.DialogRecord) *string {
-	if displayName := dialogDisplayName(dialog); displayName != "" {
-		return optionalString(displayName)
-	}
-	return optionalString(strconv.FormatInt(dialog.ChatID, 10))
 }
 
 func dialogDisplayName(dialog sidecar.DialogRecord) string {
@@ -2743,6 +2751,7 @@ func (ic *InlineClient) queueChatResyncByID(ctx context.Context, chatID int64) b
 }
 
 func (ic *InlineClient) queueSpaceDialogResync(ctx context.Context, spaceID int64) error {
+	ic.forgetWorkspaceAdmins(spaceID)
 	if err := ic.refreshWorkspaceNavigation(ctx); err != nil {
 		return err
 	}
@@ -2916,11 +2925,17 @@ func (ic *InlineClient) chatInfoForChat(ctx context.Context, chatID int64, name 
 	}
 	info := ic.chatInfoForDialog(ctx, dialog, name)
 	info.Members = ic.chatMemberListFromParticipants(ctx, page)
+	if dialog.SpaceID != nil && info.Members != nil {
+		ic.applyWorkspaceDeleteRule(ctx, *dialog.SpaceID, info.Members)
+	}
 	return info, nil
 }
 
 func (ic *InlineClient) chatInfoForDialog(ctx context.Context, dialog sidecar.DialogRecord, name *string) *bridgev2.ChatInfo {
 	info := &bridgev2.ChatInfo{Name: name, CanBackfill: true}
+	if ic.mutedAtCreation(dialog) {
+		info.UserLocal = mutedForeverInfo()
+	}
 	if isDMDialog(dialog) {
 		roomType := database.RoomTypeDM
 		info.Type, info.Name = &roomType, nil
@@ -2959,8 +2974,9 @@ func (ic *InlineClient) chatMemberListFromParticipants(ctx context.Context, page
 			},
 			Membership: event.MembershipJoin,
 		}
+		keepSelfMembership(&member)
 		if user, ok := ic.cachedUser(participant.UserID); ok {
-			member.UserInfo = userInfoFromRecord(user)
+			member.UserInfo = ic.userInfoFromRecord(user)
 		} else {
 			name := strconv.FormatInt(participant.UserID, 10)
 			member.UserInfo = &bridgev2.UserInfo{Name: &name}
@@ -3062,7 +3078,7 @@ func (ic *InlineClient) chatInfoForCreatedChat(ctx context.Context, chat *sideca
 		if name == nil && !ic.IsThisUser(ctx, userID) {
 			if parsed, err := strconv.ParseInt(string(userID), 10, 64); err == nil {
 				if user, ok := ic.cachedUser(parsed); ok {
-					displayName := inlineUserDisplayName(user)
+					displayName := ic.names.userName(user)
 					name = &displayName
 				}
 			}
@@ -3098,15 +3114,26 @@ func (ic *InlineClient) chatMemberForUserID(ctx context.Context, userID networki
 		},
 		Membership: event.MembershipJoin,
 	}
+	keepSelfMembership(&member)
 	if parsed, err := strconv.ParseInt(string(userID), 10, 64); err == nil {
 		member.UserInfo = ic.userInfoForID(parsed)
 	}
 	return member
 }
 
+// keepSelfMembership lets a member list keep the Matrix user in the room
+// without rejoining one they left: the join only applies while they're joined.
+// Room creation ignores it, and bridgev2 invites the user back when the next
+// Inline message arrives.
+func keepSelfMembership(member *bridgev2.ChatMember) {
+	if member.IsFromMe {
+		member.PrevMembership = event.MembershipJoin
+	}
+}
+
 func (ic *InlineClient) userInfoForID(userID int64) *bridgev2.UserInfo {
 	if user, ok := ic.cachedUser(userID); ok {
-		return userInfoFromRecord(user)
+		return ic.userInfoFromRecord(user)
 	}
 	name := strconv.FormatInt(userID, 10)
 	return &bridgev2.UserInfo{Name: &name}
@@ -3805,15 +3832,6 @@ func inlineUserAvatar(user sidecar.UserRecord) *bridgev2.Avatar {
 		Get: func(ctx context.Context) ([]byte, error) {
 			return downloadInlineAvatar(ctx, rawURL)
 		},
-	}
-}
-
-func userInfoFromRecord(user sidecar.UserRecord) *bridgev2.UserInfo {
-	name := inlineUserDisplayName(user)
-	return &bridgev2.UserInfo{
-		Name:   &name,
-		Avatar: inlineUserAvatar(user),
-		IsBot:  user.IsBot,
 	}
 }
 

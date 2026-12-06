@@ -47,6 +47,7 @@ const (
 type InlineConnector struct {
 	br     *bridgev2.Bridge
 	Config Config
+	names  *nameTemplates
 }
 
 type Config struct {
@@ -55,6 +56,12 @@ type Config struct {
 	NetworkIcon   string `yaml:"network_icon" json:"network_icon"`
 	SidecarURL    string `yaml:"sidecar_url" json:"sidecar_url"`
 	HiddenDialogs string `yaml:"hidden_dialogs" json:"hidden_dialogs"`
+
+	DMOnly                bool   `yaml:"dm_only" json:"dm_only"`
+	MuteChannelsByDefault bool   `yaml:"mute_channels_by_default" json:"mute_channels_by_default"`
+	DisplaynameTemplate   string `yaml:"displayname_template" json:"displayname_template"`
+	ChatNameTemplate      string `yaml:"chat_name_template" json:"chat_name_template"`
+	WorkspaceNameTemplate string `yaml:"workspace_name_template" json:"workspace_name_template"`
 }
 
 type UserLoginMetadata struct {
@@ -178,7 +185,7 @@ func (ic *InlineConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilitie
 				ContactList:    false,
 				CreateDM:       true,
 			},
-			GroupCreation: inlineGroupCreationCapabilities(),
+			GroupCreation: ic.groupCreationCapabilities(),
 		},
 	}
 }
@@ -204,6 +211,20 @@ sidecar_url: http://127.0.0.1:29342
 # Whether dialogs hidden from Inline's normal chat list should be projected to Matrix.
 # Per-account bridge bot settings can override this default.
 hidden_dialogs: exclude
+# Bridge only direct messages. Threads, workspace channels and workspace Spaces
+# are skipped. Rooms that already exist are kept.
+dm_only: false
+# Start new workspace channel rooms muted. Applied once, when the room is made,
+# so unmuting in Matrix sticks. Chats muted in Inline always start muted.
+mute_channels_by_default: false
+# Go templates for names. {{.Name}} is the bridge's built-in name.
+# People: .Name, .DisplayName, .FirstName, .LastName, .Username, .ID, .IsBot
+# e.g. "{{.Name}}{{if .IsBot}} (bot){{end}}"
+displayname_template: "{{.Name}}"
+# Chats: .Name (emoji and title), .Title, .Emoji, .IsPublic, .ID
+chat_name_template: "{{.Name}}"
+# Workspace Spaces: .Name, .ID
+workspace_name_template: "{{.Name}}"
 `, &ic.Config, nil
 }
 
@@ -292,6 +313,11 @@ func (ic *InlineConnector) validateConfig() error {
 	if _, err := parseHiddenDialogsPolicy(ic.Config.HiddenDialogs); err != nil {
 		return fmt.Errorf("invalid hidden_dialogs setting: %w", err)
 	}
+	names, err := parseNameTemplates(ic.Config)
+	if err != nil {
+		return err
+	}
+	ic.names = names
 	icon := strings.TrimSpace(ic.Config.NetworkIcon)
 	if icon == "" {
 		return nil
@@ -357,7 +383,7 @@ func newInlineClient(login *bridgev2.UserLogin, meta *UserLoginMetadata, sidecar
 		storeNamespace = strings.TrimSpace(meta.AccountID)
 		meta.StoreNamespace = storeNamespace
 	}
-	return &InlineClient{
+	client := &InlineClient{
 		UserLogin:              login,
 		AccountID:              meta.AccountID,
 		Sidecar:                sidecar.NewClient(sidecarURL).WithSessionNamespace(storeNamespace),
@@ -376,13 +402,17 @@ func newInlineClient(login *bridgev2.UserLogin, meta *UserLoginMetadata, sidecar
 		history:                make(map[int64]int64),
 		historyLoaded:          make(map[int64]struct{}),
 	}
+	if connector := connectorForLogin(login); connector != nil {
+		client.dmOnly = connector.Config.DMOnly
+		client.muteChannelsByDefault = connector.Config.MuteChannelsByDefault
+		client.names = connector.names
+	}
+	return client
 }
 
 func hiddenDialogsPolicyForLogin(login *bridgev2.UserLogin) hiddenDialogsPolicy {
-	if login != nil && login.Bridge != nil {
-		if connector, ok := login.Bridge.Network.(*InlineConnector); ok {
-			return connector.hiddenDialogsPolicy()
-		}
+	if connector := connectorForLogin(login); connector != nil {
+		return connector.hiddenDialogsPolicy()
 	}
 	return hiddenDialogsExclude
 }
