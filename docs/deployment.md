@@ -195,7 +195,7 @@ bridge icon.
 
 Install system dependencies:
 
-- Go 1.25
+- Go 1.26
 - Rust 1.96
 - C compiler and build tools
 - protobuf compiler

@@ -5,7 +5,7 @@ ARG VERSION=dev
 ARG COMMIT=unknown
 ARG BUILD_TIME=unknown
 
-FROM ${DOCKER_HUB}/golang:1.25-alpine AS go-builder
+FROM ${DOCKER_HUB}/golang:1.26-alpine AS go-builder
 ARG VERSION
 ARG COMMIT
 ARG BUILD_TIME

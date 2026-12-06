@@ -16,7 +16,6 @@ import (
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
-	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -140,7 +139,7 @@ func TestMatrixReceiptRequiresExplicitMappedTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bridge.Bot = &matrix.ASIntent{Matrix: &appservice.IntentAPI{Client: matrixClient}}
+	bridge.Bot = &fakeAppserviceIntent{api: &appservice.IntentAPI{Client: matrixClient}}
 	client := &InlineClient{UserLogin: &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: "42"}, Bridge: bridge}, Sidecar: sidecar.NewClient(server.URL), history: map[int64]int64{7: 10}, historyLoaded: map[int64]struct{}{7: {}}}
 	portal := testPortal("7")
 	portal.Receiver = "42"
@@ -390,3 +389,12 @@ func TestCachedHistoryRejectsForeignChatBeforeQueueing(t *testing.T) {
 		t.Fatal("foreign row accepted as requested message")
 	}
 }
+
+// fakeAppserviceIntent stands in for matrix.ASIntent, whose raw client can't be
+// set from outside its package.
+type fakeAppserviceIntent struct {
+	bridgev2.MatrixAPI
+	api *appservice.IntentAPI
+}
+
+func (f *fakeAppserviceIntent) Matrix() *appservice.IntentAPI { return f.api }

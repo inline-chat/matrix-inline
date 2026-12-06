@@ -22,7 +22,6 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/bridgev2/database"
-	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/event"
@@ -194,13 +193,10 @@ func TestFrameworkBackgroundResultCannotCommitDelivery(t *testing.T) {
 	if err := db.Portal.Insert(t.Context(), &database.Portal{PortalKey: key, MXID: "!room:example.org"}); err != nil {
 		t.Fatal(err)
 	}
-	previousBuffer, previousTicks := bridgev2.PortalEventBuffer, bridgev2.EventHandlingTimeoutTicks
-	bridgev2.PortalEventBuffer = 0
+	previousTicks := bridgev2.EventHandlingTimeoutTicks
+	br.Config.PortalEventBuffer = 0
 	bridgev2.EventHandlingTimeoutTicks = 0
-	t.Cleanup(func() {
-		bridgev2.PortalEventBuffer = previousBuffer
-		bridgev2.EventHandlingTimeoutTicks = previousTicks
-	})
+	t.Cleanup(func() { bridgev2.EventHandlingTimeoutTicks = previousTicks })
 	release, done := make(chan struct{}), make(chan struct{})
 	res := br.QueueRemoteEvent(login, &simplevent.EventMeta{Type: bridgev2.RemoteEventUnknown, PortalKey: key, PreHandleFunc: func(context.Context, *bridgev2.Portal) { <-release }, PostHandleFunc: func(context.Context, *bridgev2.Portal) { close(done) }})
 	if !res.Success || !res.Queued {
@@ -219,7 +215,7 @@ func TestFrameworkBackgroundResultCannotCommitDelivery(t *testing.T) {
 	}
 	// The production configuration keeps the lane synchronous even for slow work.
 	bridgev2.EventHandlingTimeoutTicks = int(^uint(0) >> 1)
-	if err := validatePortalEventDelivery(); err != nil {
+	if err := validatePortalEventDelivery(br.Config); err != nil {
 		t.Fatal(err)
 	}
 	release, done = make(chan struct{}), make(chan struct{})
@@ -285,8 +281,7 @@ func TestPrivateReadTransportDoesNotClearManualUnread(t *testing.T) {
 	intent := as.NewIntentAPI("self")
 	intent.Client = client
 	intent.IsCustomPuppet = true
-	puppet := &matrix.ASIntent{Matrix: intent}
-	if err := writePrivateReadMarkers(t.Context(), puppet, "!room:example.org", "$safe"); err != nil {
+	if err := writePrivateReadMarkers(t.Context(), intent, "!room:example.org", "$safe"); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 1 {

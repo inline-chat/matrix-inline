@@ -10,9 +10,9 @@ import (
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
-	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -112,8 +112,12 @@ func (ic *InlineClient) projectReadState(ctx context.Context, state *sidecar.Rea
 	if ic.UserLogin.User == nil {
 		return errors.New("read projection needs a double puppet")
 	}
-	puppet, ok := ic.UserLogin.User.DoublePuppet(ctx).(*matrix.ASIntent)
-	if !ok || puppet == nil || !puppet.IsDoublePuppet() {
+	puppetIntent, ok := ic.UserLogin.User.DoublePuppet(ctx).(appserviceIntent)
+	if !ok || puppetIntent == nil {
+		return errors.New("read projection needs supported double-puppet transport")
+	}
+	puppet := puppetIntent.Matrix()
+	if puppet == nil || puppet.Client == nil || !puppet.IsDoublePuppet() {
 		return errors.New("read projection needs supported double-puppet transport")
 	}
 	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(state.ChatID))
@@ -123,7 +127,7 @@ func (ic *InlineClient) projectReadState(ctx context.Context, state *sidecar.Rea
 	if portal == nil || portal.MXID == "" {
 		return errors.New("read projection awaits room creation")
 	}
-	timeline, err := readTimeline(ctx, puppet.Matrix.Client, portal.MXID)
+	timeline, err := readTimeline(ctx, puppet.Client, portal.MXID)
 	if err != nil {
 		return err
 	}
@@ -134,12 +138,12 @@ func (ic *InlineClient) projectReadState(ctx context.Context, state *sidecar.Rea
 	return writePrivateReadMarkers(ctx, puppet, portal.MXID, target)
 }
 
-func writePrivateReadMarkers(ctx context.Context, puppet *matrix.ASIntent, room id.RoomID, target id.EventID) error {
+func writePrivateReadMarkers(ctx context.Context, puppet *appservice.IntentAPI, room id.RoomID, target id.EventID) error {
 	extra := map[string]any{}
-	puppet.Matrix.AddDoublePuppetValue(extra)
+	puppet.AddDoublePuppetValue(extra)
 	// Bypass ASIntent.MarkRead: it sends a public receipt and can also clear
 	// marked-unread. These private markers leave the user's unread flag alone.
-	return puppet.Matrix.SetReadMarkers(ctx, room, &mautrix.ReqSetReadMarkers{
+	return puppet.SetReadMarkers(ctx, room, &mautrix.ReqSetReadMarkers{
 		ReadPrivate: target, FullyRead: target,
 		BeeperReadPrivateExtra: extra, BeeperFullyReadExtra: extra,
 	})
@@ -159,13 +163,17 @@ func (ic *InlineClient) verifySourceReadReceipt(ctx context.Context, msg *bridge
 	if coverage < messageID {
 		return errors.New("source read awaits completed history delivery")
 	}
-	intent, ok := ic.UserLogin.Bridge.Bot.(*matrix.ASIntent)
-	if !ok || intent == nil || intent.Matrix == nil || intent.Matrix.Client == nil {
+	bot, ok := ic.UserLogin.Bridge.Bot.(appserviceIntent)
+	if !ok || bot == nil {
+		return errors.New("source read requires supported timeline inspection")
+	}
+	intent := bot.Matrix()
+	if intent == nil || intent.Client == nil {
 		return errors.New("source read requires supported timeline inspection")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	timeline, err := readTimeline(ctx, intent.Matrix.Client, msg.Portal.MXID)
+	timeline, err := readTimeline(ctx, intent.Client, msg.Portal.MXID)
 	if err != nil {
 		return fmt.Errorf("inspect Matrix source read order: %w", err)
 	}

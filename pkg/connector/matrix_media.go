@@ -8,7 +8,7 @@ import (
 	"net/http"
 
 	"maunium.net/go/mautrix"
-	"maunium.net/go/mautrix/bridgev2/matrix"
+	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
@@ -21,11 +21,21 @@ func (ic *InlineClient) downloadMatrixMedia(ctx context.Context, content *event.
 	if ic.UserLogin == nil || ic.UserLogin.Bridge == nil {
 		return nil, fmt.Errorf("Matrix media transport is unavailable")
 	}
-	intent, ok := ic.UserLogin.Bridge.Bot.(*matrix.ASIntent)
-	if !ok || intent.Matrix == nil {
+	bot, ok := ic.UserLogin.Bridge.Bot.(appserviceIntent)
+	if !ok || bot == nil {
 		return nil, fmt.Errorf("Matrix media transport does not support bounded authenticated downloads")
 	}
-	return downloadBoundedMatrixMedia(ctx, intent.Matrix, content, maxInlineMediaDownload)
+	intent := bot.Matrix()
+	if intent == nil {
+		return nil, fmt.Errorf("Matrix media transport does not support bounded authenticated downloads")
+	}
+	return downloadBoundedMatrixMedia(ctx, intent, content, maxInlineMediaDownload)
+}
+
+// appserviceIntent is the bridge's appservice intent (matrix.ASIntent), which
+// exposes the raw Matrix client for calls bridgev2 doesn't wrap.
+type appserviceIntent interface {
+	Matrix() *appservice.IntentAPI
 }
 
 // Use the homeserver client's configured authenticated MXC endpoint. Reading a
