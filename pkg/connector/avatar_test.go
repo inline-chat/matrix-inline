@@ -8,7 +8,7 @@ import (
 )
 
 func TestPinRemoteNameProfileHandlesNilLogin(t *testing.T) {
-	if pinRemoteNameProfile(nil) {
+	if pinRemoteNameProfile(nil, inlineRemoteDisplayName) {
 		t.Fatal("pinRemoteNameProfile(nil) changed = true, want false")
 	}
 }
@@ -18,7 +18,7 @@ func TestPinRemoteNameProfileUsesInlineDisplayName(t *testing.T) {
 		RemoteName: "Inline 16000",
 	}}
 
-	if !pinRemoteNameProfile(ul) {
+	if !pinRemoteNameProfile(ul, inlineRemoteDisplayName) {
 		t.Fatal("pinRemoteNameProfile changed = false, want true")
 	}
 	if ul.RemoteName != inlineRemoteDisplayName {
@@ -27,7 +27,7 @@ func TestPinRemoteNameProfileUsesInlineDisplayName(t *testing.T) {
 	if ul.RemoteProfile.Name != inlineRemoteDisplayName {
 		t.Fatalf("RemoteProfile.Name = %q, want %q", ul.RemoteProfile.Name, inlineRemoteDisplayName)
 	}
-	if pinRemoteNameProfile(ul) {
+	if pinRemoteNameProfile(ul, inlineRemoteDisplayName) {
 		t.Fatal("pinRemoteNameProfile changed = true after profile was already pinned")
 	}
 }

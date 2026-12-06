@@ -316,6 +316,14 @@ func (c *Client) SetMarkedUnread(ctx context.Context, request SetMarkedUnreadReq
 	return c.doRPC(ctx, http.MethodPost, "/rpc/marked-unread", request, "empty", nil)
 }
 
+func (c *Client) SetDialogPinned(ctx context.Context, request SetDialogPinnedRequest) error {
+	return c.doRPC(ctx, http.MethodPost, "/rpc/dialog/pinned", request, "empty", nil)
+}
+
+func (c *Client) SetDialogArchived(ctx context.Context, request SetDialogArchivedRequest) error {
+	return c.doRPC(ctx, http.MethodPost, "/rpc/dialog/archived", request, "empty", nil)
+}
+
 func (c *Client) UpdateDialogNotifications(ctx context.Context, request UpdateDialogNotificationsRequest) error {
 	return c.doRPC(ctx, http.MethodPost, "/rpc/dialog/notifications", request, "empty", nil)
 }

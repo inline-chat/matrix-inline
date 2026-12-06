@@ -68,7 +68,7 @@ func TestInlineRichTextEscapesCrossingsAndMalformedRanges(t *testing.T) {
 		{Kind: "TYPE_PRE", Offset: -1, Length: 2},
 		{Kind: "TYPE_BOLD", Offset: 0, Length: 1 << 62},
 		{Kind: "TYPE_TEXT_URL", Offset: 3, Length: 2, Value: fidelityString("javascript:alert(1)")},
-	}, nil)
+	}, nil, nil)
 	if content.Format != event.FormatHTML || strings.Contains(content.FormattedBody, "<ab>") || strings.Contains(content.FormattedBody, "javascript") || strings.Contains(content.FormattedBody, "<code>") {
 		t.Fatalf("HTML = %q", content.FormattedBody)
 	}
@@ -98,7 +98,7 @@ func TestInlineMentionsDoNotEscalateBroadcastOrUnknownIdentities(t *testing.T) {
 			return "@alice:test"
 		}
 		return ""
-	})
+	}, nil)
 	if content.Mentions.Room || len(content.Mentions.UserIDs) != 1 || content.Mentions.UserIDs[0] != "@alice:test" {
 		t.Fatalf("mentions = %+v", content.Mentions)
 	}

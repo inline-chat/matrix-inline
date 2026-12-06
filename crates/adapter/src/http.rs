@@ -455,6 +455,8 @@ pub fn sidecar_router_with_state(state: AdapterHttpState) -> Router {
             "/rpc/dialog/notifications",
             post(rpc_update_dialog_notifications),
         )
+        .route("/rpc/dialog/pinned", post(rpc_set_dialog_pinned))
+        .route("/rpc/dialog/archived", post(rpc_set_dialog_archived))
         .route("/rpc/typing", post(rpc_typing))
         .route("/rpc/events/ack", post(rpc_events_ack))
         .route("/rpc/upload", post(rpc_upload))
@@ -838,6 +840,22 @@ async fn rpc_set_marked_unread(
     dispatch_command(state, client, SidecarCommand::SetMarkedUnread(request)).await
 }
 
+async fn rpc_set_dialog_pinned(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<inline_client::SetDialogPinnedRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::SetDialogPinned(request)).await
+}
+
+async fn rpc_set_dialog_archived(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<inline_client::SetDialogArchivedRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::SetDialogArchived(request)).await
+}
+
 async fn rpc_update_dialog_notifications(
     AdapterRequestClient(client): AdapterRequestClient,
     State(state): State<AdapterHttpState>,
@@ -1108,6 +1126,14 @@ async fn handle_command(
         }
         SidecarCommand::UpdateDialogNotifications(request) => {
             client.update_dialog_notifications(request).await?;
+            Ok(SidecarResult::Empty)
+        }
+        SidecarCommand::SetDialogPinned(request) => {
+            client.set_dialog_pinned(request).await?;
+            Ok(SidecarResult::Empty)
+        }
+        SidecarCommand::SetDialogArchived(request) => {
+            client.set_dialog_archived(request).await?;
             Ok(SidecarResult::Empty)
         }
         SidecarCommand::Typing(typing) => {
@@ -1500,12 +1526,14 @@ mod tests {
             "/rpc/read",
             "/rpc/marked-unread",
             "/rpc/dialog/notifications",
+            "/rpc/dialog/pinned",
+            "/rpc/dialog/archived",
             "/rpc/typing",
             "/rpc/events/ack",
             "/rpc/upload",
         ];
         for route in routes {
-            for version in [None, Some("4"), Some("6"), Some("invalid")] {
+            for version in [None, Some("5"), Some("7"), Some("invalid")] {
                 let method = if route == "/rpc/state/account" {
                     "GET"
                 } else {
@@ -2132,6 +2160,7 @@ mod tests {
             external_id: None,
             random_id: None,
             reply_to_message_id: None,
+            details: Default::default(),
         };
         let metadata = serde_json::to_string(&upload).unwrap();
         let multipart = format!(

@@ -115,8 +115,10 @@ type InlineClient struct {
 
 	dmOnly                bool
 	muteChannelsByDefault bool
+	archiveToLowPriority  bool
 	names                 *nameTemplates
 	seededMutes           map[int64]time.Time
+	pendingTags           map[int64]event.RoomTag
 
 	workspaceAdminsMu sync.Mutex
 	workspaceAdmins   map[int64]map[int64]bool
@@ -363,7 +365,7 @@ func (ic *InlineClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) 
 func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
 	features := &event.RoomFeatures{
 		// Clients cache features by ID: bump the date when they change.
-		ID:            "chat.inline.capabilities.2026_12_05_2+dm",
+		ID:            "chat.inline.capabilities.2026_12_05_3+dm",
 		MaxTextLength: maxInlineTextUTF16Units,
 		Formatting: event.FormattingFeatureMap{
 			event.FmtBold: event.CapLevelFullySupported, event.FmtItalic: event.CapLevelFullySupported, event.FmtUnderline: event.CapLevelFullySupported, event.FmtStrikethrough: event.CapLevelFullySupported, event.FmtInlineCode: event.CapLevelFullySupported, event.FmtCodeBlock: event.CapLevelFullySupported, event.FmtSyntaxHighlighting: event.CapLevelFullySupported, event.FmtInlineLink: event.CapLevelFullySupported, event.FmtUserLink: event.CapLevelPartialSupport,
@@ -404,6 +406,38 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 				MaxCaptionLength: maxInlineTextUTF16Units,
 				MaxSize:          int64(maxInlineMediaDownload),
 			},
+			event.CapMsgVoice: {
+				// Other recordings arrive as audio files.
+				MimeTypes: map[string]event.CapabilitySupportLevel{
+					"audio/ogg":   event.CapLevelFullySupported,
+					"audio/mp4":   event.CapLevelFullySupported,
+					"audio/x-m4a": event.CapLevelFullySupported,
+					"audio/*":     event.CapLevelPartialSupport,
+				},
+				Caption:          event.CapLevelPartialSupport,
+				MaxCaptionLength: maxInlineTextUTF16Units,
+				MaxSize:          int64(maxInlineMediaDownload),
+			},
+			event.CapMsgGIF: {
+				// Other videos arrive as files.
+				MimeTypes: map[string]event.CapabilitySupportLevel{
+					"video/mp4": event.CapLevelFullySupported,
+					"video/*":   event.CapLevelPartialSupport,
+				},
+				Caption:          event.CapLevelFullySupported,
+				MaxCaptionLength: maxInlineTextUTF16Units,
+				MaxSize:          int64(maxInlineMediaDownload),
+			},
+			event.CapMsgSticker: {
+				// Other images arrive converted to PNG, or as files.
+				MimeTypes: map[string]event.CapabilitySupportLevel{
+					"image/png":  event.CapLevelFullySupported,
+					"image/jpeg": event.CapLevelFullySupported,
+					"image/*":    event.CapLevelPartialSupport,
+				},
+				Caption: event.CapLevelRejected,
+				MaxSize: int64(maxInlineMediaDownload),
+			},
 			event.MsgFile: {
 				MimeTypes: map[string]event.CapabilitySupportLevel{
 					"*/*": event.CapLevelFullySupported,
@@ -429,7 +463,7 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 		MarkAsUnread:         true,
 	}
 	if portal != nil && portal.OtherUserID == "" {
-		features.ID = "chat.inline.capabilities.2026_12_05_2+group"
+		features.ID = "chat.inline.capabilities.2026_12_05_3+group"
 		features.State = event.StateFeatureMap{
 			event.StateRoomName.Type: {Level: event.CapLevelFullySupported},
 		}
@@ -484,7 +518,7 @@ func (ic *InlineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.M
 	switch effectiveMatrixMessageType(msg.Content) {
 	case event.MsgText:
 		return ic.handleMatrixTextMessage(ctx, msg, chatID)
-	case event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile:
+	case event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile, event.CapMsgSticker:
 		return ic.handleMatrixMediaMessage(ctx, msg, chatID)
 	case event.MsgLocation:
 		return ic.handleMatrixLocationMessage(ctx, msg, chatID)
@@ -529,9 +563,16 @@ func (ic *InlineClient) handleMatrixTextMessage(ctx context.Context, msg *bridge
 }
 
 func (ic *InlineClient) handleMatrixMediaMessage(ctx context.Context, msg *bridgev2.MatrixMessage, chatID int64) (*bridgev2.MatrixMessageResponse, error) {
-	caption, entities, err := matrixTextToInline(msg.Content, true, ic.matrixMentionResolver)
-	if err != nil {
-		return nil, unsupportedMatrixOperation(err)
+	sticker := msg.Content.MsgType == event.CapMsgSticker
+	var caption string
+	var entities []sidecar.MessageEntityRecord
+	var err error
+	if !sticker {
+		// A sticker's body describes it; it isn't a caption.
+		caption, entities, err = matrixTextToInline(msg.Content, true, ic.matrixMentionResolver)
+		if err != nil {
+			return nil, unsupportedMatrixOperation(err)
+		}
 	}
 	reply, err := ic.validatedReply(msg.Portal, msg.ReplyTo)
 	if err != nil {
@@ -567,6 +608,7 @@ func (ic *InlineClient) handleMatrixMediaMessage(ctx context.Context, msg *bridg
 		request.Height = uint32PtrFromInt(msg.Content.Info.Height)
 		request.DurationMS = uint64PtrFromInt(msg.Content.Info.Duration)
 	}
+	applyMatrixMediaPresentation(&request, msg.Content)
 	if photo.Width > 0 && photo.Height > 0 {
 		request.Width, request.Height = uint32PtrFromInt(photo.Width), uint32PtrFromInt(photo.Height)
 	}
@@ -2655,6 +2697,9 @@ func (ic *InlineClient) refreshInlineUserProfile(ctx context.Context, userID int
 		return fmt.Errorf("load Matrix ghost for Inline user %d: %w", userID, err)
 	}
 	ghost.UpdateInfo(ctx, ic.userInfoFromRecord(user))
+	if strconv.FormatInt(userID, 10) == ic.AccountID {
+		ic.ensureRemoteProfile(ctx)
+	}
 	return nil
 }
 
@@ -2735,12 +2780,16 @@ func (ic *InlineClient) queueDialogResync(ctx context.Context, dialog sidecar.Di
 		return bridgev2.EventHandlingResultIgnored
 	}
 	chatInfo := ic.chatInfoForDialog(ctx, dialog, ic.dialogName(dialog))
+	chatID := dialog.ChatID
 	return ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, &simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatResync,
 			PortalKey:    ic.portalKeyForChat(dialog.ChatID),
 			Timestamp:    time.Now(),
 			CreatePortal: true,
+			PostHandleFunc: func(ctx context.Context, portal *bridgev2.Portal) {
+				ic.applyPendingTag(ctx, portal, chatID)
+			},
 		},
 		ChatInfo:        chatInfo,
 		GetChatInfoFunc: ic.guardedChatInfo(chatInfo),
@@ -2840,11 +2889,19 @@ func (ic *InlineClient) rememberDialog(dialog sidecar.DialogRecord) bool {
 		ic.dialogs = make(map[int64]sidecar.DialogRecord)
 	}
 	previous, ok := ic.dialogs[dialog.ChatID]
+	tagChanged := false
 	if ok {
 		dialog = mergeDialogStructure(previous, dialog)
+		if dialog.Pinned == nil {
+			dialog.Pinned = previous.Pinned
+		}
+		if dialog.Archived == nil {
+			dialog.Archived = previous.Archived
+		}
+		tagChanged = ic.noteDialogTagChange(previous, dialog)
 	}
 	ic.dialogs[dialog.ChatID] = dialog
-	changed := !ok || !sameDialogRecord(previous, dialog)
+	changed := !ok || tagChanged || !sameDialogRecord(previous, dialog)
 	if !ok || !int64PtrEqual(previous.PeerUserID, dialog.PeerUserID) {
 		delete(ic.details, dialog.ChatID)
 	}
@@ -2955,6 +3012,12 @@ func (ic *InlineClient) chatInfoForDialog(ctx context.Context, dialog sidecar.Di
 	info := &bridgev2.ChatInfo{Name: name, CanBackfill: true}
 	if ic.mutedAtCreation(dialog) {
 		info.UserLocal = mutedForeverInfo()
+	}
+	if tag := ic.creationTag(dialog); tag != nil {
+		if info.UserLocal == nil {
+			info.UserLocal = &bridgev2.UserLocalPortalInfo{}
+		}
+		info.UserLocal.Tag = tag
 	}
 	if isDMDialog(dialog) {
 		roomType := database.RoomTypeDM
@@ -3345,7 +3408,9 @@ func upsertExistingInlineMessage(ctx context.Context, portal *bridgev2.Portal, i
 		if len(data.Metadata.Entities) == 0 && data.Metadata.Revision == nil && data.Metadata.EditTimestamp == nil {
 			fingerprintMatches = fingerprintMatches || metadata.InlineFingerprint == legacyInlineMessageFingerprint(data)
 		}
-		if fingerprintMatches && (data.Content.Type != "media" || metadata.MediaHandled) {
+		// Inline adds a link preview after the message, without a new revision.
+		previewsChanged := metadata.PreviewDigest != "" && metadata.PreviewDigest != inlinePreviewDigest(data)
+		if fingerprintMatches && !previewsChanged && (data.Content.Type != "media" || metadata.MediaHandled) {
 			return bridgev2.UpsertResult{}, nil
 		}
 		if adoptInlineCopyOfMatrixText(metadata, data) {
@@ -3411,8 +3476,11 @@ func convertInlineMessage(ctx context.Context, portal *bridgev2.Portal, intent b
 	if data.ReplyToMessageID != nil {
 		converted.ReplyTo = &networkid.MessageOptionalPartID{MessageID: makeMessageID(data.ChatID, *data.ReplyToMessageID)}
 	}
+	applyInlineMediaPresentation(converted, data, true)
 	applyInlineRecordEntities(ctx, portal, converted, data)
+	applyInlineForwardNotice(ctx, portal, converted, data.Metadata.Forward)
 	appendInlineActionsNotice(converted, data.Metadata.Actions)
+	applyInlineLinkPreviews(ctx, portal, intent, converted, data.Metadata.Attachments)
 	fitInlineTextForMatrix(converted)
 	setInlineMessageFingerprint(converted, data)
 	return converted, nil
@@ -3435,12 +3503,15 @@ func convertInlineMessageEdit(ctx context.Context, portal *bridgev2.Portal, inte
 		if err != nil {
 			return nil, err
 		}
+		applyInlineMediaPresentation(converted, data, false)
 	}
 	if len(converted.Parts) == 0 {
 		return &bridgev2.ConvertedEdit{}, nil
 	}
 	applyInlineRecordEntities(ctx, portal, converted, data)
+	applyInlineForwardNotice(ctx, portal, converted, data.Metadata.Forward)
 	appendInlineActionsNotice(converted, data.Metadata.Actions)
+	applyInlineLinkPreviews(ctx, portal, intent, converted, data.Metadata.Attachments)
 	fitInlineTextForMatrix(converted)
 	setInlineMessageFingerprint(converted, data)
 	return &bridgev2.ConvertedEdit{ModifiedParts: []*bridgev2.ConvertedEditPart{converted.Parts[0].ToEditPart(existing[0])}}, nil
@@ -3454,7 +3525,7 @@ func setInlineMessageFingerprint(converted *bridgev2.ConvertedMessage, data side
 		if part == nil {
 			continue
 		}
-		part.DBMetadata = &MessageMetadata{InlineFingerprint: inlineMessageFingerprint(data), MediaHandled: data.Content.Type == "media", SourceRevision: data.Metadata.Revision, SourceEditTimestamp: data.Metadata.EditTimestamp, MatrixContent: cloneMatrixContent(part.Content), MediaIdentity: inlineMediaIdentity(data.Content)}
+		part.DBMetadata = &MessageMetadata{InlineFingerprint: inlineMessageFingerprint(data), MediaHandled: data.Content.Type == "media", SourceRevision: data.Metadata.Revision, SourceEditTimestamp: data.Metadata.EditTimestamp, MatrixContent: cloneMatrixContent(part.Content), MediaIdentity: inlineMediaIdentity(data.Content), PreviewDigest: inlinePreviewDigest(data)}
 	}
 }
 
@@ -3789,7 +3860,7 @@ func effectiveMatrixMessageType(content *event.MessageEventContent) event.Messag
 
 func sidecarUploadKindForMatrix(content *event.MessageEventContent) string {
 	switch effectiveMatrixMessageType(content) {
-	case event.MsgImage:
+	case event.MsgImage, event.CapMsgSticker:
 		return "photo"
 	case event.MsgVideo:
 		if inlinePlayableVideo(matrixMediaMimeType(content)) {
@@ -3798,13 +3869,22 @@ func sidecarUploadKindForMatrix(content *event.MessageEventContent) string {
 		// Inline's apps can't play it; a file still arrives.
 		return "document"
 	case event.MsgAudio:
-		if content.MSC3245Voice != nil {
+		if content.MSC3245Voice != nil && inlineVoiceMimeType(matrixMediaMimeType(content)) {
 			return "voice"
 		}
+		// Inline keeps voice in Ogg or MP4; other recordings arrive as audio files.
 		return "document"
 	default:
 		return "document"
 	}
+}
+
+func inlineVoiceMimeType(mimeType string) bool {
+	switch strings.ToLower(strings.TrimSpace(strings.SplitN(mimeType, ";", 2)[0])) {
+	case "audio/ogg", "audio/mp4", "audio/x-m4a":
+		return true
+	}
+	return false
 }
 
 func inlinePlayableVideo(mimeType string) bool {
@@ -3857,7 +3937,8 @@ func inlineUserAvatar(user sidecar.UserRecord) *bridgev2.Avatar {
 	if rawURL == "" {
 		return nil
 	}
-	hash := sha256.Sum256([]byte(rawURL))
+	// Keyed on the URL without its signature, which Inline renews.
+	hash := sha256.Sum256([]byte(stableMediaURL(rawURL)))
 	avatarID := networkid.AvatarID(fmt.Sprintf("inline-user-%d-%x", user.UserID, hash[:8]))
 	return &bridgev2.Avatar{
 		ID: avatarID,

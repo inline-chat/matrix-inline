@@ -34,8 +34,11 @@ chats into Matrix rooms, and send messages between Matrix/Beeper and Inline.
 - [ ] Matrix-native thread UI for Inline reply-thread chats
 - [x] Bounded source-account people search for DM creation
 - [x] Supported rich text, verified user mentions, and attachment caption edits
-- [ ] Pins and Inline link-preview projection
-- [ ] Room avatars
+- [x] Inline link previews, forwards, stickers, GIFs and voice waveforms
+- [x] Pinned and archived chats as Favourite and Low priority tags
+- [x] Workspace Space avatars and the account's own name and photo
+- [ ] Pinned messages
+- [ ] Thread and channel room avatars
 - [ ] Room topic/description editing
 - [x] Account-scoped workspace Spaces and separate child-chat context
 - [ ] Presence
@@ -198,8 +201,8 @@ network:
 
 Changing the policy does not delete Matrix rooms that were already created.
 
-`dm_only`, `mute_channels_by_default` and name templates are described in
-[operations](docs/operations.md#dms-only-muted-channels-and-names).
+`dm_only`, `mute_channels_by_default`, `archive_to_low_priority` and name templates are described in
+[operations](docs/operations.md#dms-only-muted-channels-archive-tags-and-names).
 
 ## Configuration
 

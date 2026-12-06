@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"testing"
 )
 
@@ -13,7 +14,7 @@ func TestV5RichRequestsPreserveEntitiesAndAccountHeaders(t *testing.T) {
 	wantEntities := []MessageEntityRecord{{Kind: "TYPE_BOLD", Offset: 1, Length: 2}}
 	seen := make(map[string]bool)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Inline-Protocol-Version") != "5" || r.Header.Get("X-Inline-Session-Namespace") != "account/42" {
+		if r.Header.Get("X-Inline-Protocol-Version") != strconv.Itoa(ProtocolVersion) || r.Header.Get("X-Inline-Session-Namespace") != "account/42" {
 			t.Errorf("missing version/account isolation headers: %v", r.Header)
 		}
 		seen[r.URL.Path] = true
@@ -78,7 +79,7 @@ func TestV5RichRequestsPreserveEntitiesAndAccountHeaders(t *testing.T) {
 
 func TestV5DirectoryAndStructureWireContract(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Inline-Protocol-Version") != "5" {
+		if r.Header.Get("X-Inline-Protocol-Version") != strconv.Itoa(ProtocolVersion) {
 			t.Error("missing protocol version")
 		}
 		switch r.URL.Path {

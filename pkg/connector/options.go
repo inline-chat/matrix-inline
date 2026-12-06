@@ -189,9 +189,18 @@ func (ic *InlineClient) chatInfoForPortal(portal *bridgev2.Portal, info *bridgev
 		return info
 	}
 	if portal.MXID != "" {
+		// The mute is a creation default (mute_channels_by_default must not
+		// repeat). The tag follows Inline on resync when the operator turned
+		// off tag_only_on_create.
 		copy := *info
 		copy.UserLocal = nil
+		if info.UserLocal.Tag != nil {
+			copy.UserLocal = &bridgev2.UserLocalPortalInfo{Tag: info.UserLocal.Tag}
+		}
 		return &copy
+	}
+	if info.UserLocal.MutedUntil == nil {
+		return info
 	}
 	if chatID, err := chatIDFromPortal(portal); err == nil {
 		ic.mu.Lock()

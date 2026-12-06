@@ -93,8 +93,9 @@ Adapter event cursors are `(generation, sequence)` pairs. If the adapter SQLite
 database is restored behind the Matrix database, the adapter rotates to a new
 generation and returns a structured reset. The Go bridge then performs
 authoritative reconciliation and atomically replaces its saved cursor before
-resuming replay. Protocol v5 requires the Go bridge and Rust sidecar to be
-upgraded together.
+resuming replay. Protocol v6 requires the Go bridge and Rust sidecar to be
+upgraded together. Events an older sidecar stored replay under the current
+version, since protocol changes only add optional fields.
 
 Dialog reconciliation uses stable chat-ID keyset pagination and persists its
 next cursor in login metadata. Activity reordering cannot skip rows, and large
@@ -135,7 +136,7 @@ not left or deleted automatically, but new Inline events for the hidden dialog
 are no longer projected. If the Inline dialog later becomes visible, normal
 reconciliation resumes and fills its missing history from durable state.
 
-### DMs only, muted channels and names
+### DMs only, muted channels, archive tags and names
 
 These network options default to the bridge's built-in behavior:
 
@@ -146,6 +147,9 @@ network:
   dm_only: false
   # Start new workspace channel rooms muted, once, when the room is made.
   mute_channels_by_default: false
+  # Put chats archived in Inline under Low priority in Matrix. Low priority in
+  # Matrix always archives in Inline; pins and Favourites always match.
+  archive_to_low_priority: false
   # Go templates. {{.Name}} is the built-in name.
   displayname_template: "{{.Name}}{{if .IsBot}} (bot){{end}}"
   chat_name_template: "{{if .IsPublic}}#{{end}}{{.Title}}"
@@ -154,6 +158,9 @@ network:
 
 `dm_only` works like `hidden_dialogs: exclude` for every chat that isn't a DM:
 rooms that already exist are kept, and nothing is changed in Inline.
+
+Tags from Inline need double puppeting, as bridgev2's own room tags do, and
+follow `only_bridge_tags` in the bridge section.
 
 Templates can use `.Name`, `.DisplayName`, `.FirstName`, `.LastName`,
 `.Username`, `.ID` and `.IsBot` for people; `.Name`, `.Title`, `.Emoji`,

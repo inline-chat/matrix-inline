@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"strconv"
 	"strings"
@@ -19,11 +20,14 @@ import (
 // portals across logins. Every generated workspace Space has an account-qualified
 // ID, and only this login's current source membership can activate it.
 type WorkspaceNavigation struct {
-	SpaceID int64                        `json:"space_id"`
-	Name    string                       `json:"name"`
-	Active  bool                         `json:"active"`
-	RoomID  id.RoomID                    `json:"room_id,omitempty"`
-	Links   map[string]WorkspaceRoomLink `json:"links,omitempty"`
+	SpaceID int64  `json:"space_id"`
+	Name    string `json:"name"`
+	// PhotoURL is signed and expires; PhotoID names the photo.
+	PhotoURL string                       `json:"photo_url,omitempty"`
+	PhotoID  string                       `json:"photo_id,omitempty"`
+	Active   bool                         `json:"active"`
+	RoomID   id.RoomID                    `json:"room_id,omitempty"`
+	Links    map[string]WorkspaceRoomLink `json:"links,omitempty"`
 }
 
 type WorkspaceRoomLink struct {
@@ -127,7 +131,27 @@ func (ic *InlineClient) chatInfoForWorkspace(space *WorkspaceNavigation) *bridge
 		members.CheckAllLogins = false
 	}
 	name := ic.names.workspaceName(space)
-	return &bridgev2.ChatInfo{Name: &name, Type: &roomType, Members: members, ExcludeChangesFromTimeline: true}
+	return &bridgev2.ChatInfo{Name: &name, Type: &roomType, Members: members, Avatar: workspaceAvatar(space), ExcludeChangesFromTimeline: true}
+}
+
+// workspaceAvatar is the workspace photo, keyed on the photo so it uploads
+// once per photo. A cleared photo removes the Space avatar.
+func workspaceAvatar(space *WorkspaceNavigation) *bridgev2.Avatar {
+	if space.PhotoURL == "" {
+		return &bridgev2.Avatar{Remove: true}
+	}
+	key := space.PhotoID
+	if key == "" {
+		hash := sha256.Sum256([]byte(stableMediaURL(space.PhotoURL)))
+		key = fmt.Sprintf("%x", hash[:8])
+	}
+	photoURL := space.PhotoURL
+	return &bridgev2.Avatar{
+		ID: networkid.AvatarID(fmt.Sprintf("inline-space-%d-%s", space.SpaceID, key)),
+		Get: func(ctx context.Context) ([]byte, error) {
+			return downloadInlineAvatar(ctx, photoURL)
+		},
+	}
 }
 
 func applyWorkspaceAccess(spaces map[string]*WorkspaceNavigation, snapshot *sidecar.AccountStateSnapshot, selfID int64) {
@@ -161,7 +185,9 @@ func applyWorkspaceAccess(spaces map[string]*WorkspaceNavigation, snapshot *side
 			spaces[key] = entry
 		}
 		if record.Name != "" {
+			// A named record is a full one; its photo fields are current.
 			entry.Name = record.Name
+			entry.PhotoURL, entry.PhotoID = optionalStringValue(record.PhotoURL), optionalStringValue(record.PhotoFileUniqueID)
 		}
 		if current[record.SpaceID] && !removed[record.SpaceID] {
 			entry.Active = true
