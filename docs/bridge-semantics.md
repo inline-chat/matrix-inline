@@ -118,6 +118,18 @@ without a limit. Ordinary audio uses a file with its audio MIME type; explicit
 voice-note metadata is retained where supported. Invalid video metadata uses a
 file fallback. Dedicated sticker/GIF semantics are not advertised.
 
+Inline takes JPEG and PNG photos, and its apps remove camera and location
+metadata before upload; the bridge does the same. JPEG and PNG keep their
+pixels and colour profile and lose EXIF, GPS, XMP, IPTC, comments and text
+chunks. A rotated photo keeps an orientation-only EXIF block, which Inline
+applies. HEIC, AVIF, WebP, BMP and TIFF are converted to JPEG (PNG when
+transparent), upright and with the source's colour profile, by decoders built
+into the bridge (WebAssembly; no system libraries needed). GIFs, SVGs, images over
+50 megapixels and anything that fails to decode go as files with their
+original bytes. Videos other than MP4 and QuickTime also go as files, since
+Inline's apps can't play them. As before, a Matrix file with an image type is
+sent as a photo.
+
 ## Delivery and read state
 
 The bridge waits for completed framework handling and verifies durable message
