@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +29,7 @@ const (
 	groupUserID    int64 = 16002
 	dmChatID       int64 = 101
 	groupChatID    int64 = 202
+	threadChatIDs  int64 = 1_000_000
 	fixtureVersion       = "fixture"
 )
 
@@ -40,6 +42,8 @@ type fixtureServer struct {
 	history       map[int64][]sidecar.MessageRecord
 	users         []sidecar.UserRecord
 	sent          []sentText
+	reads         []sidecar.ReadRequest
+	threads       map[int64]fixtureThread
 	clients       map[*websocket.Conn]struct{}
 	sequence      uint64
 	generation    string
@@ -51,15 +55,23 @@ type fixtureEvent struct {
 	payload  []byte
 }
 
+// fixtureThread is a reply thread. Like Inline, the fixture only lists one the
+// account has opened, and opens it when the account creates it or sends to it.
+type fixtureThread struct {
+	anchor sidecar.ReplyThreadAnchor
+	opened bool
+}
+
 type storedState struct {
 	LoggedIn      bool  `json:"logged_in"`
 	NextMessageID int64 `json:"next_message_id"`
 }
 
 type sentText struct {
-	ChatID    int64  `json:"chat_id"`
-	Text      string `json:"text"`
-	MessageID int64  `json:"message_id"`
+	ChatID           int64  `json:"chat_id"`
+	Text             string `json:"text"`
+	MessageID        int64  `json:"message_id"`
+	ReplyToMessageID *int64 `json:"reply_to_message_id,omitempty"`
 }
 
 func main() {
@@ -123,6 +135,7 @@ func newFixtureServer(statePath string) *fixtureServer {
 				Content:   sidecar.MessageContent{Type: "text", Text: "fixture group hello"},
 			}},
 		},
+		threads: make(map[int64]fixtureThread),
 		clients: make(map[*websocket.Conn]struct{}),
 	}
 }
@@ -148,7 +161,9 @@ func (srv *fixtureServer) register(mux *http.ServeMux) {
 	mux.HandleFunc("/rpc/chat/info", srv.handleEmpty)
 	mux.HandleFunc("/rpc/chat/delete", srv.handleEmpty)
 	mux.HandleFunc("/rpc/send", srv.handleSend)
-	mux.HandleFunc("/rpc/read", srv.handleEmpty)
+	mux.HandleFunc("/rpc/chat/create-reply-thread", srv.handleCreateReplyThread)
+	mux.HandleFunc("/rpc/chat/reply-thread-anchor", srv.handleReplyThreadAnchor)
+	mux.HandleFunc("/rpc/read", srv.handleRead)
 	mux.HandleFunc("/rpc/marked-unread", srv.handleEmpty)
 	mux.HandleFunc("/rpc/dialog/notifications", srv.handleEmpty)
 	mux.HandleFunc("/rpc/typing", srv.handleEmpty)
@@ -157,6 +172,7 @@ func (srv *fixtureServer) register(mux *http.ServeMux) {
 	mux.HandleFunc("/fixture/sent", srv.handleFixtureSent)
 	mux.HandleFunc("/fixture/status", srv.handleFixtureStatus)
 	mux.HandleFunc("/fixture/push-message", srv.handleFixturePushMessage)
+	mux.HandleFunc("/fixture/delete-message", srv.handleFixtureDeleteMessage)
 }
 
 func (srv *fixtureServer) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -238,12 +254,15 @@ func (srv *fixtureServer) handleDialogs(w http.ResponseWriter, r *http.Request) 
 	if !decodeRequest(w, r, &req) || !srv.requireLogin(w) {
 		return
 	}
-	limit := len(srv.dialogs)
+	srv.mu.Lock()
+	dialogs := append([]sidecar.DialogRecord(nil), srv.dialogs...)
+	srv.mu.Unlock()
+	limit := len(dialogs)
 	if req.Limit != nil && int(*req.Limit) < limit {
 		limit = int(*req.Limit)
 	}
 	srv.writeResult(w, "dialogs", sidecar.DialogsPage{
-		Dialogs: append([]sidecar.DialogRecord(nil), srv.dialogs[:limit]...),
+		Dialogs: dialogs[:limit],
 		Users:   append([]sidecar.UserRecord(nil), srv.users...),
 	})
 }
@@ -269,6 +288,10 @@ func (srv *fixtureServer) handleChatState(w http.ResponseWriter, r *http.Request
 			break
 		}
 	}
+	if _, ok := srv.threads[req.ChatID]; ok && dialog == nil {
+		// All Inline's client knows about a thread the account never opened.
+		dialog = &sidecar.DialogRecord{ChatID: req.ChatID, Kind: sidecar.ConversationChat}
+	}
 	srv.mu.Unlock()
 	if dialog == nil {
 		srv.writeSidecarError(w, "NotFound", "fixture chat not found")
@@ -282,13 +305,22 @@ func (srv *fixtureServer) handleHistory(w http.ResponseWriter, r *http.Request) 
 	if !decodeRequest(w, r, &req) || !srv.requireLogin(w) {
 		return
 	}
+	srv.mu.Lock()
 	messages := append([]sidecar.MessageRecord(nil), srv.history[req.ChatID]...)
+	srv.mu.Unlock()
 	messages = filterHistory(messages, req.BeforeMessageID, req.AfterMessageID)
+	hasMore := false
 	if req.Limit != nil && int(*req.Limit) < len(messages) {
-		messages = messages[:int(*req.Limit)]
+		hasMore = true
+		if req.AfterMessageID != nil {
+			messages = messages[:int(*req.Limit)]
+		} else {
+			messages = messages[len(messages)-int(*req.Limit):]
+		}
 	}
 	srv.writeResult(w, "history", sidecar.HistoryPage{
 		Messages: messages,
+		HasMore:  hasMore,
 		Users:    append([]sidecar.UserRecord(nil), srv.users...),
 	})
 }
@@ -329,6 +361,8 @@ func (srv *fixtureServer) handleSend(w http.ResponseWriter, r *http.Request) {
 		Timestamp:  time.Now().Unix(),
 		IsOutgoing: true,
 		Content:    sidecar.MessageContent{Type: "text", Text: req.Text},
+
+		ReplyToMessageID: req.ReplyToMessageID,
 		Transaction: &sidecar.TransactionIdentity{
 			TransactionID:  fmt.Sprintf("fixture-%d", messageID),
 			ExternalID:     req.ExternalID,
@@ -337,10 +371,16 @@ func (srv *fixtureServer) handleSend(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	srv.history[chatID] = append(srv.history[chatID], record)
-	srv.sent = append(srv.sent, sentText{ChatID: chatID, Text: req.Text, MessageID: messageID})
+	srv.sent = append(srv.sent, sentText{ChatID: chatID, Text: req.Text, MessageID: messageID, ReplyToMessageID: req.ReplyToMessageID})
+	opened := srv.openThreadLocked(chatID)
 	srv.setLastMessageIDLocked(chatID, messageID)
+	original := srv.threadOriginalLocked(chatID)
 	srv.mu.Unlock()
 	_ = srv.saveState()
+	if err := srv.broadcastThread(chatID, opened, original); err != nil {
+		srv.writeError(w, err)
+		return
+	}
 	srv.writeResult(w, "message", sidecar.MessageMutation{
 		MessageID: &messageID,
 		State:     sidecar.TransactionCompleted,
@@ -351,6 +391,55 @@ func (srv *fixtureServer) handleSend(w http.ResponseWriter, r *http.Request) {
 			FinalMessageID: &messageID,
 		},
 	})
+}
+
+func (srv *fixtureServer) handleCreateReplyThread(w http.ResponseWriter, r *http.Request) {
+	var req sidecar.CreateReplyThreadRequest
+	if !decodeRequest(w, r, &req) || !srv.requireLogin(w) {
+		return
+	}
+	if req.ParentMessageID == nil {
+		srv.writeSidecarError(w, "InvalidInput", "parent message is required")
+		return
+	}
+	srv.mu.Lock()
+	chatID, ok := srv.threadLocked(req.ParentChatID, *req.ParentMessageID)
+	opened := ok && srv.openThreadLocked(chatID)
+	srv.mu.Unlock()
+	if !ok {
+		srv.writeSidecarError(w, "NotFound", "fixture message not found")
+		return
+	}
+	if err := srv.broadcastThread(chatID, opened, nil); err != nil {
+		srv.writeError(w, err)
+		return
+	}
+	srv.writeResult(w, "created_chat", sidecar.CreatedChat{ChatID: chatID, ParentChatID: &req.ParentChatID, ParentMessageID: req.ParentMessageID})
+}
+
+func (srv *fixtureServer) handleReplyThreadAnchor(w http.ResponseWriter, r *http.Request) {
+	var req sidecar.ReplyThreadAnchorRequest
+	if !decodeRequest(w, r, &req) || !srv.requireLogin(w) {
+		return
+	}
+	var result sidecar.ReplyThreadAnchorResult
+	srv.mu.Lock()
+	if thread, ok := srv.threads[req.ChatID]; ok {
+		result.Anchor = &thread.anchor
+	}
+	srv.mu.Unlock()
+	srv.writeResult(w, "reply_thread_anchor", result)
+}
+
+func (srv *fixtureServer) handleRead(w http.ResponseWriter, r *http.Request) {
+	var req sidecar.ReadRequest
+	if !decodeRequest(w, r, &req) || !srv.requireLogin(w) {
+		return
+	}
+	srv.mu.Lock()
+	srv.reads = append(srv.reads, req)
+	srv.mu.Unlock()
+	srv.writeResult(w, "empty", struct{}{})
 }
 
 func (srv *fixtureServer) handleEmpty(w http.ResponseWriter, r *http.Request) {
@@ -418,7 +507,7 @@ func (srv *fixtureServer) handleEventAck(w http.ResponseWriter, r *http.Request)
 func (srv *fixtureServer) handleFixtureSent(w http.ResponseWriter, r *http.Request) {
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
-	srv.writeJSON(w, map[string]any{"sent_texts": srv.sent})
+	srv.writeJSON(w, map[string]any{"sent_texts": srv.sent, "reads": srv.reads})
 }
 
 func (srv *fixtureServer) handleFixtureStatus(w http.ResponseWriter, r *http.Request) {
@@ -438,6 +527,13 @@ func (srv *fixtureServer) handleFixturePushMessage(w http.ResponseWriter, r *htt
 		SenderID  int64  `json:"sender_id"`
 		MessageID int64  `json:"message_id"`
 		Text      string `json:"text"`
+		Timestamp int64  `json:"timestamp"`
+		// ReplyInThreadTo puts the message in the reply thread of this message
+		// in chat_id, which the account doesn't have to have opened.
+		ReplyInThreadTo int64 `json:"reply_in_thread_to"`
+		// Missed sends only the original message's new reply count. That's all
+		// Inline replays of a thread the account never opened.
+		Missed bool `json:"missed"`
 	}
 	if !decodeRequest(w, r, &req) || !srv.requireLogin(w) {
 		return
@@ -451,8 +547,20 @@ func (srv *fixtureServer) handleFixturePushMessage(w http.ResponseWriter, r *htt
 	if strings.TrimSpace(req.Text) == "" {
 		req.Text = "fixture realtime hello"
 	}
+	if req.Timestamp == 0 {
+		req.Timestamp = time.Now().Unix()
+	}
 
 	srv.mu.Lock()
+	if req.ReplyInThreadTo != 0 {
+		threadID, ok := srv.threadLocked(req.ChatID, req.ReplyInThreadTo)
+		if !ok {
+			srv.mu.Unlock()
+			http.Error(w, "fixture message not found", http.StatusNotFound)
+			return
+		}
+		req.ChatID = threadID
+	}
 	if req.MessageID == 0 {
 		srv.nextMessageID++
 		req.MessageID = srv.nextMessageID
@@ -461,21 +569,115 @@ func (srv *fixtureServer) handleFixturePushMessage(w http.ResponseWriter, r *htt
 		ChatID:    req.ChatID,
 		MessageID: req.MessageID,
 		SenderID:  req.SenderID,
-		Timestamp: time.Now().Unix(),
+		Timestamp: req.Timestamp,
 		Content:   sidecar.MessageContent{Type: "text", Text: req.Text},
 	}
 	srv.history[req.ChatID] = append(srv.history[req.ChatID], record)
 	srv.setLastMessageIDLocked(req.ChatID, req.MessageID)
+	original := srv.threadOriginalLocked(req.ChatID)
 	srv.mu.Unlock()
 	_ = srv.saveState()
 
+	if !req.Missed {
+		if err := srv.broadcast(map[string]any{
+			"MessageStored": map[string]any{"message": record},
+		}); err != nil {
+			srv.writeError(w, err)
+			return
+		}
+	}
+	if err := srv.broadcastThread(req.ChatID, false, original); err != nil {
+		srv.writeError(w, err)
+		return
+	}
+	srv.writeJSON(w, map[string]any{"ok": true, "chat_id": req.ChatID, "message_id": req.MessageID})
+}
+
+func (srv *fixtureServer) handleFixtureDeleteMessage(w http.ResponseWriter, r *http.Request) {
+	var req sidecar.DeleteMessageRequest
+	if !decodeRequest(w, r, &req) || !srv.requireLogin(w) {
+		return
+	}
+	srv.mu.Lock()
+	srv.history[req.ChatID] = slices.DeleteFunc(srv.history[req.ChatID], func(message sidecar.MessageRecord) bool {
+		return message.MessageID == req.MessageID
+	})
+	original := srv.threadOriginalLocked(req.ChatID)
+	srv.mu.Unlock()
 	if err := srv.broadcast(map[string]any{
-		"MessageStored": map[string]any{"message": record},
+		"MessageDeleted": map[string]any{"chat_id": req.ChatID, "message_id": req.MessageID},
 	}); err != nil {
 		srv.writeError(w, err)
 		return
 	}
-	srv.writeJSON(w, map[string]any{"ok": true, "message_id": req.MessageID})
+	if err := srv.broadcastThread(req.ChatID, false, original); err != nil {
+		srv.writeError(w, err)
+		return
+	}
+	srv.writeJSON(w, map[string]any{"ok": true})
+}
+
+// threadLocked returns the reply thread of a message, starting one if needed.
+// Its chat ID follows from the message, so it's the same after a restart.
+func (srv *fixtureServer) threadLocked(parentChatID, parentMessageID int64) (int64, bool) {
+	if !slices.ContainsFunc(srv.history[parentChatID], func(message sidecar.MessageRecord) bool {
+		return message.MessageID == parentMessageID
+	}) {
+		return 0, false
+	}
+	chatID := threadChatIDs + parentMessageID
+	if _, ok := srv.threads[chatID]; !ok {
+		srv.threads[chatID] = fixtureThread{anchor: sidecar.ReplyThreadAnchor{ChatID: chatID, ParentChatID: parentChatID, ParentMessageID: parentMessageID}}
+	}
+	return chatID, true
+}
+
+// openThreadLocked lists a reply thread like any other chat the account has. It
+// returns false if chatID isn't a thread or is already open.
+func (srv *fixtureServer) openThreadLocked(chatID int64) bool {
+	thread, ok := srv.threads[chatID]
+	if !ok || thread.opened {
+		return false
+	}
+	thread.opened = true
+	srv.threads[chatID] = thread
+	srv.dialogs = append(srv.dialogs, sidecar.DialogRecord{
+		ChatID: chatID, Kind: sidecar.ConversationChat, StructureKnown: true, Title: stringPtr("Fixture thread"),
+		ParentChatID: &thread.anchor.ParentChatID, ParentMessageID: &thread.anchor.ParentMessageID,
+	})
+	return true
+}
+
+// threadOriginalLocked updates and returns the message a thread hangs off. It's
+// nil for any other chat.
+func (srv *fixtureServer) threadOriginalLocked(chatID int64) *sidecar.MessageRecord {
+	thread, ok := srv.threads[chatID]
+	if !ok {
+		return nil
+	}
+	history := srv.history[thread.anchor.ParentChatID]
+	for idx := range history {
+		if history[idx].MessageID == thread.anchor.ParentMessageID {
+			history[idx].Metadata.ReplyThread = &sidecar.MessageReplyThreadRecord{ChatID: chatID, ReplyCount: uint32(len(srv.history[chatID]))}
+			original := history[idx]
+			return &original
+		}
+	}
+	return nil
+}
+
+// broadcastThread sends what Inline sends around a reply: the thread, when the
+// account has just opened it, and the original message with its new reply count.
+func (srv *fixtureServer) broadcastThread(chatID int64, opened bool, original *sidecar.MessageRecord) error {
+	if opened {
+		if err := srv.broadcast(map[string]any{"ChatUpserted": map[string]any{"chat_id": chatID}}); err != nil {
+			return err
+		}
+	}
+	if original == nil {
+		return nil
+	}
+	return srv.broadcast(map[string]any{"MessageStored": map[string]any{"message": original}})
 }
 
 func (srv *fixtureServer) status() sidecar.Status {

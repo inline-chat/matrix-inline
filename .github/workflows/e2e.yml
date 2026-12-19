@@ -1,0 +1,42 @@
+name: e2e
+
+on:
+  pull_request:
+  push:
+    # feat/reply-threads is only here to test that branch before it has a PR.
+    branches: [main, feat/reply-threads]
+
+permissions:
+  contents: read
+
+jobs:
+  synapse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      MATRIX_INLINE_E2E_SYNAPSE_IMAGE: matrixdotorg/synapse:v1.167.1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Login, portals and messages
+        run: scripts/e2e-local.sh fixture-check
+
+      - name: Restart recovery
+        run: scripts/e2e-local.sh fixture-restart-check
+
+      - name: Reply threads
+        run: scripts/e2e-local.sh fixture-thread-check
+
+      - name: Logs
+        if: failure()
+        run: scripts/e2e-local.sh fixture-logs
+
+      - name: Stop
+        if: always()
+        run: scripts/e2e-local.sh fixture-stop
