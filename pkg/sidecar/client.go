@@ -252,6 +252,16 @@ func (c *Client) CreateReplyThread(ctx context.Context, request CreateReplyThrea
 	return &chat, nil
 }
 
+// ReplyThreadAnchor finds the message a reply thread hangs off without opening
+// the thread.
+func (c *Client) ReplyThreadAnchor(ctx context.Context, request ReplyThreadAnchorRequest) (*ReplyThreadAnchorResult, error) {
+	var result ReplyThreadAnchorResult
+	if err := c.doRPC(ctx, http.MethodPost, "/rpc/chat/reply-thread-anchor", request, "reply_thread_anchor", &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 func (c *Client) SendText(ctx context.Context, request SendTextRequest) (*MessageMutation, error) {
 	var mutation MessageMutation
 	if err := c.doRPC(ctx, http.MethodPost, "/rpc/send", request, "message", &mutation); err != nil {

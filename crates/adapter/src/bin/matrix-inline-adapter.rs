@@ -411,6 +411,8 @@ mod tests {
         let root = temp_store_root("named-migration");
         let legacy_path = root.join("inline-client.sqlite3");
         let account_store_dir = root.join("accounts");
+        // Startup creates this file before it looks for a session.
+        prepare_private_sqlite_path(&legacy_path).unwrap();
         let legacy = SqliteStore::open(&legacy_path).unwrap();
         legacy
             .save_session(stored_session(Some("42")))
@@ -442,6 +444,8 @@ mod tests {
         let root = temp_store_root("unnamed-migration");
         let legacy_path = root.join("inline-client.sqlite3");
         let account_store_dir = root.join("accounts");
+        // Startup creates this file before it looks for a session.
+        prepare_private_sqlite_path(&legacy_path).unwrap();
         let legacy = SqliteStore::open(&legacy_path).unwrap();
         legacy.save_session(stored_session(None)).await.unwrap();
         drop(legacy);
@@ -468,6 +472,67 @@ mod tests {
                     .as_deref(),
                 Some("42")
             );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Bridge 0.3.1 kept its whole store in the file itself. Upgrading must not
+    /// sign anyone out, and must leave that file usable for a rollback.
+    #[tokio::test]
+    async fn upgrades_a_0_3_1_account_store_without_signing_out() {
+        let root = temp_store_root("upgrade-0.3.1");
+        let account_store_dir = root.join("accounts");
+        let account_path = account_store_dir.join("42.sqlite3");
+        prepare_private_sqlite_path(&account_path).unwrap();
+        let auth = serde_json::to_string(&stored_session(None).auth).unwrap();
+        {
+            let old = rusqlite::Connection::open(&account_path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE sessions (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     auth_json TEXT NOT NULL,
+                     account_namespace TEXT,
+                     logout_in_progress INTEGER NOT NULL DEFAULT 0,
+                     updated_at INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            old.execute(
+                "INSERT INTO sessions (id, auth_json, account_namespace, updated_at)
+                 VALUES (1, ?1, '42', 1)",
+                [&auth],
+            )
+            .unwrap();
+        }
+        // Twice: the second start finds the upgraded store.
+        for _ in 0..2 {
+            let registration = build_account_client(
+                &account_store_dir,
+                "42",
+                DEFAULT_API_BASE_URL.to_owned(),
+                DEFAULT_REALTIME_URL.to_owned(),
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(registration.resume_stored_session, "upgrade signed out");
+        }
+        let kept: (String, String, i64) = rusqlite::Connection::open(&account_path)
+            .unwrap()
+            .query_row(
+                "SELECT auth_json, account_namespace, logout_in_progress FROM sessions",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, (auth, "42".to_owned(), 0), "rollback signed out");
+
+        #[cfg(unix)]
+        for entry in std::fs::read_dir(&account_store_dir).unwrap() {
+            use std::os::unix::fs::PermissionsExt;
+            let entry = entry.unwrap();
+            let mode = entry.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{:?} holds a session token", entry.path());
         }
         let _ = std::fs::remove_dir_all(root);
     }

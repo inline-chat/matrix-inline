@@ -8,7 +8,7 @@ import (
 const (
 	// ProtocolVersion is the sidecar command/event protocol version expected by
 	// this bridge.
-	ProtocolVersion = 6
+	ProtocolVersion = 7
 
 	// DefaultBaseURL is the loopback sidecar endpoint.
 	DefaultBaseURL = "http://127.0.0.1:29342"
@@ -360,6 +360,30 @@ type CreatedChat struct {
 	ParentMessageID *int64  `json:"parent_message_id,omitempty"`
 }
 
+// ReplyThreadAnchorRequest asks which message a reply thread hangs off. It only
+// reads: asking never opens the thread or adds it to the account's chat list.
+type ReplyThreadAnchorRequest struct {
+	ChatID int64 `json:"chat_id"`
+}
+
+type ReplyThreadAnchor struct {
+	ChatID          int64 `json:"chat_id"`
+	ParentChatID    int64 `json:"parent_chat_id"`
+	ParentMessageID int64 `json:"parent_message_id"`
+}
+
+// ReplyThreadAnchorResult has no anchor when the chat isn't a reply thread, or
+// its parent isn't visible to this account.
+type ReplyThreadAnchorResult struct {
+	Anchor *ReplyThreadAnchor `json:"anchor,omitempty"`
+}
+
+// MessageReplyThreadRecord is the reply thread hanging off a message.
+type MessageReplyThreadRecord struct {
+	ChatID     int64  `json:"chat_id"`
+	ReplyCount uint32 `json:"reply_count"`
+}
+
 type MessageRecord struct {
 	Metadata         MessageMetadata      `json:"metadata"`
 	ChatID           int64                `json:"chat_id"`
@@ -434,6 +458,8 @@ type MessageMetadata struct {
 	// Voice waveform, one value (0-255) per sample. Not []byte, which JSON
 	// would encode as base64.
 	Waveform []int `json:"waveform,omitempty"`
+	// ReplyThread is set on the message a reply thread hangs off.
+	ReplyThread *MessageReplyThreadRecord `json:"reply_thread,omitempty"`
 	// Retain future source metadata while persisting or forwarding this record.
 	Extra map[string]json.RawMessage `json:"-"`
 }
@@ -449,7 +475,7 @@ func (m *MessageMetadata) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*m = MessageMetadata(value)
-	for _, name := range []string{"mentioned", "edit_timestamp", "revision", "sender_is_bot", "is_service", "entities", "attachments", "actions", "agent_session", "forward", "is_sticker", "is_animated", "waveform"} {
+	for _, name := range []string{"mentioned", "edit_timestamp", "revision", "sender_is_bot", "is_service", "entities", "attachments", "actions", "agent_session", "forward", "is_sticker", "is_animated", "waveform", "reply_thread"} {
 		delete(fields, name)
 	}
 	m.Extra = fields

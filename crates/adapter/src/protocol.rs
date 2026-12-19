@@ -9,15 +9,16 @@ use inline_client::{
     ConnectRequest, CreateDmRequest, CreateReplyThreadRequest, CreateThreadRequest, CreatedChat,
     DeleteChatRequest, DeleteMessageRequest, DialogsPage, DialogsRequest, EditMessageRequest,
     EventReliability, HistoryPage, HistoryRequest, InlineId, MessageMutation, ReactRequest,
-    ReadRequest, RemoveChatParticipantRequest, SearchUsersRequest, SendTextRequest,
-    SetDialogArchivedRequest, SetDialogPinnedRequest, SetMarkedUnreadRequest, SpaceMembersPage,
-    SpaceMembersRequest, TypingRequest, UpdateChatInfoRequest, UpdateDialogNotificationsRequest,
-    UploadHandle, UploadRequest, UsersPage, UsersRequest,
+    ReadRequest, RemoveChatParticipantRequest, ReplyThreadAnchorRequest, ReplyThreadAnchorResult,
+    SearchUsersRequest, SendTextRequest, SetDialogArchivedRequest, SetDialogPinnedRequest,
+    SetMarkedUnreadRequest, SpaceMembersPage, SpaceMembersRequest, TypingRequest,
+    UpdateChatInfoRequest, UpdateDialogNotificationsRequest, UploadHandle, UploadRequest,
+    UsersPage, UsersRequest,
 };
 use serde::{Deserialize, Serialize};
 
 /// Current bridge adapter command/event protocol version.
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 
 /// Version metadata returned by health/status endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +229,8 @@ pub enum SidecarCommand {
     CreateThread(CreateThreadRequest),
     /// Create a child/reply Inline thread chat.
     CreateReplyThread(CreateReplyThreadRequest),
+    /// Find the message a reply thread hangs off, without opening the thread.
+    ReplyThreadAnchor(ReplyThreadAnchorRequest),
     /// Send a text message.
     SendText(SendTextRequest),
     /// Edit a message.
@@ -280,6 +283,7 @@ impl SidecarCommand {
             Self::CreateDm(_) => "create_dm",
             Self::CreateThread(_) => "create_thread",
             Self::CreateReplyThread(_) => "create_reply_thread",
+            Self::ReplyThreadAnchor(_) => "reply_thread_anchor",
             Self::SendText(_) => "send_text",
             Self::EditMessage(_) => "edit_message",
             Self::DeleteMessage(_) => "delete_message",
@@ -365,6 +369,8 @@ pub enum SidecarResult {
     ChatParticipants(ChatParticipantsPage),
     /// Created or opened chat.
     CreatedChat(CreatedChat),
+    /// Where a reply thread hangs.
+    ReplyThreadAnchor(ReplyThreadAnchorResult),
     /// Message mutation acknowledgement.
     Message(MessageMutation),
     /// Upload handle.

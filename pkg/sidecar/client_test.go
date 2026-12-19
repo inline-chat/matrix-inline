@@ -336,6 +336,16 @@ func TestClientParticipantsAndChatCreation(t *testing.T) {
 				ParentChatID:    int64Ptr(7),
 				ParentMessageID: int64Ptr(11),
 			})
+		case "/rpc/chat/reply-thread-anchor":
+			var request ReplyThreadAnchorRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Fatalf("decode reply thread anchor request: %v", err)
+			}
+			result := ReplyThreadAnchorResult{}
+			if request.ChatID == 101 {
+				result.Anchor = &ReplyThreadAnchor{ChatID: 101, ParentChatID: 7, ParentMessageID: 11}
+			}
+			writeRPCResult(t, w, "reply_thread_anchor", result)
 		default:
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
@@ -397,6 +407,31 @@ func TestClientParticipantsAndChatCreation(t *testing.T) {
 	}
 	if reply.ChatID != 101 || reply.ParentMessageID == nil || *reply.ParentMessageID != 11 {
 		t.Fatalf("reply thread = %#v, want chat 101 parent message 11", reply)
+	}
+
+	anchor, err := client.ReplyThreadAnchor(context.Background(), ReplyThreadAnchorRequest{ChatID: 101})
+	if err != nil {
+		t.Fatalf("ReplyThreadAnchor() error = %v", err)
+	}
+	if anchor.Anchor == nil || *anchor.Anchor != (ReplyThreadAnchor{ChatID: 101, ParentChatID: 7, ParentMessageID: 11}) {
+		t.Fatalf("anchor = %#v, want chat 7 message 11", anchor.Anchor)
+	}
+	anchor, err = client.ReplyThreadAnchor(context.Background(), ReplyThreadAnchorRequest{ChatID: 100})
+	if err != nil || anchor.Anchor != nil {
+		t.Fatalf("anchor of an ordinary chat = %#v, %v, want none", anchor, err)
+	}
+}
+
+func TestMessageMetadataKeepsItsReplyThread(t *testing.T) {
+	var metadata MessageMetadata
+	if err := json.Unmarshal([]byte(`{"reply_thread":{"chat_id":101,"reply_count":3},"later":1}`), &metadata); err != nil {
+		t.Fatal(err)
+	}
+	if metadata.ReplyThread == nil || *metadata.ReplyThread != (MessageReplyThreadRecord{ChatID: 101, ReplyCount: 3}) {
+		t.Fatalf("reply thread = %#v", metadata.ReplyThread)
+	}
+	if _, unknown := metadata.Extra["reply_thread"]; unknown || len(metadata.Extra) != 1 {
+		t.Fatalf("extra = %v, want only the unknown field", metadata.Extra)
 	}
 }
 

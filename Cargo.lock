@@ -859,7 +859,10 @@ version = "0.7.0"
 dependencies = [
  "futures-util",
  "getrandom 0.3.4",
+ "inline-core",
+ "inline-protocol",
  "inline-sdk",
+ "inline-session",
  "log",
  "prost",
  "rusqlite",
@@ -867,6 +870,14 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+]
+
+[[package]]
+name = "inline-core"
+version = "0.7.26"
+dependencies = [
+ "inline-protocol",
+ "inline-session",
 ]
 
 [[package]]
@@ -892,9 +903,9 @@ dependencies = [
  "base64",
  "flate2",
  "futures-util",
- "getrandom 0.3.4",
  "hostname",
  "inline-protocol",
+ "inline-session",
  "log",
  "prost",
  "reqwest",
@@ -907,6 +918,15 @@ dependencies = [
  "tokio-tungstenite",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "inline-session"
+version = "0.7.26"
+dependencies = [
+ "flate2",
+ "getrandom 0.3.4",
+ "inline-protocol",
 ]
 
 [[package]]

@@ -29,8 +29,8 @@ use inline_client::{
     ClientErrorCategory, ClientRequestError, ClientStatus, ConnectRequest, CreateDmRequest,
     CreateReplyThreadRequest, CreateThreadRequest, DeleteMessageRequest, DialogsRequest,
     EditMessageRequest, HistoryRequest, InlineClient, ReactRequest, ReadRequest,
-    SearchUsersRequest, SendTextRequest, SpaceMembersRequest, TypingRequest, UploadRequest,
-    UsersRequest,
+    ReplyThreadAnchorRequest, SearchUsersRequest, SendTextRequest, SpaceMembersRequest,
+    TypingRequest, UploadRequest, UsersRequest,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -444,6 +444,10 @@ pub fn sidecar_router_with_state(state: AdapterHttpState) -> Router {
             "/rpc/chat/create-reply-thread",
             post(rpc_create_reply_thread),
         )
+        .route(
+            "/rpc/chat/reply-thread-anchor",
+            post(rpc_reply_thread_anchor),
+        )
         .route("/rpc/send", post(rpc_send_text))
         .route("/rpc/send_text", post(rpc_send_text))
         .route("/rpc/edit", post(rpc_edit_message))
@@ -792,6 +796,14 @@ async fn rpc_create_reply_thread(
     dispatch_command(state, client, SidecarCommand::CreateReplyThread(request)).await
 }
 
+async fn rpc_reply_thread_anchor(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<ReplyThreadAnchorRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::ReplyThreadAnchor(request)).await
+}
+
 async fn rpc_send_text(
     AdapterRequestClient(client): AdapterRequestClient,
     State(state): State<AdapterHttpState>,
@@ -1103,6 +1115,10 @@ async fn handle_command(
             .create_reply_thread(request)
             .await
             .map(SidecarResult::CreatedChat),
+        SidecarCommand::ReplyThreadAnchor(request) => client
+            .reply_thread_anchor(request)
+            .await
+            .map(SidecarResult::ReplyThreadAnchor),
         SidecarCommand::SendText(send) => client.send_text(send).await.map(SidecarResult::Message),
         SidecarCommand::EditMessage(edit) => {
             client.edit_message(edit).await?;
@@ -1518,6 +1534,7 @@ mod tests {
             "/rpc/chat/create-dm",
             "/rpc/chat/create-thread",
             "/rpc/chat/create-reply-thread",
+            "/rpc/chat/reply-thread-anchor",
             "/rpc/send",
             "/rpc/send_text",
             "/rpc/edit",
@@ -1532,8 +1549,15 @@ mod tests {
             "/rpc/events/ack",
             "/rpc/upload",
         ];
+        let old_version = (PROTOCOL_VERSION - 1).to_string();
+        let future_version = (PROTOCOL_VERSION + 1).to_string();
         for route in routes {
-            for version in [None, Some("5"), Some("7"), Some("invalid")] {
+            for version in [
+                None,
+                Some(old_version.as_str()),
+                Some(future_version.as_str()),
+                Some("invalid"),
+            ] {
                 let method = if route == "/rpc/state/account" {
                     "GET"
                 } else {
