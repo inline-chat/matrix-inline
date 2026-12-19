@@ -133,3 +133,12 @@ func inlineRespError(err error) error {
 
 var errInlineUnavailable = bridgev2.RespError{ErrCode: "FI.MAU.INLINE.SIDECAR_UNAVAILABLE", StatusCode: http.StatusInternalServerError,
 	Err: "The bridge can't reach Inline right now. Try again later."}
+
+// missingReplyTarget refuses a reply whose original the bridge can't find.
+// Without the quote the same words can mean something else to everyone in Inline.
+func missingReplyTarget() error {
+	return bridgev2.WrapErrorInStatus(errors.New("Matrix reply target isn't bridged")).
+		WithStatus(event.MessageStatusFail).WithIsCertain(true).WithSendNotice(true).
+		WithErrorReason(event.MessageStatusGenericError).
+		WithMessage("The bridge can't find the message you're replying to, so nothing was sent. Send it again without the reply.")
+}

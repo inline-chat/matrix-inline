@@ -512,6 +512,9 @@ func (ic *InlineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.M
 		// reply to the parent chat would show it to everyone there.
 		return nil, unsupportedMatrixOperation(errors.New("Inline doesn't support Matrix threads. Reply in the main chat instead"))
 	}
+	if msg.ReplyTo == nil && msg.Content.RelatesTo.GetNonFallbackReplyTo() != "" {
+		return nil, missingReplyTarget()
+	}
 	if _, err := ic.validatedReply(msg.Portal, msg.ReplyTo); err != nil {
 		return nil, unsupportedMatrixOperation(err)
 	}

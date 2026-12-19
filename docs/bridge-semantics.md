@@ -92,6 +92,9 @@ formatting, then is cut with a notice pointing to Inline for the rest. Matrix
 thread replies, custom-emoji reactions and polls fail with an explicit status
 instead of reaching the parent chat or being dropped.
 
+A Matrix reply whose original message isn't bridged fails with a status instead
+of being sent without its quote.
+
 Blockquotes bridge both ways. Matrix lists become written markers (`•`, `1.`)
 indented by nesting, and headings become bold lines. A Matrix location is sent
 as an Apple Maps link with its description; a contact card keeps its file and
