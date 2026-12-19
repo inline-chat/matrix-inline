@@ -133,7 +133,9 @@ The override is stored in user-login metadata. Changing it resets the stable
 dialog scan and reconnects the Go event loops so newly included dialogs are
 reconciled. Excluding a dialog is non-destructive: an existing Matrix room is
 not left or deleted automatically, but new Inline events for the hidden dialog
-are no longer projected. If the Inline dialog later becomes visible, normal
+are no longer projected. The exception is removals: deleted messages, cleared
+history and removed reactions still reach a room that already exists, including
+deletions missed while the bridge was offline. If the Inline dialog later becomes visible, normal
 reconciliation resumes and fills its missing history from durable state.
 
 ### DMs only, muted channels, archive tags and names

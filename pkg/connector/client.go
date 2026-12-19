@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -1245,6 +1246,52 @@ func (ic *InlineClient) skipHiddenChatEvent(ctx context.Context, chatID int64, r
 	return true, nil
 }
 
+// skipHiddenChatRemoval is skipHiddenChatEvent for events that only take
+// something away. A hidden chat gets nothing new in Matrix, but what was already
+// bridged still follows Inline's deletions, so only a chat without a room is skipped.
+func (ic *InlineClient) skipHiddenChatRemoval(ctx context.Context, chatID int64, eventType string) (bool, error) {
+	skip, err := ic.skipHiddenChatEvent(ctx, chatID, false, eventType)
+	if err != nil || !skip {
+		return skip, err
+	}
+	hasRoom, err := ic.hasMatrixRoom(ctx, chatID)
+	return !hasRoom, err
+}
+
+// hasMatrixRoom looks the room up without creating a portal row for the chat.
+func (ic *InlineClient) hasMatrixRoom(ctx context.Context, chatID int64) (bool, error) {
+	if ic.UserLogin == nil || ic.UserLogin.Bridge == nil || ic.UserLogin.Bridge.DB == nil {
+		return false, nil
+	}
+	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(chatID))
+	if err != nil {
+		return false, fmt.Errorf("look up Matrix room for Inline chat %d: %w", chatID, err)
+	}
+	return portal != nil && portal.MXID != "", nil
+}
+
+// reconcileHiddenRemovals applies message deletions missed while disconnected to
+// a hidden chat that already has a room. Everything else stays excluded.
+func (ic *InlineClient) reconcileHiddenRemovals(ctx context.Context, chatID int64) error {
+	if hasRoom, err := ic.hasMatrixRoom(ctx, chatID); err != nil || !hasRoom {
+		return err
+	}
+	state, err := ic.Sidecar.ChatState(ctx, sidecar.ChatStateRequest{ChatID: chatID})
+	if err != nil {
+		return fmt.Errorf("fetch hidden Inline chat %d durable state: %w", chatID, err)
+	}
+	return ic.reconcileMessageDeletes(chatID, state.DeletedMessageIDs)
+}
+
+func (ic *InlineClient) reconcileMessageDeletes(chatID int64, messageIDs []int64) error {
+	for _, messageID := range messageIDs {
+		if err := eventHandlingResultError("reconciled message delete", ic.queueInlineMessageDelete(chatID, messageID)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (ic *InlineClient) persistHiddenDialogsOverride(ctx context.Context, policy hiddenDialogsPolicy) error {
 	if policy != "" && policy != hiddenDialogsExclude && policy != hiddenDialogsInclude {
 		return fmt.Errorf("unsupported hidden dialog policy %q", policy)
@@ -2117,6 +2164,9 @@ func (ic *InlineClient) reconcileBridgeStateSlice(ctx context.Context, afterChat
 		}
 		ic.rememberDialog(dialog)
 		if !ic.shouldProjectDialog(dialog) {
+			if err := ic.reconcileHiddenRemovals(ctx, dialog.ChatID); err != nil {
+				return false, err
+			}
 			if err := ic.persistBridgeRecoveryCursor(ctx, dialog.ChatID); err != nil {
 				return false, err
 			}
@@ -2203,7 +2253,7 @@ func (ic *InlineClient) reconcileSidecarState(ctx context.Context) error {
 func (ic *InlineClient) reconcileDialogState(ctx context.Context, dialog sidecar.DialogRecord) error {
 	ic.rememberDialog(dialog)
 	if !ic.shouldProjectDialog(dialog) {
-		return nil
+		return ic.reconcileHiddenRemovals(ctx, dialog.ChatID)
 	}
 	info, err := ic.chatInfoForChat(ctx, dialog.ChatID, ic.dialogName(dialog))
 	if err != nil {
@@ -2230,13 +2280,8 @@ func (ic *InlineClient) reconcileDialogState(ctx context.Context, dialog sidecar
 	if state.Deleted {
 		return eventHandlingResultError("reconciled chat delete", ic.queueChatDelete(dialog.ChatID))
 	}
-	for _, messageID := range state.DeletedMessageIDs {
-		if err := eventHandlingResultError(
-			"reconciled message delete",
-			ic.queueInlineMessageDelete(dialog.ChatID, messageID),
-		); err != nil {
-			return err
-		}
+	if err := ic.reconcileMessageDeletes(dialog.ChatID, state.DeletedMessageIDs); err != nil {
+		return err
 	}
 	if err := ic.reconcileCachedHistory(ctx, dialog.ChatID); err != nil {
 		return err
@@ -2601,7 +2646,7 @@ func (ic *InlineClient) handleSidecarEvent(ctx context.Context, envelope *sideca
 		if envelope.Event.MessageDeleted == nil {
 			return errors.New("malformed MessageDeleted sidecar event")
 		}
-		if skip, err := ic.skipHiddenChatEvent(ctx, envelope.Event.MessageDeleted.ChatID, false, envelope.Event.Type); err != nil {
+		if skip, err := ic.skipHiddenChatRemoval(ctx, envelope.Event.MessageDeleted.ChatID, envelope.Event.Type); err != nil {
 			return err
 		} else if skip {
 			return nil
@@ -2611,7 +2656,7 @@ func (ic *InlineClient) handleSidecarEvent(ctx context.Context, envelope *sideca
 		if envelope.Event.ChatHistoryCleared == nil {
 			return errors.New("malformed ChatHistoryCleared sidecar event")
 		}
-		if skip, err := ic.skipHiddenChatEvent(ctx, envelope.Event.ChatHistoryCleared.ChatID, false, envelope.Event.Type); err != nil {
+		if skip, err := ic.skipHiddenChatRemoval(ctx, envelope.Event.ChatHistoryCleared.ChatID, envelope.Event.Type); err != nil {
 			return err
 		} else if skip {
 			return nil
@@ -2621,7 +2666,13 @@ func (ic *InlineClient) handleSidecarEvent(ctx context.Context, envelope *sideca
 		if envelope.Event.ReactionChanged == nil {
 			return errors.New("malformed ReactionChanged sidecar event")
 		}
-		if skip, err := ic.skipHiddenChatEvent(ctx, envelope.Event.ReactionChanged.ChatID, false, envelope.Event.Type); err != nil {
+		skipHidden := func() (bool, error) {
+			if envelope.Event.ReactionChanged.Removed {
+				return ic.skipHiddenChatRemoval(ctx, envelope.Event.ReactionChanged.ChatID, envelope.Event.Type)
+			}
+			return ic.skipHiddenChatEvent(ctx, envelope.Event.ReactionChanged.ChatID, false, envelope.Event.Type)
+		}
+		if skip, err := skipHidden(); err != nil {
 			return err
 		} else if skip {
 			return nil
@@ -3299,7 +3350,9 @@ func (ic *InlineClient) queueChatHistoryClear(ctx context.Context, evt *sidecar.
 	if evt == nil {
 		return nil
 	}
-	end := time.Unix(253402300799, 0)
+	// The database compares nanoseconds in an int64, which ends in 2262. A later
+	// date wraps to a negative number and matches nothing.
+	end := time.Unix(0, math.MaxInt64)
 	if evt.BeforeDate != nil {
 		end = time.Unix(*evt.BeforeDate, 0).Add(-time.Nanosecond)
 	}
