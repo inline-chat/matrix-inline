@@ -845,6 +845,8 @@ func (ic *InlineClient) HandleMute(ctx context.Context, msg *bridgev2.MatrixMute
 		// The mute the bridge set when it made the room, not a user choice.
 		return nil
 	}
+	// An unmute is the user's, so the next mute is too and not the bridge's echo.
+	ic.takeSeededMute(chatID)
 	var mode *sidecar.DialogNotificationMode
 	if duration < 0 {
 		muted := sidecar.DialogNotificationNone

@@ -245,3 +245,27 @@ func TestNameTemplates(t *testing.T) {
 		t.Fatalf("default userName = %q", got)
 	}
 }
+
+// #71: unmuting a room that started muted and muting it again is a user choice.
+func TestMuteAfterUnmuteOfSeededRoomReachesInline(t *testing.T) {
+	ic := optionsTestClient()
+	ic.muteChannelsByDefault = true
+	client, paths, bodies := countingSidecar(t)
+	ic.Sidecar = client
+	portal := optionsTestPortal("8", "")
+	spaceID := int64(3)
+	info := ic.chatInfoForDialog(t.Context(), sidecar.DialogRecord{ChatID: 8, SpaceID: &spaceID}, nil)
+	if created := ic.chatInfoForPortal(portal, info); created.UserLocal == nil || created.UserLocal.MutedUntil == nil {
+		t.Fatal("room did not start muted")
+	}
+	for _, until := range []int64{0, -1} {
+		if err := ic.HandleMute(t.Context(), &bridgev2.MatrixMute{MatrixEventBase: bridgev2.MatrixEventBase[*event.BeeperMuteEventContent]{
+			Portal: portal, Content: &event.BeeperMuteEventContent{MutedUntil: until},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := paths(); len(got) != 2 {
+		t.Fatalf("adapter calls = %v (%v), want the unmute and the mute", got, bodies())
+	}
+}

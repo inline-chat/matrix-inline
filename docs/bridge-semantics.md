@@ -199,7 +199,8 @@ Automatic source-driven marked-unread and mute writes are not performed:
 they can overwrite later Matrix user choices. The one exception is a new room,
 which starts muted if the chat is muted in Inline, or if it's a workspace
 channel and `mute_channels_by_default` is on. That mute is never reapplied, and
-it isn't echoed back to Inline.
+it isn't echoed back to Inline. Once the user unmutes the room, later mutes are
+theirs and do reach Inline.
 
 A pinned Inline chat is a Favourite in Matrix, and Low priority in Matrix
 archives the chat in Inline. Chats archived in Inline go to Low priority only
