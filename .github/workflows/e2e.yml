@@ -3,8 +3,7 @@ name: e2e
 on:
   pull_request:
   push:
-    # feat/reply-threads is only here to test that branch before it has a PR.
-    branches: [main, feat/reply-threads]
+    branches: [main]
 
 permissions:
   contents: read
