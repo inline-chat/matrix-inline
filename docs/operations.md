@@ -183,6 +183,7 @@ data/config.yaml
 data/registration.yaml
 data/matrix-inline.db*
 data/inline-client/inline-client.sqlite3*
+data/inline-client/inline-client.v1.sqlite*
 data/inline-client/accounts/
 ```
 
@@ -193,6 +194,7 @@ systemd paths:
 /etc/matrix-inline/registration.yaml
 /var/lib/matrix-inline/*
 /var/lib/inline-client/inline-client.sqlite3*
+/var/lib/inline-client/inline-client.v1.sqlite*
 /var/lib/inline-client/accounts/
 ```
 
@@ -210,6 +212,12 @@ backups encrypted and restrict access to the bridge operator.
 6. Start the bridge.
 7. Run `inline-status`.
 8. Run the checklist in [smoke-test.md](smoke-test.md).
+
+When upgrading from 0.3.1 or earlier, the adapter copies each
+`<name>.sqlite3` client store into a new `<name>.v1.sqlite` beside it. Logins
+stay signed in. The old file stays, so an older release still starts on it, but
+it doesn't get anything that happened after the upgrade. Upgrade the bridge and
+the adapter together: they refuse to talk to each other across this version.
 
 When upgrading from the initial PoC release, do not remove
 `inline-client.sqlite3` or `matrix-inline.db`. The adapter non-destructively

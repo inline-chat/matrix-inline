@@ -18,7 +18,8 @@ check. Do not interpret the skipped check as a tested container build.
 
 New channels are ordinary Matrix rooms; direct messages remain DMs. Unknown
 legacy source structure is refreshed before assigning a type. A child
-conversation keeps a separate room and its own history and audience. Its topic
+conversation that isn't a [reply thread](#reply-threads) keeps a separate room
+and its own history and audience. Its topic
 can show parent context and a backlink when the parent is accessible and already
 mapped for that login. Private child details are never written into the parent.
 Hidden dialogs remain excluded by default.
@@ -59,6 +60,35 @@ IDs, user topics and notification preferences. Run repairs without concurrent
 administrators editing room presentation; Matrix state writes do not provide an
 atomic compare-and-swap against those edits.
 
+## Reply threads
+
+An Inline reply thread shows up as a Matrix thread under its original message,
+whether or not the account follows it in Inline. A reply in a Matrix thread goes
+to the Inline thread on that message, which is created if there isn't one. As in
+Inline's own apps, replying follows the thread. Reading one doesn't follow it,
+and reading a thread the account never opened changes nothing in Inline.
+
+- A thread that already had its own room keeps it. Replying under the original
+  message fails with a status that names that room.
+- A thread inside a thread, a subthread that isn't about one message, and a
+  followed thread whose original message or parent chat isn't available keep a
+  room of their own. A thread the account never opened gets no room.
+- After an upgrade, a thread that was already quiet appears on its next reply,
+  with up to 20 of its latest messages. Backfill of a new room brings up to 50
+  per thread, set by `backfill.threads.max_initial_messages`.
+- A quote from outside the thread fails with a status. So does a thread reply
+  whose original message isn't bridged.
+- Matrix can't show who is typing in one thread, so typing there isn't bridged
+  from Inline.
+- Inline keeps separate reads for a chat and its threads. Reading the chat in
+  Matrix leaves its threads unread in Inline. A receipt on a thread message that
+  isn't limited to that thread also reads the chat up to that point.
+- Reading the chat in Inline clears everything before that point in the Matrix
+  room, thread messages included.
+
+Inline doesn't tell Matrix clients which threads the account follows. Each
+client decides which threads notify.
+
 ## People and chat creation
 
 Lookup accepts positive source user IDs or canonical usernames and uses the
@@ -69,8 +99,7 @@ email directory searches are not supported.
 Creation types are `thread` (ordinary private chat), `private_channel`, and
 `public_channel`. Workspace channel types require this login's Inline workspace
 as the parent. Source permissions decide creation and participant access.
-Native child creation, Matrix thread routing, and true group-DM creation are not
-advertised; unsupported thread-history requests return an error.
+Native child creation and true group-DM creation are not advertised.
 
 Deleting a thread or channel room from Matrix deletes it in Inline for every
 participant, so rooms offer only "delete for everyone". A "delete for me"
@@ -88,9 +117,9 @@ coordinates.
 
 Text and captions from Matrix are accepted up to Inline's 100,000 UTF-16 unit
 limit. Inline text that would not fit in a Matrix event first loses its
-formatting, then is cut with a notice pointing to Inline for the rest. Matrix
-thread replies, custom-emoji reactions and polls fail with an explicit status
-instead of reaching the parent chat or being dropped.
+formatting, then is cut with a notice pointing to Inline for the rest.
+Custom-emoji reactions and polls fail with an explicit status instead of being
+dropped.
 
 A Matrix reply whose original message isn't bridged fails with a status instead
 of being sent without its quote.

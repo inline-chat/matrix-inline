@@ -93,8 +93,11 @@ Verify both directions:
 6. Confirm accessible workspaces appear as account-scoped Matrix Spaces. A
    temporary refresh failure preserves navigation; source revocation removes
    the link without deleting independently accessible history.
-7. Confirm child chats keep separate rooms and audiences. Parent context appears
-   only inside an authorized child, without overwriting a user topic.
+7. Reply in a thread from Inline and from Matrix. Both show up under the same
+   message on the other side, and no new room appears.
+8. Confirm child chats that don't hang off a message keep separate rooms and
+   audiences. Parent context appears only inside an authorized child, without
+   overwriting a user topic.
 
 ## Restart
 

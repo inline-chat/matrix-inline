@@ -18,7 +18,8 @@ func (ic *InlineClient) verifyMessageDelivery(ctx context.Context, chatID, messa
 		return errors.New("message delivery has no durable Matrix mapping")
 	}
 	for _, part := range parts {
-		if part.Room != key || part.MXID == "" || part.HasFakeMXID() {
+		inPlace := part.Room == key || (part.ThreadRoot != "" && part.Room.Receiver == key.Receiver)
+		if !inPlace || part.MXID == "" || part.HasFakeMXID() {
 			return errors.New("message delivery has no real same-portal Matrix mapping")
 		}
 	}

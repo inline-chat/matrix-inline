@@ -31,7 +31,7 @@ chats into Matrix rooms, and send messages between Matrix/Beeper and Inline.
 - [x] Explicit Inline thread deletion from Beeper/Matrix (for everyone)
 - [x] Management commands for status and reconnect
 - [ ] New Inline account signup or invite-code onboarding
-- [ ] Matrix-native thread UI for Inline reply-thread chats
+- [x] Inline reply threads as Matrix threads, both ways
 - [x] Bounded source-account people search for DM creation
 - [x] Supported rich text, verified user mentions, and attachment caption edits
 - [x] Inline link previews, forwards, stickers, GIFs and voice waveforms
@@ -215,6 +215,9 @@ The Docker entrypoint stores bridge state in `/data`:
 /data/inline-client/inline-client.sqlite3
 /data/inline-client/accounts/<session-namespace>.sqlite3
 ```
+
+The client keeps its data in `<name>.v1.sqlite` next to each of those paths. A
+`.sqlite3` file from 0.3.1 or earlier is copied into it once and then kept.
 
 Useful environment variables:
 

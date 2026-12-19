@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
@@ -120,22 +121,130 @@ func (ic *InlineClient) projectReadState(ctx context.Context, state *sidecar.Rea
 	if puppet == nil || puppet.Client == nil || !puppet.IsDoublePuppet() {
 		return errors.New("read projection needs supported double-puppet transport")
 	}
-	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(state.ChatID))
+	scope, room, err := ic.readScopeForChat(ctx, state.ChatID)
 	if err != nil {
 		return err
 	}
-	if portal == nil || portal.MXID == "" {
-		return errors.New("read projection awaits room creation")
-	}
-	timeline, err := readTimeline(ctx, puppet.Client, portal.MXID)
+	timeline, err := readTimeline(ctx, puppet.Client, room)
 	if err != nil {
 		return err
 	}
-	target, err := verifiedReadPrefix(ctx, timeline, portal.PortalKey, *state.ReadMaxID, ic.UserLogin.Bridge.DB.Message.GetPartByMXID)
+	target, err := verifiedReadPrefix(ctx, timeline, scope, *state.ReadMaxID, ic.UserLogin.Bridge.DB.Message.GetPartByMXID)
 	if err != nil || target == "" {
 		return err
 	}
-	return writePrivateReadMarkers(ctx, puppet, portal.MXID, target)
+	if scope.threadRoot != "" {
+		return writePrivateThreadRead(ctx, puppet, room, scope.threadRoot, target)
+	}
+	return writePrivateReadMarkers(ctx, puppet, room, target)
+}
+
+// readScope is one Inline chat in a Matrix room: the room's own chat, or a
+// thread in it. Inline tracks reads per chat; Matrix has one timeline for both.
+type readScope struct {
+	key    networkid.PortalKey
+	chatID int64
+	// threadRoot is the event a thread hangs off. It's empty for the room's own chat.
+	threadRoot id.EventID
+}
+
+func (ic *InlineClient) readScopeForChat(ctx context.Context, chatID int64) (readScope, id.RoomID, error) {
+	key := ic.portalKeyForChat(chatID)
+	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, key)
+	if err != nil {
+		return readScope{}, "", err
+	}
+	if portal != nil && portal.MXID != "" {
+		return readScope{key: key, chatID: chatID}, portal.MXID, nil
+	}
+	place, threaded, err := ic.savedThreadPlace(ctx, chatID)
+	if err != nil {
+		return readScope{}, "", err
+	}
+	if !threaded {
+		return readScope{}, "", errors.New("read projection awaits room creation")
+	}
+	scope, err := ic.threadReadScope(ctx, place.key, chatID, place.threadRoot)
+	if err != nil {
+		return readScope{}, "", err
+	}
+	parent, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, place.key)
+	if err != nil {
+		return readScope{}, "", err
+	}
+	return scope, parent.MXID, nil
+}
+
+func (ic *InlineClient) threadReadScope(ctx context.Context, key networkid.PortalKey, chatID int64, rootID networkid.MessageID) (readScope, error) {
+	root, err := ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, key.Receiver, rootID)
+	if err != nil {
+		return readScope{}, err
+	}
+	if root == nil || root.Room != key || root.MXID == "" || root.HasFakeMXID() {
+		return readScope{}, errors.New("the thread's original message isn't in Matrix")
+	}
+	return readScope{key: key, chatID: chatID, threadRoot: root.MXID}, nil
+}
+
+type timelineSpot int
+
+const (
+	// spotUnknown stops a read: the bridge can't tell what the event is.
+	spotUnknown timelineSpot = iota
+	// spotInside is a message of the chat being read.
+	spotInside
+	// spotOutside belongs to another chat in the same room.
+	spotOutside
+)
+
+// locate says whether a timeline event is a message of this chat, and which one.
+func (scope readScope) locate(evt *event.Event, mapped *database.Message) (timelineSpot, int64) {
+	if mapped == nil {
+		if eventThreadRoot(evt) != scope.threadRoot {
+			return spotOutside, 0
+		}
+		return spotUnknown, 0
+	}
+	if mapped.Room != scope.key || mapped.MXID != evt.ID || mapped.HasFakeMXID() {
+		return spotUnknown, 0
+	}
+	chatID, messageID, err := parseMessageID(mapped.ID)
+	switch {
+	case err != nil || messageID <= 0:
+		return spotUnknown, 0
+	case chatID == scope.chatID:
+		return spotInside, messageID
+	case inRoomOf(scope.key, chatID, mapped):
+		return spotOutside, 0
+	default:
+		return spotUnknown, 0
+	}
+}
+
+// inRoomOf is true for a message of the room's own chat, or of a thread in it.
+func inRoomOf(key networkid.PortalKey, chatID int64, mapped *database.Message) bool {
+	return chatID == portalChatID(key) || mapped.ThreadRoot != ""
+}
+
+// eventThreadRoot is the thread an event says it's in. Encrypted events say it
+// in the clear too.
+func eventThreadRoot(evt *event.Event) id.EventID {
+	if evt.Content.Parsed == nil {
+		// An event that doesn't parse counts as being in the main timeline.
+		_ = evt.Content.ParseRaw(evt.Type)
+	}
+	if content, ok := evt.Content.Parsed.(event.Relatable); ok {
+		return content.OptionalGetRelatesTo().GetThreadParent()
+	}
+	return ""
+}
+
+// writePrivateThreadRead marks one thread read. A receipt for the thread leaves
+// the rest of the room alone.
+func writePrivateThreadRead(ctx context.Context, puppet *appservice.IntentAPI, room id.RoomID, threadRoot, target id.EventID) error {
+	content := map[string]any{"thread_id": threadRoot}
+	puppet.AddDoublePuppetValue(content)
+	return puppet.SendReceipt(ctx, room, target, event.ReceiptTypeReadPrivate, content)
 }
 
 func writePrivateReadMarkers(ctx context.Context, puppet *appservice.IntentAPI, room id.RoomID, target id.EventID) error {
@@ -149,88 +258,110 @@ func writePrivateReadMarkers(ctx context.Context, puppet *appservice.IntentAPI, 
 	})
 }
 
-func (ic *InlineClient) verifySourceReadReceipt(ctx context.Context, msg *bridgev2.MatrixReadReceipt, chatID, messageID int64) error {
+// verifySourceReadReceipt returns how far a Matrix receipt reads an Inline chat.
+// messageID is the receipt's own target, or 0 if that's in another chat of the
+// same room. It returns 0 if the receipt reads nothing in this chat.
+func (ic *InlineClient) verifySourceReadReceipt(ctx context.Context, msg *bridgev2.MatrixReadReceipt, scope readScope, messageID int64) (int64, error) {
 	if msg.EventID == "" || msg.ExactMessage.MXID != msg.EventID || msg.ExactMessage.HasFakeMXID() {
-		return errors.New("source read requires an explicit real Matrix event")
+		return 0, errors.New("source read requires an explicit real Matrix event")
 	}
 	if ic.UserLogin.Bridge == nil || ic.UserLogin.Bridge.DB == nil {
-		return errors.New("source read coverage is unavailable")
+		return 0, errors.New("source read coverage is unavailable")
 	}
-	coverage, err := ic.loadHistoryCheckpoint(ctx, chatID)
-	if err != nil {
-		return err
+	// A thread has no history walk of its own. It's caught up from its original
+	// message before anything newer is delivered.
+	covered := int64(math.MaxInt64)
+	if scope.threadRoot == "" {
+		checkpoint, err := ic.loadHistoryCheckpoint(ctx, scope.chatID)
+		if err != nil {
+			return 0, err
+		}
+		covered = checkpoint
 	}
-	if coverage < messageID {
-		return errors.New("source read awaits completed history delivery")
+	if covered < messageID {
+		return 0, errors.New("source read awaits completed history delivery")
 	}
 	bot, ok := ic.UserLogin.Bridge.Bot.(appserviceIntent)
 	if !ok || bot == nil {
-		return errors.New("source read requires supported timeline inspection")
+		return 0, errors.New("source read requires supported timeline inspection")
 	}
 	intent := bot.Matrix()
 	if intent == nil || intent.Client == nil {
-		return errors.New("source read requires supported timeline inspection")
+		return 0, errors.New("source read requires supported timeline inspection")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	timeline, err := readTimeline(ctx, intent.Client, msg.Portal.MXID)
 	if err != nil {
-		return fmt.Errorf("inspect Matrix source read order: %w", err)
+		return 0, fmt.Errorf("inspect Matrix source read order: %w", err)
 	}
-	safe, err := verifiedSourceReadReceipt(ctx, timeline, msg.Portal.PortalKey, msg.EventID, messageID, ic.UserLogin.Bridge.DB.Message.GetPartByMXID)
+	readTo, safe, err := verifiedSourceReadReceipt(ctx, timeline, scope, msg.EventID, messageID, ic.UserLogin.Bridge.DB.Message.GetPartByMXID)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if !safe {
-		return errors.New("source read would cross an unverified or later Matrix message")
+		return 0, errors.New("source read would cross an unverified or later Matrix message")
 	}
-	return nil
+	if readTo > covered {
+		return 0, errors.New("source read awaits completed history delivery")
+	}
+	return readTo, nil
 }
 
 // A source receipt reads every source ID up to its target. All of those messages
 // must therefore already be delivered, and none may occur after the explicitly
 // read Matrix event. Timestamp and source-ID order cannot prove Matrix order.
-func verifiedSourceReadReceipt(ctx context.Context, timeline []*event.Event, key networkid.PortalKey, target id.EventID, readMax int64, lookup func(context.Context, id.EventID) (*database.Message, error)) (bool, error) {
+// With readMax 0 the target is in another chat of the room, and the receipt
+// reads whatever this chat had before it.
+func verifiedSourceReadReceipt(ctx context.Context, timeline []*event.Event, scope readScope, target id.EventID, readMax int64, lookup func(context.Context, id.EventID) (*database.Message, error)) (readTo int64, safe bool, err error) {
 	found := false
 	seenSenders := make(map[id.EventID]id.UserID)
 	for _, evt := range timeline {
 		if evt == nil {
-			return false, nil
+			return 0, false, nil
 		}
 		if evt.StateKey != nil || evt.Type == event.EventReaction || evt.Type == event.EventRedaction {
 			continue
 		}
 		mapped, err := lookup(ctx, evt.ID)
 		if err != nil {
-			return false, err
+			return 0, false, err
 		}
 		if mapped == nil {
-			transparent, err := verifiedTimelineEdit(ctx, evt, key, seenSenders, lookup)
+			transparent, err := verifiedTimelineEdit(ctx, evt, scope.key, seenSenders, lookup)
 			if err != nil {
-				return false, err
+				return 0, false, err
 			}
 			if transparent {
 				continue
 			}
 		}
-		if mapped == nil || mapped.Room != key || mapped.MXID != evt.ID || mapped.HasFakeMXID() {
-			return false, nil
+		spot, messageID := scope.locate(evt, mapped)
+		if spot == spotUnknown {
+			return 0, false, nil
 		}
-		chatID, messageID, err := parseMessageID(mapped.ID)
-		if err != nil || key.ID != networkid.PortalID(fmt.Sprint(chatID)) || messageID <= 0 {
-			return false, nil
+		if mapped != nil {
+			seenSenders[evt.ID] = evt.Sender
 		}
-		seenSenders[evt.ID] = evt.Sender
-		if evt.ID == target {
-			if found || messageID != readMax {
-				return false, nil
+		switch {
+		case evt.ID == target:
+			if found || (readMax != 0) != (spot == spotInside) || messageID != readMax {
+				return 0, false, nil
 			}
 			found = true
-		} else if found && messageID <= readMax {
-			return false, nil
+			if readMax != 0 {
+				readTo = readMax
+			}
+		case spot == spotOutside:
+		case !found:
+			if readMax == 0 {
+				readTo = max(readTo, messageID)
+			}
+		case messageID <= readTo:
+			return 0, false, nil
 		}
 	}
-	return found, nil
+	return readTo, found, nil
 }
 
 // An authenticated plaintext replacement from the original Matrix sender does
@@ -259,7 +390,7 @@ func verifiedTimelineEdit(ctx context.Context, evt *event.Event, key networkid.P
 		return false, nil
 	}
 	chatID, messageID, err := parseMessageID(mapped.ID)
-	return err == nil && messageID > 0 && key.ID == networkid.PortalID(fmt.Sprint(chatID)), nil
+	return err == nil && messageID > 0 && inRoomOf(key, chatID, mapped), nil
 }
 
 // Read an entire bounded timeline before proving a prefix. Source IDs and
@@ -292,7 +423,7 @@ func readTimeline(ctx context.Context, client *mautrix.Client, room id.RoomID) (
 	return nil, errors.New("read timeline inspection limit reached")
 }
 
-func verifiedReadPrefix(ctx context.Context, timeline []*event.Event, key networkid.PortalKey, readMax int64, lookup func(context.Context, id.EventID) (*database.Message, error)) (id.EventID, error) {
+func verifiedReadPrefix(ctx context.Context, timeline []*event.Event, scope readScope, readMax int64, lookup func(context.Context, id.EventID) (*database.Message, error)) (id.EventID, error) {
 	var target id.EventID
 	seenSenders := make(map[id.EventID]id.UserID)
 	for _, evt := range timeline {
@@ -308,7 +439,7 @@ func verifiedReadPrefix(ctx context.Context, timeline []*event.Event, key networ
 			return "", err
 		}
 		if mapped == nil {
-			transparent, err := verifiedTimelineEdit(ctx, evt, key, seenSenders, lookup)
+			transparent, err := verifiedTimelineEdit(ctx, evt, scope.key, seenSenders, lookup)
 			if err != nil {
 				return "", err
 			}
@@ -316,15 +447,16 @@ func verifiedReadPrefix(ctx context.Context, timeline []*event.Event, key networ
 				continue
 			}
 		}
-		if mapped == nil || mapped.Room != key || mapped.HasFakeMXID() {
+		spot, messageID := scope.locate(evt, mapped)
+		if spot == spotUnknown || messageID > readMax {
 			break
 		}
-		chatID, messageID, err := parseMessageID(mapped.ID)
-		if err != nil || key.ID != networkid.PortalID(fmt.Sprint(chatID)) || messageID > readMax {
-			break
+		if mapped != nil {
+			seenSenders[evt.ID] = evt.Sender
 		}
-		seenSenders[evt.ID] = evt.Sender
-		target = evt.ID
+		if spot == spotInside {
+			target = evt.ID
+		}
 	}
 	return target, nil
 }

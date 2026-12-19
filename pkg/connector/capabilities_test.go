@@ -49,8 +49,8 @@ func TestRoomCapabilitiesOnlyAdvertiseWhatInlineAccepts(t *testing.T) {
 		if features.CustomEmojiReactions {
 			t.Fatal("custom emoji reactions advertised; Inline accepts a single Unicode emoji only")
 		}
-		if features.Thread != event.CapLevelRejected {
-			t.Fatalf("thread capability = %v, want rejected", features.Thread)
+		if features.Thread != event.CapLevelFullySupported {
+			t.Fatalf("thread capability = %v, want fully supported", features.Thread)
 		}
 		if features.Poll != event.CapLevelRejected {
 			t.Fatalf("poll capability = %v, want rejected", features.Poll)
@@ -93,7 +93,7 @@ func TestDeleteChatForMeNeverDeletesTheInlineThread(t *testing.T) {
 	}
 }
 
-func TestMatrixThreadReplyIsNotPostedToTheParentChat(t *testing.T) {
+func TestThreadReplyWithoutItsOriginalIsNotPostedToTheParentChat(t *testing.T) {
 	ic := &InlineClient{
 		Sidecar:   noSidecarRequests(t),
 		UserLogin: &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: networkid.UserLoginID("1")}},
@@ -109,7 +109,10 @@ func TestMatrixThreadReplyIsNotPostedToTheParentChat(t *testing.T) {
 			Content: content,
 		},
 	})
-	requireFailedStatus(t, err, "doesn't support Matrix threads")
+	var status bridgev2.MessageStatus
+	if !errors.As(err, &status) || status.Status != event.MessageStatusFail || !strings.Contains(status.Message, "can't find the message this thread is about") {
+		t.Fatalf("thread reply without its original = %v (%+v), want a clear refusal", err, status)
+	}
 }
 
 func TestCustomEmojiReactionIsRejectedBeforeInline(t *testing.T) {

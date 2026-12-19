@@ -159,7 +159,7 @@ func TestMessageTargetRejectsOtherChatAndReceiver(t *testing.T) {
 		if _, _, err := client.validatedTarget(portal, target); err == nil {
 			t.Fatalf("accepted foreign target %+v", target)
 		}
-		if _, err := client.validatedReply(portal, target); err == nil {
+		if _, err := client.quotedMessage(&bridgev2.MatrixMessage{MatrixEventBase: bridgev2.MatrixEventBase[*event.MessageEventContent]{Portal: portal}, ReplyTo: target}, 7); err == nil {
 			t.Fatalf("accepted foreign reply %+v", target)
 		}
 	}
