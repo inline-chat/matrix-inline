@@ -28,6 +28,8 @@ docker compose pull
 ```
 
 Published images are built for `linux/amd64` and `linux/arm64`.
+`latest` is the newest tagged release. `main` is the newest merged code, released
+or not. Set `MATRIX_INLINE_IMAGE` to use `main` or a fixed version.
 
 Source builds are available with the build override. Build commands must run
 from the `matrix-inline` repo root with `inline-chat/inline` checked out as the
