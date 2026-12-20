@@ -79,6 +79,10 @@ type UserLoginMetadata struct {
 	HiddenDialogs          string                          `json:"hidden_dialogs,omitempty"`
 	WorkspaceNavigation    map[string]*WorkspaceNavigation `json:"workspace_navigation,omitempty"`
 	SessionInvalidated     bool                            `json:"session_invalidated,omitempty"`
+	// ThreadsSince is when this login first ran a bridge with reply threads, in
+	// Unix seconds. Threads that have been quiet since before then stay out of
+	// Matrix until someone replies.
+	ThreadsSince int64 `json:"threads_since,omitempty"`
 }
 
 type MessageMetadata struct {
@@ -104,6 +108,8 @@ type PortalMetadata struct {
 	InlineParentMessageID  *int64                    `json:"inline_parent_message_id,omitempty"`
 	ClassificationRepair   *RoomClassificationRepair `json:"classification_repair,omitempty"`
 	HistoryCoverageVersion uint32                    `json:"history_coverage_version,omitempty"`
+	// ThreadRepliesSkipped counts a reply thread's replies that stay out of Matrix.
+	ThreadRepliesSkipped int `json:"thread_replies_skipped,omitempty"`
 }
 
 func (meta *PortalMetadata) CopyFrom(other any) {

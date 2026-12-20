@@ -130,12 +130,12 @@ func TestVerifiedReadPrefixStopsBeforeUnreadOrUnmappedEvent(t *testing.T) {
 		return nil, nil
 	}
 	for _, barrier := range []*event.Event{{ID: "$unread", Type: event.EventMessage}, {ID: "$unknown", Type: event.EventSticker}} {
-		target, err := verifiedReadPrefix(t.Context(), []*event.Event{{ID: "$read1", Type: event.EventMessage}, barrier, {ID: "$read2", Type: event.EventMessage}}, key, 2, lookup)
+		target, err := verifiedReadPrefix(t.Context(), []*event.Event{{ID: "$read1", Type: event.EventMessage}, barrier, {ID: "$read2", Type: event.EventMessage}}, readScope{key: key, chatID: 7}, 2, lookup)
 		if err != nil || target != "$read1" {
 			t.Fatalf("crossed timeline barrier: %s %v", target, err)
 		}
 	}
-	target, err := verifiedReadPrefix(t.Context(), []*event.Event{{ID: "$read1", Type: event.EventMessage}}, networkid.PortalKey{ID: "7", Receiver: "other"}, 2, lookup)
+	target, err := verifiedReadPrefix(t.Context(), []*event.Event{{ID: "$read1", Type: event.EventMessage}}, readScope{key: networkid.PortalKey{ID: "7", Receiver: "other"}, chatID: 7}, 2, lookup)
 	if err != nil || target != "" {
 		t.Fatalf("crossed account boundary: %s %v", target, err)
 	}

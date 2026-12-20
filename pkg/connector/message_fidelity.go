@@ -27,6 +27,9 @@ func (ic *InlineClient) validateMessagePortal(portal *bridgev2.Portal) (int64, e
 	}
 	return chatID, nil
 }
+
+// validatedTarget returns the Inline message behind a bridged one. In a thread
+// that's a message of the reply thread's own chat.
 func (ic *InlineClient) validatedTarget(portal *bridgev2.Portal, target *database.Message) (int64, int64, error) {
 	chatID, err := ic.validateMessagePortal(portal)
 	if err != nil {
@@ -36,22 +39,11 @@ func (ic *InlineClient) validatedTarget(portal *bridgev2.Portal, target *databas
 		return 0, 0, fmt.Errorf("Inline target belongs to another room or login")
 	}
 	targetChatID, messageID, err := parseMessageID(target.ID)
-	if err != nil || targetChatID != chatID || messageID <= 0 {
+	if err != nil || targetChatID <= 0 || messageID <= 0 || (targetChatID != chatID && target.ThreadRoot == "") {
 		return 0, 0, fmt.Errorf("Inline target does not match this chat")
 	}
-	return chatID, messageID, nil
+	return targetChatID, messageID, nil
 }
-func (ic *InlineClient) validatedReply(portal *bridgev2.Portal, target *database.Message) (*int64, error) {
-	if target == nil {
-		return nil, nil
-	}
-	_, messageID, err := ic.validatedTarget(portal, target)
-	if err != nil {
-		return nil, err
-	}
-	return &messageID, nil
-}
-
 func cloneMatrixContent(content *event.MessageEventContent) *event.MessageEventContent {
 	if content == nil {
 		return nil

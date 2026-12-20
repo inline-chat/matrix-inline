@@ -50,6 +50,7 @@ For a deterministic bridge-level check that does not require an Inline account:
 ```sh
 scripts/e2e-local.sh fixture-check
 scripts/e2e-local.sh fixture-restart-check
+scripts/e2e-local.sh fixture-thread-check
 scripts/e2e-local.sh fixture-stop
 ```
 
@@ -60,6 +61,11 @@ verifies backfilled messages, sends a Matrix message through a portal, and pushe
 a fixture realtime inbound message into the bridge. The restart check also stops
 and restarts bridge-side processes to verify missed-message catch-up and realtime
 delivery after an existing login reconnects.
+
+The thread check covers reply threads: replies both ways, quotes, threads that
+were quiet before the bridge had threads, read receipts, deletions, and replies
+missed while the bridge is down. It also confirms that Synapse lists the threads
+and that none of them got a room.
 
 Fixture data is stored under `data/e2e-fixture/` by default.
 
@@ -81,7 +87,8 @@ INLINE_REALTIME_URL=wss://api.inline.chat/realtime
 ```
 
 Use `MATRIX_INLINE_E2E_SYNAPSE_IMAGE` to pin or override the Synapse image used
-for local testing.
+for local testing. The container is limited to one CPU and 768 MB; change that
+with `MATRIX_INLINE_E2E_SYNAPSE_CPUS` and `MATRIX_INLINE_E2E_SYNAPSE_MEMORY`.
 
 ## What This Proves
 

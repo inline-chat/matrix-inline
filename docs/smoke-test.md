@@ -11,6 +11,7 @@ scripts/check.sh
 scripts/smoke-local.sh --start-adapter
 scripts/e2e-local.sh fixture-check
 scripts/e2e-local.sh fixture-restart-check
+scripts/e2e-local.sh fixture-thread-check
 ```
 
 `fixture-check` uses a deterministic local sidecar to verify Matrix portal
@@ -23,7 +24,7 @@ For an installed bridge:
 ```sh
 curl -fsS http://127.0.0.1:29342/health | jq .
 curl -fsS http://127.0.0.1:29342/status | jq .
-curl -fsS -H "X-Inline-Protocol-Version: 6" -X POST http://127.0.0.1:29342/rpc/resume | jq .
+curl -fsS -H "X-Inline-Protocol-Version: 7" -X POST http://127.0.0.1:29342/rpc/resume | jq .
 ```
 
 Expected adapter states:
@@ -93,8 +94,11 @@ Verify both directions:
 6. Confirm accessible workspaces appear as account-scoped Matrix Spaces. A
    temporary refresh failure preserves navigation; source revocation removes
    the link without deleting independently accessible history.
-7. Confirm child chats keep separate rooms and audiences. Parent context appears
-   only inside an authorized child, without overwriting a user topic.
+7. Reply in a thread from Inline and from Matrix. Both show up under the same
+   message on the other side, and no new room appears.
+8. Confirm child chats that don't hang off a message keep separate rooms and
+   audiences. Parent context appears only inside an authorized child, without
+   overwriting a user topic.
 
 ## Restart
 
@@ -114,12 +118,11 @@ has not been invited to or joined to those rooms.
 - Login requires an existing Inline account.
 - Invite-code signup is not handled inside the bridge.
 - DM lookup supports source IDs and canonical usernames, not phone/email search.
-- Inline reply-thread chats are represented as Matrix rooms, not Matrix-native
-  thread UI.
+- A reply thread that already had its own Matrix room keeps that room.
 - Room avatars and Matrix-to-Inline topic/description editing are not yet
   supported.
 - Permanent room mute/unmute is supported; timed mute expiration is not.
 - Calls are not bridged.
 
-See [bridge semantics](bridge-semantics.md) for protocol-v5 upgrade requirements,
-bounded read inspection, and the supported creation/formatting/media subset.
+See [bridge semantics](bridge-semantics.md) for upgrade requirements, bounded
+read inspection, and the supported creation/formatting/media subset.

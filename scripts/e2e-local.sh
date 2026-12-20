@@ -16,6 +16,8 @@ fi
 PROJECT="${MATRIX_INLINE_E2E_PROJECT:-${DEFAULT_PROJECT}}"
 
 SYNAPSE_IMAGE="${MATRIX_INLINE_E2E_SYNAPSE_IMAGE:-matrixdotorg/synapse:latest}"
+SYNAPSE_MEMORY="${MATRIX_INLINE_E2E_SYNAPSE_MEMORY:-768m}"
+SYNAPSE_CPUS="${MATRIX_INLINE_E2E_SYNAPSE_CPUS:-1.0}"
 SERVER_NAME="${MATRIX_INLINE_E2E_SERVER_NAME:-localhost}"
 SYNAPSE_PORT="${MATRIX_INLINE_E2E_SYNAPSE_PORT:-18008}"
 BRIDGE_PORT="${MATRIX_INLINE_E2E_BRIDGE_PORT:-29343}"
@@ -51,7 +53,7 @@ REGISTRATION_SECRET_FILE="${SYNAPSE_DATA}/registration_shared_secret"
 
 function usage {
 	cat <<EOF
-Usage: scripts/e2e-local.sh <prepare|start|smoke|live-check|live-restart-check|fixture-check|fixture-restart-check|fixture-status|fixture-logs|fixture-stop|status|logs|stop|restart>
+Usage: scripts/e2e-local.sh <prepare|start|smoke|live-check|live-restart-check|fixture-check|fixture-restart-check|fixture-thread-check|fixture-status|fixture-logs|fixture-stop|status|logs|stop|restart>
 
 Commands:
   prepare  Build host binaries and generate local Synapse/bridge configs.
@@ -69,6 +71,9 @@ Commands:
   fixture-restart-check
            Run fixture-check plus bridge/sidecar restart recovery and missed
            message catch-up checks.
+  fixture-thread-check
+           Check reply threads both ways against the fake sidecar, including a
+           bridge restart, deletions and read receipts.
   fixture-status, fixture-logs, fixture-stop
            Inspect or stop the fixture E2E environment.
   status   Print local service status.
@@ -115,8 +120,13 @@ function write_compose {
 services:
   synapse:
     image: ${SYNAPSE_IMAGE}
+    mem_limit: ${SYNAPSE_MEMORY}
+    cpus: ${SYNAPSE_CPUS}
     environment:
       SYNAPSE_CONFIG_PATH: /data/homeserver.yaml
+      # Synapse runs as whoever runs this script, so both can use its files.
+      UID: "$(id -u)"
+      GID: "$(id -g)"
     ports:
       - "127.0.0.1:${SYNAPSE_PORT}:8008"
     volumes:
@@ -202,6 +212,8 @@ function generate_synapse_config {
 			-v "${SYNAPSE_DATA}:/data" \
 			-e "SYNAPSE_SERVER_NAME=${SERVER_NAME}" \
 			-e "SYNAPSE_REPORT_STATS=no" \
+			-e "UID=$(id -u)" \
+			-e "GID=$(id -g)" \
 			"${SYNAPSE_IMAGE}" generate
 	fi
 
@@ -492,13 +504,13 @@ function wait_for_room_message_body {
 function sidecar_post_json {
 	local path=$1 body=${2:-}
 	if [[ -n "${body}" ]]; then
-		curl -fsS -H "X-Inline-Protocol-Version: 6" \
+		curl -fsS -H "X-Inline-Protocol-Version: 7" \
 			-X POST \
 			-H "Content-Type: application/json" \
 			-d "${body}" \
 			"${SIDECAR_URL}${path}"
 	else
-		curl -fsS -H "X-Inline-Protocol-Version: 6" -X POST "${SIDECAR_URL}${path}"
+		curl -fsS -H "X-Inline-Protocol-Version: 7" -X POST "${SIDECAR_URL}${path}"
 	fi
 }
 
@@ -734,7 +746,7 @@ function smoke {
 	echo "==> Adapter status"
 	curl -fsS "${SIDECAR_URL}/status" | jq .
 	echo "==> Adapter resume"
-	curl -fsS -H "X-Inline-Protocol-Version: 6" -X POST "${SIDECAR_URL}/rpc/resume" | jq .
+	curl -fsS -H "X-Inline-Protocol-Version: 7" -X POST "${SIDECAR_URL}/rpc/resume" | jq .
 
 	local token bot_localpart bot_mxid room_id
 	token=$(matrix_login_token)
@@ -922,6 +934,216 @@ function fixture_restart_check {
 	echo "Fixture restart recovery and catch-up check passed."
 }
 
+function fixture_post {
+	local path=$1 body=$2
+	curl -fsS -X POST -H "Content-Type: application/json" -d "${body}" "${SIDECAR_URL}${path}"
+}
+
+# fixture_push_thread_reply <chat> <message> <text> [extra JSON fields]
+function fixture_push_thread_reply {
+	local chat_id=$1 message_id=$2 text=$3 extra=${4:-"{}"}
+	local body
+	body=$(jq -nc --argjson chat_id "${chat_id}" --argjson message_id "${message_id}" --arg text "${text}" --argjson extra "${extra}" \
+		'{chat_id:$chat_id, reply_in_thread_to:$message_id, text:$text} + $extra')
+	fixture_post "/fixture/push-message" "${body}"
+}
+
+function matrix_event_by_body {
+	local token=$1 room_id=$2 text=$3
+	matrix_auth_json "${token}" GET "/_matrix/client/v3/rooms/$(uri_encode "${room_id}")/messages?dir=b&limit=100" \
+		| jq -c --arg text "${text}" '[.chunk[] | select(.type == "m.room.message" and .content.body == $text)]'
+}
+
+# wait_for_matrix_event prints the only event with this body.
+function wait_for_matrix_event {
+	local token=$1 room_id=$2 text=$3
+	local events
+	for _ in $(seq 1 60); do
+		events=$(matrix_event_by_body "${token}" "${room_id}" "${text}")
+		if [[ "$(jq 'length' <<<"${events}")" != "0" ]]; then
+			break
+		fi
+		sleep 1
+	done
+	if [[ "$(jq 'length' <<<"${events}")" != "1" ]]; then
+		echo "Expected one Matrix message \"${text}\", found $(jq 'length' <<<"${events}")" >&2
+		return 1
+	fi
+	jq -c '.[0]' <<<"${events}"
+}
+
+function assert_in_thread {
+	local token=$1 room_id=$2 text=$3 root=$4
+	local found
+	found=$(wait_for_matrix_event "${token}" "${room_id}" "${text}")
+	if ! jq -e --arg root "${root}" '.content["m.relates_to"] | .rel_type == "m.thread" and .event_id == $root' >/dev/null <<<"${found}"; then
+		echo "\"${text}\" isn't in the thread of ${root}:" >&2
+		jq .content >&2 <<<"${found}"
+		return 1
+	fi
+	echo "In the thread: ${text}"
+}
+
+# settle_room waits for a fresh message to come through, so everything Inline
+# sent before it has been handled.
+function settle_room {
+	local token=$1 room_id=$2 chat_id=$3
+	local marker="marker ${RANDOM}${RANDOM}"
+	fixture_push_message "${chat_id}" "${marker}"
+	wait_for_matrix_event "${token}" "${room_id}" "${marker}" >/dev/null
+}
+
+function send_matrix_content {
+	local token=$1 room_id=$2 content=$3
+	matrix_auth_json "${token}" PUT \
+		"/_matrix/client/v3/rooms/$(uri_encode "${room_id}")/send/m.room.message/e2e-$(date +%s)-${RANDOM}${RANDOM}" "${content}" >/dev/null
+}
+
+# matrix_thread_content <text> <thread root> <replied-to event> <is fallback>
+function matrix_thread_content {
+	jq -nc --arg body "$1" --arg root "$2" --arg reply "$3" --argjson fallback "$4" \
+		'{msgtype:"m.text", body:$body, "m.relates_to":{rel_type:"m.thread", event_id:$root, is_falling_back:$fallback, "m.in_reply_to":{event_id:$reply}}}'
+}
+
+# assert_fixture_sent <text> <chat> <quoted message or null>
+function assert_fixture_sent {
+	local text=$1 chat_id=$2 reply_to=$3
+	local found="[]"
+	for _ in $(seq 1 60); do
+		found=$(curl -fsS "${SIDECAR_URL}/fixture/sent" | jq -c --arg text "${text}" '[.sent_texts[]? | select(.text == $text)]')
+		if [[ "${found}" != "[]" ]]; then
+			break
+		fi
+		sleep 1
+	done
+	if ! jq -e --argjson chat_id "${chat_id}" --argjson reply_to "${reply_to}" \
+		'length == 1 and .[0].chat_id == $chat_id and .[0].reply_to_message_id == $reply_to' >/dev/null <<<"${found}"; then
+		echo "Expected \"${text}\" once in Inline chat ${chat_id} quoting ${reply_to}, got ${found}" >&2
+		return 1
+	fi
+	echo "In Inline chat ${chat_id}: ${text}"
+}
+
+function fixture_thread_check {
+	SIDECAR_MODE=fixture
+	require_live_commands
+	start
+
+	local token bot_mxid group_room dm_room run rooms_before
+	token=$(matrix_login_token)
+	bot_mxid="@$(bridge_config_value appservice.bot.username):${SERVER_NAME}"
+	fixture_prepare_logged_in_portals "${token}" "${bot_mxid}"
+	group_room="${FIXTURE_GROUP_ROOM}"
+	dm_room="${FIXTURE_DM_ROOM}"
+	wait_for_fixture_event_clients 1
+	rooms_before=$(bridge_portal_rooms_json)
+
+	# Fresh messages, so the check can run again in the same environment.
+	run="${RANDOM}${RANDOM}"
+	local group_message quiet_message dm_message group_root quiet_root dm_root
+	group_message=$(fixture_post "/fixture/push-message" "{\"chat_id\":202,\"text\":\"group original ${run}\"}" | jq .message_id)
+	quiet_message=$(fixture_post "/fixture/push-message" "{\"chat_id\":202,\"text\":\"quiet original ${run}\"}" | jq .message_id)
+	dm_message=$(fixture_post "/fixture/push-message" "{\"chat_id\":101,\"text\":\"dm original ${run}\"}" | jq .message_id)
+	group_root=$(wait_for_matrix_event "${token}" "${group_room}" "group original ${run}" | jq -r .event_id)
+	quiet_root=$(wait_for_matrix_event "${token}" "${group_room}" "quiet original ${run}" | jq -r .event_id)
+	dm_root=$(wait_for_matrix_event "${token}" "${dm_room}" "dm original ${run}" | jq -r .event_id)
+
+	echo "==> Inline reply in a thread the account never opened"
+	local group_thread first_reply first_reply_id
+	group_thread=$(fixture_push_thread_reply 202 "${group_message}" "first reply ${run}" | jq .chat_id)
+	assert_in_thread "${token}" "${group_room}" "first reply ${run}" "${group_root}"
+	first_reply=$(wait_for_matrix_event "${token}" "${group_room}" "first reply ${run}" | jq -r .event_id)
+	first_reply_id=$(curl -fsS -X POST -H "Content-Type: application/json" -d "{\"chat_id\":${group_thread}}" "${SIDECAR_URL}/rpc/history" | jq '.outcome.data.data.messages[0].message_id')
+
+	echo "==> A thread that was quiet before this version waits for a new reply"
+	fixture_push_thread_reply 202 "${quiet_message}" "old reply ${run}" "{\"timestamp\":$(($(date +%s) - 86400))}" >/dev/null
+	settle_room "${token}" "${group_room}" 202
+	if [[ "$(matrix_event_by_body "${token}" "${group_room}" "old reply ${run}")" != "[]" ]]; then
+		echo "A thread that was already quiet was posted to Matrix" >&2
+		return 1
+	fi
+	fixture_push_thread_reply 202 "${quiet_message}" "new reply ${run}" >/dev/null
+	assert_in_thread "${token}" "${group_room}" "new reply ${run}" "${quiet_root}"
+	assert_in_thread "${token}" "${group_room}" "old reply ${run}" "${quiet_root}"
+
+	echo "==> Matrix replies reach the thread's own Inline chat"
+	send_matrix_content "${token}" "${group_room}" "$(matrix_thread_content "from matrix ${run}" "${group_root}" "${first_reply}" true)"
+	assert_fixture_sent "from matrix ${run}" "${group_thread}" null
+	send_matrix_content "${token}" "${group_room}" "$(matrix_thread_content "quote in thread ${run}" "${group_root}" "${first_reply}" false)"
+	assert_fixture_sent "quote in thread ${run}" "${group_thread}" "${first_reply_id}"
+	send_matrix_content "${token}" "${dm_room}" "$(matrix_thread_content "new thread ${run}" "${dm_root}" "${dm_root}" true)"
+	assert_fixture_sent "new thread ${run}" "$((1000000 + dm_message))" null
+	send_matrix_content "${token}" "${group_room}" "$(jq -nc --arg body "quote in chat ${run}" --arg reply "${group_root}" \
+		'{msgtype:"m.text", body:$body, "m.relates_to":{"m.in_reply_to":{event_id:$reply}}}')"
+	assert_fixture_sent "quote in chat ${run}" 202 "${group_message}"
+	settle_room "${token}" "${group_room}" 202
+	settle_room "${token}" "${dm_room}" 101
+	# Fails if a reply came back from Inline as a second message.
+	wait_for_matrix_event "${token}" "${group_room}" "from matrix ${run}" >/dev/null
+	wait_for_matrix_event "${token}" "${dm_room}" "new thread ${run}" >/dev/null
+
+	echo "==> Reading a thread in Matrix reads only that thread in Inline"
+	local last_reply read_before reads
+	fixture_push_thread_reply 202 "${group_message}" "read me ${run}" >/dev/null
+	last_reply=$(wait_for_matrix_event "${token}" "${group_room}" "read me ${run}" | jq -r .event_id)
+	read_before=$(curl -fsS "${SIDECAR_URL}/fixture/sent" | jq '.reads | length')
+	matrix_auth_json "${token}" POST "/_matrix/client/v3/rooms/$(uri_encode "${group_room}")/receipt/m.read/$(uri_encode "${last_reply}")" \
+		"$(jq -nc --arg root "${group_root}" '{thread_id:$root}')" >/dev/null
+	for _ in $(seq 1 30); do
+		reads=$(curl -fsS "${SIDECAR_URL}/fixture/sent" | jq -c --argjson skip "${read_before}" '(.reads // [])[$skip:] | map(.chat_id) | unique')
+		if [[ "${reads}" != "[]" ]]; then
+			break
+		fi
+		sleep 1
+	done
+	if [[ "${reads}" != "[${group_thread}]" ]]; then
+		echo "Expected a read in Inline chat ${group_thread} only, got ${reads}" >&2
+		return 1
+	fi
+
+	echo "==> A reply deleted in Inline goes away in Matrix"
+	fixture_post "/fixture/delete-message" "{\"chat_id\":${group_thread},\"message_id\":${first_reply_id}}" >/dev/null
+	local redacted=""
+	for _ in $(seq 1 60); do
+		redacted=$(matrix_auth_json "${token}" GET "/_matrix/client/v3/rooms/$(uri_encode "${group_room}")/event/$(uri_encode "${first_reply}")" | jq -r '.unsigned.redacted_because.type // empty')
+		if [[ -n "${redacted}" ]]; then
+			break
+		fi
+		sleep 1
+	done
+	if [[ -z "${redacted}" ]]; then
+		echo "The deleted reply is still in Matrix" >&2
+		return 1
+	fi
+
+	echo "==> Replies missed while the bridge is down arrive once, in the thread"
+	stop_pid "bridge" "${RUN_DIR}/bridge.pid"
+	fixture_push_thread_reply 202 "${group_message}" "missed one ${run}" '{"missed":true}' >/dev/null
+	fixture_push_thread_reply 202 "${group_message}" "missed two ${run}" '{"missed":true}' >/dev/null
+	start_bridge
+	assert_in_thread "${token}" "${group_room}" "missed one ${run}" "${group_root}"
+	assert_in_thread "${token}" "${group_room}" "missed two ${run}" "${group_root}"
+	send_matrix_content "${token}" "${group_room}" "$(matrix_thread_content "after restart ${run}" "${group_root}" "${group_root}" true)"
+	assert_fixture_sent "after restart ${run}" "${group_thread}" null
+	settle_room "${token}" "${group_room}" 202
+	wait_for_matrix_event "${token}" "${group_room}" "missed two ${run}" >/dev/null
+	wait_for_matrix_event "${token}" "${group_room}" "after restart ${run}" >/dev/null
+
+	echo "==> Synapse lists the threads, and no thread got a room"
+	local threads
+	threads=$(matrix_auth_json "${token}" GET "/_matrix/client/v1/rooms/$(uri_encode "${group_room}")/threads" | jq -c '[.chunk[].event_id]')
+	if ! jq -e --arg one "${group_root}" --arg two "${quiet_root}" 'index($one) != null and index($two) != null' >/dev/null <<<"${threads}"; then
+		echo "Synapse doesn't list both threads: ${threads}" >&2
+		return 1
+	fi
+	if [[ "$(bridge_portal_rooms_json)" != "${rooms_before}" ]]; then
+		echo "A reply thread got a room of its own" >&2
+		return 1
+	fi
+
+	echo "Fixture reply thread check passed."
+}
+
 function status {
 	echo "E2E root: ${E2E_ROOT}"
 	if [[ -f "${COMPOSE_FILE}" ]]; then
@@ -976,6 +1198,7 @@ live-check) live_check ;;
 live-restart-check) live_restart_check ;;
 fixture-check) fixture_check ;;
 fixture-restart-check) fixture_restart_check ;;
+fixture-thread-check) fixture_thread_check ;;
 fixture-status) status ;;
 fixture-logs) logs ;;
 fixture-stop) stop ;;

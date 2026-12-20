@@ -1,0 +1,705 @@
+package connector
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/inline-chat/matrix-inline/pkg/sidecar"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/event"
+)
+
+// An Inline reply thread is a chat of its own that hangs off one message in its
+// parent chat. In Matrix it's a thread in the parent's room: its messages go
+// there with the original message as the thread root. Message IDs stay
+// chat/message, so a thread's IDs never collide with its parent's.
+//
+// The reply thread keeps a portal row without a room, which remembers the
+// message it hangs off. A reply thread that already has a room keeps that room.
+
+const (
+	// firstThreadReplies is how many replies a thread brings along when it first
+	// shows up in Matrix. Each one may notify, so it's only enough for context.
+	firstThreadReplies = 20
+	// threadHistoryPage and threadCatchupPages bound one catch-up on a thread
+	// that's already in Matrix.
+	threadHistoryPage  = 50
+	threadCatchupPages = 10
+	// threadLookupTTL is how long to trust that a chat isn't a reply thread, or
+	// that its original message is gone, before asking Inline again.
+	threadLookupTTL = 10 * time.Minute
+)
+
+// chatPlace is where a chat's messages go in Matrix.
+type chatPlace struct {
+	key networkid.PortalKey
+	// threadRoot is the message a reply thread hangs off in key's room. It's
+	// empty for a chat with a room of its own.
+	threadRoot networkid.MessageID
+	// waiting means the original message is still on its way to Matrix. The
+	// thread comes along when it arrives.
+	waiting bool
+	// unlisted is a reply thread this account never opened and that has no place
+	// in its parent's room. Inline doesn't list it either.
+	unlisted bool
+	// asked means finding the place took a request to Inline.
+	asked bool
+}
+
+func (place chatPlace) threaded() bool { return place.threadRoot != "" }
+
+func (ic *InlineClient) bridgeReady() bool {
+	return ic.UserLogin != nil && ic.UserLogin.Bridge != nil && ic.UserLogin.Bridge.DB != nil
+}
+
+// placeChat decides where a chat's messages go. It never opens the chat in
+// Inline and never makes a room.
+func (ic *InlineClient) placeChat(ctx context.Context, chatID int64) (chatPlace, error) {
+	if !ic.bridgeReady() {
+		return chatPlace{}, nil
+	}
+	own := chatPlace{key: ic.portalKeyForChat(chatID)}
+	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, own.key)
+	if err != nil {
+		return own, fmt.Errorf("look up Matrix room for Inline chat %d: %w", chatID, err)
+	}
+	if portal != nil && portal.MXID != "" {
+		return own, nil
+	}
+	dialog, _, err := ic.dialogState(ctx, chatID)
+	if err != nil {
+		return own, err
+	}
+	thread, asked, err := ic.findReplyThread(ctx, chatID, dialog, portal)
+	own.asked = asked
+	if err != nil || thread == nil {
+		return own, err
+	}
+	own.unlisted = !dialog.StructureKnown
+	return ic.placeReplyThread(ctx, own, *thread)
+}
+
+func (ic *InlineClient) placeReplyThread(ctx context.Context, own chatPlace, thread sidecar.ReplyThreadAnchor) (chatPlace, error) {
+	parentDialog, known, err := ic.dialogState(ctx, thread.ParentChatID)
+	if err != nil {
+		return own, err
+	}
+	if !known || !ic.shouldProjectDialog(parentDialog) {
+		return own, nil
+	}
+	parentKey := ic.portalKeyForChat(thread.ParentChatID)
+	parent, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, parentKey)
+	if err != nil {
+		return own, fmt.Errorf("look up the room of Inline reply thread %d: %w", thread.ChatID, err)
+	}
+	if parent == nil || parent.MXID == "" {
+		// A parent that's a thread itself gets no room, and Matrix threads don't
+		// nest. Any other parent is about to get its room.
+		own.waiting = parentDialog.ParentMessageID == nil
+		return own, nil
+	}
+	rootID := makeMessageID(thread.ParentChatID, thread.ParentMessageID)
+	root, err := ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, parentKey.Receiver, rootID)
+	if err != nil {
+		return own, fmt.Errorf("look up the original message of Inline reply thread %d: %w", thread.ChatID, err)
+	}
+	if root == nil {
+		covered, err := ic.loadHistoryCheckpoint(ctx, thread.ParentChatID)
+		if err != nil {
+			return own, err
+		}
+		if thread.ParentMessageID > covered && lastMessageIDValue(parentDialog) > covered {
+			own.waiting = true
+			return own, nil
+		}
+		if ic.threadLookupFailed(thread.ChatID) {
+			return own, nil
+		}
+		own.asked = true
+		if root, err = ic.bridgeThreadRoot(ctx, parentKey, thread); err != nil {
+			return own, err
+		}
+		if root == nil {
+			ic.rememberThreadLookupFailed(thread.ChatID)
+		}
+	}
+	if root == nil || root.Room != parentKey || root.MXID == "" || root.HasFakeMXID() || root.ThreadRoot != "" {
+		return own, nil
+	}
+	return chatPlace{key: parentKey, threadRoot: rootID, asked: own.asked}, nil
+}
+
+// bridgeThreadRoot bridges an original message Matrix should have by now. It
+// returns nil if the message is gone from Inline.
+func (ic *InlineClient) bridgeThreadRoot(ctx context.Context, parentKey networkid.PortalKey, thread sidecar.ReplyThreadAnchor) (*database.Message, error) {
+	limit, after := uint32(1), thread.ParentMessageID-1
+	page, err := ic.Sidecar.History(ctx, sidecar.HistoryRequest{ChatID: thread.ParentChatID, Limit: &limit, AfterMessageID: &after})
+	if isFinalInlineError(err) {
+		return nil, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("fetch the original message of Inline reply thread %d: %w", thread.ChatID, err)
+	}
+	ic.cacheUsers(page.Users)
+	for _, message := range page.Messages {
+		if message.ChatID != thread.ParentChatID || message.MessageID != thread.ParentMessageID {
+			continue
+		}
+		result, _ := ic.deliverInlineMessage(ctx, chatPlace{key: parentKey}, message)
+		if err := eventHandlingResultError("thread original", result); err != nil {
+			return nil, err
+		}
+		return ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, parentKey.Receiver, makeMessageID(message.ChatID, message.MessageID))
+	}
+	return nil, nil
+}
+
+// dialogState is the chat as the bridge last saw it, or else as the adapter has
+// it stored. It doesn't count as seeing the chat: dialog sync still has to.
+func (ic *InlineClient) dialogState(ctx context.Context, chatID int64) (sidecar.DialogRecord, bool, error) {
+	if dialog, ok := ic.cachedDialog(chatID); ok {
+		return dialog, true, nil
+	}
+	if ic.Sidecar == nil {
+		return sidecar.DialogRecord{ChatID: chatID}, false, nil
+	}
+	state, err := ic.Sidecar.ChatState(ctx, sidecar.ChatStateRequest{ChatID: chatID})
+	if err != nil {
+		return sidecar.DialogRecord{ChatID: chatID}, false, fmt.Errorf("fetch Inline chat %d state: %w", chatID, err)
+	}
+	if state.Dialog == nil {
+		return sidecar.DialogRecord{ChatID: chatID}, false, nil
+	}
+	return *state.Dialog, true, nil
+}
+
+// findReplyThread returns what a reply thread hangs off, or nil for any other
+// chat. Inline only describes chats the account has opened, so for the rest it
+// uses what the parent message said, and asks Inline last.
+func (ic *InlineClient) findReplyThread(ctx context.Context, chatID int64, dialog sidecar.DialogRecord, portal *bridgev2.Portal) (thread *sidecar.ReplyThreadAnchor, asked bool, err error) {
+	if thread, known := knownReplyThread(chatID, dialog, portal); known {
+		return thread, false, nil
+	}
+	if isDMDialog(dialog) || ic.Sidecar == nil || ic.threadLookupFailed(chatID) {
+		return nil, false, nil
+	}
+	result, err := ic.Sidecar.ReplyThreadAnchor(ctx, sidecar.ReplyThreadAnchorRequest{ChatID: chatID})
+	if err != nil && !isFinalInlineError(err) {
+		return nil, true, fmt.Errorf("find what Inline chat %d replies to: %w", chatID, err)
+	}
+	if err == nil && result.Anchor != nil && result.Anchor.ParentChatID > 0 && result.Anchor.ParentMessageID > 0 && result.Anchor.ParentChatID != chatID {
+		found := *result.Anchor
+		found.ChatID = chatID
+		return &found, true, ic.rememberReplyThread(ctx, found)
+	}
+	ic.rememberThreadLookupFailed(chatID)
+	return nil, true, nil
+}
+
+func (ic *InlineClient) threadLookupFailed(chatID int64) bool {
+	ic.mu.RLock()
+	defer ic.mu.RUnlock()
+	failed, ok := ic.failedThreadLookups[chatID]
+	return ok && time.Since(failed) < threadLookupTTL
+}
+
+func (ic *InlineClient) rememberThreadLookupFailed(chatID int64) {
+	ic.mu.Lock()
+	defer ic.mu.Unlock()
+	if ic.failedThreadLookups == nil {
+		ic.failedThreadLookups = make(map[int64]time.Time)
+	}
+	ic.failedThreadLookups[chatID] = time.Now()
+}
+
+// knownReplyThread answers from what the bridge already has. known is false
+// when that says nothing either way.
+func knownReplyThread(chatID int64, dialog sidecar.DialogRecord, portal *bridgev2.Portal) (thread *sidecar.ReplyThreadAnchor, known bool) {
+	parentChatID, parentMessageID := dialog.ParentChatID, dialog.ParentMessageID
+	if !dialog.StructureKnown {
+		if portal == nil {
+			return nil, false
+		}
+		meta, ok := portal.Metadata.(*PortalMetadata)
+		if !ok || meta == nil || meta.InlineParentChatID == nil || meta.InlineParentMessageID == nil {
+			return nil, false
+		}
+		parentChatID, parentMessageID = meta.InlineParentChatID, meta.InlineParentMessageID
+	}
+	if parentChatID == nil || parentMessageID == nil || *parentChatID <= 0 || *parentMessageID <= 0 || *parentChatID == chatID {
+		return nil, dialog.StructureKnown
+	}
+	return &sidecar.ReplyThreadAnchor{ChatID: chatID, ParentChatID: *parentChatID, ParentMessageID: *parentMessageID}, true
+}
+
+// rememberReplyThread saves what a reply thread hangs off in its own portal row.
+func (ic *InlineClient) rememberReplyThread(ctx context.Context, thread sidecar.ReplyThreadAnchor) error {
+	ic.mu.Lock()
+	if ic.replyThreads == nil {
+		ic.replyThreads = make(map[networkid.MessageID]int64)
+	}
+	ic.replyThreads[makeMessageID(thread.ParentChatID, thread.ParentMessageID)] = thread.ChatID
+	ic.mu.Unlock()
+	return ic.updateThreadMetadata(ctx, thread.ChatID, func(meta *PortalMetadata) bool {
+		if int64PtrEqual(meta.InlineParentChatID, &thread.ParentChatID) && int64PtrEqual(meta.InlineParentMessageID, &thread.ParentMessageID) {
+			return false
+		}
+		meta.InlineParentChatID, meta.InlineParentMessageID = &thread.ParentChatID, &thread.ParentMessageID
+		return true
+	})
+}
+
+func (ic *InlineClient) updateThreadMetadata(ctx context.Context, chatID int64, update func(*PortalMetadata) bool) error {
+	portal, err := ic.UserLogin.Bridge.GetPortalByKey(ctx, ic.portalKeyForChat(chatID))
+	if err != nil {
+		return fmt.Errorf("load Inline reply thread %d: %w", chatID, err)
+	}
+	meta := portalIdentityMetadata(portal)
+	previous := *meta
+	if !update(meta) {
+		return nil
+	}
+	if err := portal.Save(ctx); err != nil {
+		*meta = previous
+		return fmt.Errorf("save Inline reply thread %d: %w", chatID, err)
+	}
+	return nil
+}
+
+// replyThreadOf returns the reply thread that hangs off a message, if the
+// bridge has come across it since it started.
+func (ic *InlineClient) replyThreadOf(root networkid.MessageID) (int64, bool) {
+	ic.mu.RLock()
+	defer ic.mu.RUnlock()
+	chatID, ok := ic.replyThreads[root]
+	return chatID, ok
+}
+
+// projectDialog says where a listed chat goes, and whether it goes to Matrix at
+// all right now.
+func (ic *InlineClient) projectDialog(ctx context.Context, dialog sidecar.DialogRecord) (chatPlace, bool, error) {
+	place, err := ic.placeChat(ctx, dialog.ChatID)
+	if err != nil {
+		return place, false, err
+	}
+	return place, ic.projectsTo(place, &dialog), nil
+}
+
+// projectsTo applies the hidden chat and DM settings to a placed chat. A thread
+// follows its parent's settings, which placing it already checked. dialog is nil
+// for a chat Inline knows nothing about.
+func (ic *InlineClient) projectsTo(place chatPlace, dialog *sidecar.DialogRecord) bool {
+	switch {
+	case place.threaded():
+		return true
+	case place.waiting:
+		return false
+	case place.unlisted && ic.effectiveHiddenDialogsPolicy() != hiddenDialogsInclude:
+		return false
+	case dialog == nil:
+		return true
+	default:
+		return ic.shouldProjectDialog(*dialog)
+	}
+}
+
+// savedThreadPlace is the place a reply thread has, or had, in its parent's
+// room. Unlike placeChat it only uses saved state, so it also finds replies
+// whose original message or parent chat has since been hidden or deleted.
+func (ic *InlineClient) savedThreadPlace(ctx context.Context, chatID int64) (chatPlace, bool, error) {
+	if !ic.bridgeReady() {
+		return chatPlace{}, false, nil
+	}
+	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(chatID))
+	if err != nil {
+		return chatPlace{}, false, fmt.Errorf("look up Inline reply thread %d: %w", chatID, err)
+	}
+	dialog, _ := ic.cachedDialog(chatID)
+	thread, _ := knownReplyThread(chatID, dialog, portal)
+	if thread == nil {
+		return chatPlace{}, false, nil
+	}
+	place := chatPlace{key: ic.portalKeyForChat(thread.ParentChatID), threadRoot: makeMessageID(thread.ParentChatID, thread.ParentMessageID)}
+	parent, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, place.key)
+	if err != nil {
+		return chatPlace{}, false, fmt.Errorf("look up the room of Inline reply thread %d: %w", chatID, err)
+	}
+	return place, parent != nil && parent.MXID != "", nil
+}
+
+// placeMessage is placeChat for one message. A message that's already in Matrix
+// stays where it is, wherever its chat would go now.
+func (ic *InlineClient) placeMessage(ctx context.Context, chatID, messageID int64) (place chatPlace, bridged bool, err error) {
+	if !ic.bridgeReady() {
+		return chatPlace{key: ic.portalKeyForChat(chatID)}, false, nil
+	}
+	existing, err := ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, ic.UserLogin.ID, makeMessageID(chatID, messageID))
+	if err != nil {
+		return chatPlace{}, false, fmt.Errorf("look up bridged Inline message: %w", err)
+	}
+	if existing != nil {
+		return chatPlace{key: existing.Room, threadRoot: existing.ThreadRoot}, true, nil
+	}
+	place, err = ic.placeChat(ctx, chatID)
+	return place, false, err
+}
+
+// messageRoom is the room a deletion or reaction for a message belongs in.
+func (ic *InlineClient) messageRoom(ctx context.Context, chatID, messageID int64) (networkid.PortalKey, error) {
+	existing, err := ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, ic.UserLogin.ID, makeMessageID(chatID, messageID))
+	if err != nil {
+		return networkid.PortalKey{}, fmt.Errorf("look up bridged Inline message: %w", err)
+	}
+	if existing != nil {
+		return existing.Room, nil
+	}
+	return ic.portalKeyForChat(chatID), nil
+}
+
+// syncReplyThread brings a thread in line with its original message, which
+// Inline sends again with a new reply count after every reply. That's how a
+// thread first reaches Matrix, opened in Inline or not, and how replies missed
+// while offline are found: Inline doesn't replay those for unopened threads.
+func (ic *InlineClient) syncReplyThread(ctx context.Context, original sidecar.MessageRecord) error {
+	thread := original.Metadata.ReplyThread
+	if thread == nil || thread.ChatID <= 0 || thread.ChatID == original.ChatID || !ic.bridgeReady() {
+		return nil
+	}
+	if hasRoom, err := ic.hasMatrixRoom(ctx, thread.ChatID); err != nil || hasRoom {
+		return err
+	}
+	if err := ic.rememberReplyThread(ctx, sidecar.ReplyThreadAnchor{ChatID: thread.ChatID, ParentChatID: original.ChatID, ParentMessageID: original.MessageID}); err != nil {
+		return err
+	}
+	place, err := ic.placeChat(ctx, thread.ChatID)
+	if err != nil || !place.threaded() {
+		return err
+	}
+	bridged, err := ic.bridgedReplies(ctx, place, thread.ChatID)
+	if err != nil {
+		return err
+	}
+	portal, err := ic.UserLogin.Bridge.GetPortalByKey(ctx, ic.portalKeyForChat(thread.ChatID))
+	if err != nil {
+		return fmt.Errorf("load Inline reply thread %d: %w", thread.ChatID, err)
+	}
+	skipped := portalIdentityMetadata(portal).ThreadRepliesSkipped
+	missing := int(thread.ReplyCount) - len(bridged)
+	if missing > skipped {
+		replies, err := ic.missingReplies(ctx, thread.ChatID, bridged, missing-skipped)
+		if isFinalInlineError(err) {
+			ic.loginLog().Warn().Err(err).Int64("chat_id", thread.ChatID).Msg("Inline refused the history of a reply thread")
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if len(bridged) == 0 && !ic.hasRecentReply(replies) {
+			return ic.saveSkippedReplies(ctx, thread.ChatID, missing)
+		}
+		waiting := false
+		for _, reply := range replies {
+			result, echoPending := ic.deliverInlineMessage(ctx, place, reply)
+			if err := eventHandlingResultError("thread reply", result); err != nil {
+				return err
+			}
+			waiting = waiting || echoPending
+		}
+		if waiting {
+			// That reply is on its way, so it's neither missing nor skipped.
+			return nil
+		}
+		if bridged, err = ic.bridgedReplies(ctx, place, thread.ChatID); err != nil {
+			return err
+		}
+		missing = int(thread.ReplyCount) - len(bridged)
+	}
+	return ic.saveSkippedReplies(ctx, thread.ChatID, missing)
+}
+
+// hasRecentReply is false for a thread that was already quiet when this login
+// first got reply threads. Inline resends old messages now and then, and that
+// must not post every old thread again as if it were new.
+func (ic *InlineClient) hasRecentReply(replies []sidecar.MessageRecord) bool {
+	meta, _ := ic.UserLogin.Metadata.(*UserLoginMetadata)
+	if meta == nil {
+		return len(replies) > 0
+	}
+	for _, reply := range replies {
+		if reply.Timestamp >= meta.ThreadsSince {
+			return true
+		}
+	}
+	return false
+}
+
+// startReplyThreads records when this login first got reply threads.
+func (ic *InlineClient) startReplyThreads(ctx context.Context) {
+	if !ic.bridgeReady() {
+		return
+	}
+	meta, _ := ic.UserLogin.Metadata.(*UserLoginMetadata)
+	if meta == nil || meta.ThreadsSince != 0 {
+		return
+	}
+	meta.ThreadsSince = time.Now().Unix()
+	if err := ic.UserLogin.Save(ctx); err != nil {
+		// The next start records it instead.
+		ic.loginLog().Warn().Err(err).Msg("Failed to save when reply threads started")
+	}
+}
+
+// saveSkippedReplies records how many replies stay out of Matrix, usually the
+// oldest ones of a long thread, so only newer ones count as missed.
+func (ic *InlineClient) saveSkippedReplies(ctx context.Context, chatID int64, skipped int) error {
+	skipped = max(skipped, 0)
+	return ic.updateThreadMetadata(ctx, chatID, func(meta *PortalMetadata) bool {
+		changed := meta.ThreadRepliesSkipped != skipped
+		meta.ThreadRepliesSkipped = skipped
+		return changed
+	})
+}
+
+// missingReplies fetches up to want replies Matrix doesn't have, oldest first.
+// A thread that isn't in Matrix yet starts with its latest page.
+func (ic *InlineClient) missingReplies(ctx context.Context, chatID int64, bridged map[int64]struct{}, want int) ([]sidecar.MessageRecord, error) {
+	pages, limit := threadCatchupPages, uint32(threadHistoryPage)
+	if len(bridged) == 0 {
+		pages, limit = 1, firstThreadReplies
+	}
+	var replies []sidecar.MessageRecord
+	var before *int64
+	for ; pages > 0; pages-- {
+		page, err := ic.Sidecar.History(ctx, sidecar.HistoryRequest{ChatID: chatID, Limit: &limit, BeforeMessageID: before})
+		if err != nil {
+			return nil, fmt.Errorf("fetch Inline reply thread %d: %w", chatID, err)
+		}
+		ic.cacheUsers(page.Users)
+		oldest := int64(0)
+		for _, message := range page.Messages {
+			if message.ChatID != chatID || message.MessageID <= 0 {
+				return nil, errors.New("thread history returned a foreign message")
+			}
+			if oldest == 0 || message.MessageID < oldest {
+				oldest = message.MessageID
+			}
+			if _, ok := bridged[message.MessageID]; !ok {
+				replies = append(replies, message)
+			}
+		}
+		if !page.HasMore || oldest == 0 || len(replies) >= want || (before != nil && oldest >= *before) {
+			break
+		}
+		before = &oldest
+	}
+	sort.SliceStable(replies, func(i, j int) bool { return replies[i].MessageID < replies[j].MessageID })
+	return replies, nil
+}
+
+// bridgedReplies returns the reply thread's message IDs that Matrix has.
+func (ic *InlineClient) bridgedReplies(ctx context.Context, place chatPlace, chatID int64) (map[int64]struct{}, error) {
+	rows, err := ic.UserLogin.Bridge.DB.Query(ctx,
+		`SELECT DISTINCT id FROM message WHERE bridge_id=$1 AND room_id=$2 AND room_receiver=$3 AND thread_root_id=$4`,
+		ic.UserLogin.Bridge.ID, place.key.ID, place.key.Receiver, place.threadRoot)
+	if err != nil {
+		return nil, fmt.Errorf("list bridged replies: %w", err)
+	}
+	defer rows.Close()
+	replies := make(map[int64]struct{})
+	for rows.Next() {
+		var id networkid.MessageID
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("list bridged replies: %w", err)
+		}
+		if replyChatID, messageID, err := parseMessageID(id); err == nil && replyChatID == chatID {
+			replies[messageID] = struct{}{}
+		}
+	}
+	return replies, rows.Err()
+}
+
+// convertForPlace converts a message for where it goes. echoPending is set
+// instead when Matrix may already show it.
+func (ic *InlineClient) convertForPlace(place chatPlace, echoPending *bool) func(context.Context, *bridgev2.Portal, bridgev2.MatrixAPI, sidecar.MessageRecord) (*bridgev2.ConvertedMessage, error) {
+	if !place.threaded() {
+		return convertInlineMessage
+	}
+	return func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data sidecar.MessageRecord) (*bridgev2.ConvertedMessage, error) {
+		// Fetched history doesn't say which Matrix send a message came from, so
+		// this could be one Matrix already shows. Its own echo settles that.
+		if data.IsOutgoing && data.Transaction == nil && ic.hasPendingThreadSend(place) {
+			*echoPending = true
+			return nil, bridgev2.ErrIgnoringRemoteEvent
+		}
+		converted, err := convertInlineMessage(ctx, portal, intent, data)
+		if err != nil {
+			return nil, err
+		}
+		root := place.threadRoot
+		converted.ThreadRoot = &root
+		return converted, nil
+	}
+}
+
+func (ic *InlineClient) hasPendingThreadSend(place chatPlace) bool {
+	ic.pendingSendsMu.Lock()
+	defer ic.pendingSendsMu.Unlock()
+	for _, pending := range ic.pendingSends {
+		if pending.msg != nil && pending.msg.Portal != nil && pending.msg.Portal.PortalKey == place.key &&
+			pending.msg.ThreadRoot != nil && threadRootID(pending.msg.ThreadRoot) == place.threadRoot &&
+			time.Since(pending.since) < pendingSendTimeout {
+			return true
+		}
+	}
+	return false
+}
+
+// threadRootID is the root of the thread a message starts or belongs to.
+func threadRootID(message *database.Message) networkid.MessageID {
+	if message.ThreadRoot != "" {
+		return message.ThreadRoot
+	}
+	return message.ID
+}
+
+// matrixMessageChat returns the Inline chat a Matrix message goes to. The first
+// message in a Matrix thread creates the reply thread in Inline, the way
+// replying in a thread does in Inline's own apps.
+func (ic *InlineClient) matrixMessageChat(ctx context.Context, msg *bridgev2.MatrixMessage) (int64, error) {
+	chatID, err := ic.validateMessagePortal(msg.Portal)
+	if err != nil {
+		return 0, unsupportedMatrixOperation(err)
+	}
+	if msg.ThreadRoot == nil {
+		if msg.Content.RelatesTo.GetThreadParent() != "" {
+			return 0, missingThreadRoot()
+		}
+		return chatID, nil
+	}
+	root := threadRootID(msg.ThreadRoot)
+	parentChatID, parentMessageID, err := parseMessageID(root)
+	if err != nil || msg.ThreadRoot.Room != msg.Portal.PortalKey || parentChatID != chatID || parentMessageID <= 0 {
+		return 0, unsupportedMatrixOperation(errors.New("This thread belongs to another chat"))
+	}
+	threadID, known := ic.replyThreadOf(root)
+	if !known {
+		created, err := ic.Sidecar.CreateReplyThread(ctx, sidecar.CreateReplyThreadRequest{ParentChatID: parentChatID, ParentMessageID: &parentMessageID})
+		if err != nil {
+			return 0, inlineMutationError(actionSend, err)
+		}
+		if created.ChatID <= 0 || created.ChatID == chatID {
+			return 0, inlineMutationError(actionSend, errors.New("Inline returned an invalid reply thread"))
+		}
+		threadID = created.ChatID
+	}
+	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(threadID))
+	if err != nil {
+		return 0, inlineMutationError(actionSend, err)
+	}
+	if portal != nil && portal.MXID != "" {
+		return 0, threadHasRoom(portal.Name)
+	}
+	if !known {
+		if err := ic.rememberReplyThread(ctx, sidecar.ReplyThreadAnchor{ChatID: threadID, ParentChatID: parentChatID, ParentMessageID: parentMessageID}); err != nil {
+			return 0, inlineMutationError(actionSend, err)
+		}
+	}
+	return threadID, nil
+}
+
+// quotedMessage is the message a Matrix reply quotes, inside chatID.
+func (ic *InlineClient) quotedMessage(msg *bridgev2.MatrixMessage, chatID int64) (*int64, error) {
+	if msg.ReplyTo == nil {
+		return nil, nil
+	}
+	quotedChatID, messageID, err := ic.validatedTarget(msg.Portal, msg.ReplyTo)
+	if err != nil {
+		return nil, err
+	}
+	if quotedChatID == chatID {
+		return &messageID, nil
+	}
+	if msg.ThreadRoot != nil && msg.ReplyTo.ID == threadRootID(msg.ThreadRoot) {
+		// The whole thread replies to its original message already.
+		return nil, nil
+	}
+	return nil, errors.New("Inline can't quote a message from outside this thread")
+}
+
+// fetchThreadMessages serves mautrix's backfill of one thread.
+func (ic *InlineClient) fetchThreadMessages(ctx context.Context, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
+	chatID, ok := ic.replyThreadOf(params.ThreadRoot)
+	if !ok || !params.Forward {
+		return &bridgev2.FetchMessagesResponse{Forward: params.Forward}, nil
+	}
+	request := sidecar.HistoryRequest{ChatID: chatID, Limit: backfillLimit(params.Count)}
+	if params.AnchorMessage != nil {
+		if anchorChatID, messageID, err := parseMessageID(params.AnchorMessage.ID); err == nil && anchorChatID == chatID {
+			request.AfterMessageID = &messageID
+		}
+	}
+	page, err := ic.Sidecar.History(ctx, request)
+	if err != nil {
+		return nil, fmt.Errorf("fetch Inline reply thread %d: %w", chatID, err)
+	}
+	ic.cacheUsers(page.Users)
+	messages, _, err := ic.backfillChatMessages(ctx, params.Portal, chatID, params.ThreadRoot, page.Messages)
+	if err != nil {
+		return nil, err
+	}
+	return &bridgev2.FetchMessagesResponse{Messages: messages, Forward: true}, nil
+}
+
+// prepareThreadBackfill tells mautrix whether to backfill the thread under a
+// message it's about to backfill.
+func (ic *InlineClient) prepareThreadBackfill(ctx context.Context, original sidecar.MessageRecord) (bool, error) {
+	thread := original.Metadata.ReplyThread
+	if thread == nil || thread.ChatID <= 0 || thread.ChatID == original.ChatID || thread.ReplyCount == 0 || !ic.bridgeReady() {
+		return false, nil
+	}
+	if hasRoom, err := ic.hasMatrixRoom(ctx, thread.ChatID); err != nil || hasRoom {
+		return false, err
+	}
+	if err := ic.rememberReplyThread(ctx, sidecar.ReplyThreadAnchor{ChatID: thread.ChatID, ParentChatID: original.ChatID, ParentMessageID: original.MessageID}); err != nil {
+		return false, err
+	}
+	return true, ic.saveSkippedReplies(ctx, thread.ChatID, int(thread.ReplyCount)-threadHistoryPage)
+}
+
+// isFinalInlineError is an answer from Inline that asking again won't change.
+func isFinalInlineError(err error) bool {
+	var sidecarErr *sidecar.Error
+	if !errors.As(err, &sidecarErr) {
+		return false
+	}
+	switch sidecarErr.Category {
+	case "NotFound", "PermissionDenied", "InvalidInput", "Unsupported":
+		return true
+	default:
+		return false
+	}
+}
+
+// missingThreadRoot refuses a thread reply whose original message the bridge
+// can't find. In the main chat it would reach people who don't see the thread.
+func missingThreadRoot() error {
+	return bridgev2.WrapErrorInStatus(errors.New("Matrix thread root isn't bridged")).
+		WithStatus(event.MessageStatusFail).WithIsCertain(true).WithSendNotice(true).
+		WithErrorReason(event.MessageStatusGenericError).
+		WithMessage("The bridge can't find the message this thread is about, so nothing was sent. Reply in the main chat instead.")
+}
+
+// threadHasRoom refuses a thread reply when Inline's thread on that message was
+// bridged as its own room, where everyone else's replies arrive.
+func threadHasRoom(name string) error {
+	message := "This thread already has its own room. Reply there instead."
+	if name != "" {
+		message = fmt.Sprintf("This thread already has its own room, “%s”. Reply there instead.", name)
+	}
+	return bridgev2.WrapErrorInStatus(errors.New("Inline reply thread has its own room")).
+		WithStatus(event.MessageStatusFail).WithIsCertain(true).WithSendNotice(true).
+		WithErrorReason(event.MessageStatusUnsupported).WithMessage(message)
+}

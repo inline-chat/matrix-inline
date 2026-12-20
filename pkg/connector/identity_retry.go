@@ -38,12 +38,19 @@ func (ic *InlineClient) retryIdentityProjection(ctx context.Context) {
 	if start == len(dialogs) {
 		start = 0
 	}
-	count := min(len(dialogs), identityProjectionRetryLimit)
-	for offset := 0; offset < count; offset++ {
+	remaining := identityProjectionRetryLimit
+	for offset := 0; offset < len(dialogs) && remaining > 0; offset++ {
 		if ctx.Err() != nil {
 			return
 		}
 		dialog := dialogs[(start+offset)%len(dialogs)]
+		if dialog.ParentMessageID != nil {
+			// A reply thread usually has no room of its own to update.
+			if hasRoom, err := ic.hasMatrixRoom(ctx, dialog.ChatID); err != nil || !hasRoom {
+				continue
+			}
+		}
+		remaining--
 		ic.mu.Lock()
 		ic.identityRetryCursor = dialog.ChatID
 		ic.mu.Unlock()

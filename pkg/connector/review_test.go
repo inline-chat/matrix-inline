@@ -206,7 +206,7 @@ func TestSourceReadReceiptRequiresTimelineOrderAsWellAsHistoryCoverage(t *testin
 			for _, eventID := range test.ids {
 				timeline = append(timeline, &event.Event{ID: eventID, Type: event.EventMessage})
 			}
-			safe, err := verifiedSourceReadReceipt(t.Context(), timeline, key, "$100", 100, lookup)
+			_, safe, err := verifiedSourceReadReceipt(t.Context(), timeline, readScope{key: key, chatID: 7}, "$100", 100, lookup)
 			if err != nil || safe != test.safe {
 				t.Fatalf("receipt proof = %v, %v; want %v", safe, err, test.safe)
 			}
@@ -244,16 +244,16 @@ func TestReadTraversalOnlyTreatsVerifiedPlaintextEditsAsTransparent(t *testing.T
 			if test.first {
 				timeline = []*event.Event{test.edit, original, next}
 			}
-			prefix, err := verifiedReadPrefix(t.Context(), timeline, key, 2, lookup)
+			prefix, err := verifiedReadPrefix(t.Context(), timeline, readScope{key: key, chatID: 7}, 2, lookup)
 			if err != nil || prefix != test.prefix {
 				t.Fatalf("read prefix = %s, %v; want %s", prefix, err, test.prefix)
 			}
-			safe, err := verifiedSourceReadReceipt(t.Context(), timeline, key, "$next", 2, lookup)
+			_, safe, err := verifiedSourceReadReceipt(t.Context(), timeline, readScope{key: key, chatID: 7}, "$next", 2, lookup)
 			if err != nil || safe != test.safe {
 				t.Fatalf("source receipt = %v, %v; want %v", safe, err, test.safe)
 			}
 			if test.safe {
-				prefix, err := verifiedReadPrefix(t.Context(), timeline, key, 1, lookup)
+				prefix, err := verifiedReadPrefix(t.Context(), timeline, readScope{key: key, chatID: 7}, 1, lookup)
 				if err != nil || prefix != "$original" {
 					t.Fatalf("edit became a receipt target: %s %v", prefix, err)
 				}
