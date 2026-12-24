@@ -32,6 +32,7 @@ use inline_client::{
     ReplyThreadAnchorRequest, SearchUsersRequest, SendTextRequest, SpaceMembersRequest,
     TypingRequest, UploadRequest, UsersRequest,
 };
+use inline_protocol::proto;
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpListener,
@@ -41,9 +42,9 @@ use tokio::{
 
 use crate::event_store::{AdapterEventStore, AdapterEventStoreError};
 use crate::protocol::{
-    ChatStateRequest, PROTOCOL_VERSION, ProtocolInfo, SidecarCommand, SidecarError,
-    SidecarEventEnvelope, SidecarHealth, SidecarRequest, SidecarRequestId, SidecarResponse,
-    SidecarResult, SidecarStatus,
+    AutoDeletePeriod, AutoDeletePeriodsRequest, ChatStateRequest, PROTOCOL_VERSION, ProtocolInfo,
+    SidecarCommand, SidecarError, SidecarEventEnvelope, SidecarHealth, SidecarRequest,
+    SidecarRequestId, SidecarResponse, SidecarResult, SidecarStatus,
 };
 
 const SIDECAR_UPLOAD_BODY_LIMIT_BYTES: usize = 101 * 1024 * 1024;
@@ -444,6 +445,7 @@ pub fn sidecar_router_with_state(state: AdapterHttpState) -> Router {
             "/rpc/chat/create-reply-thread",
             post(rpc_create_reply_thread),
         )
+        .route("/rpc/chats/auto-delete", post(rpc_auto_delete_periods))
         .route(
             "/rpc/chat/reply-thread-anchor",
             post(rpc_reply_thread_anchor),
@@ -796,6 +798,14 @@ async fn rpc_create_reply_thread(
     dispatch_command(state, client, SidecarCommand::CreateReplyThread(request)).await
 }
 
+async fn rpc_auto_delete_periods(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<AutoDeletePeriodsRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::AutoDeletePeriods(request)).await
+}
+
 async fn rpc_reply_thread_anchor(
     AdapterRequestClient(client): AdapterRequestClient,
     State(state): State<AdapterHttpState>,
@@ -1115,6 +1125,42 @@ async fn handle_command(
             .create_reply_thread(request)
             .await
             .map(SidecarResult::CreatedChat),
+        SidecarCommand::AutoDeletePeriods(request) => {
+            let input = proto::GetChatsInput {
+                limit: Some(100),
+                order: proto::ChatListOrder::Id.into(),
+                scope: proto::ChatListScope::Accessible.into(),
+                offset: (request.after_chat_id > 0).then_some(proto::ChatListOffset {
+                    chat_id: request.after_chat_id,
+                    date: None,
+                }),
+                ..Default::default()
+            };
+            match client
+                .invoke_rpc(
+                    proto::Method::GetChats,
+                    proto::rpc_call::Input::GetChats(input),
+                )
+                .await?
+            {
+                proto::rpc_result::Result::GetChats(page) => Ok(SidecarResult::AutoDeletePeriods {
+                    chats: page
+                        .chats
+                        .into_iter()
+                        .map(|chat| AutoDeletePeriod {
+                            chat_id: chat.id,
+                            period: chat.auto_delete_period.unwrap_or_default(),
+                        })
+                        .collect(),
+                    next_after_chat_id: page.next_offset.map_or(0, |offset| offset.chat_id),
+                }),
+                _ => Err(inline_client::BackendError::new(
+                    ClientErrorCategory::Internal,
+                    "Unexpected GetChats result",
+                )
+                .into()),
+            }
+        }
         SidecarCommand::ReplyThreadAnchor(request) => client
             .reply_thread_anchor(request)
             .await
@@ -1534,6 +1580,7 @@ mod tests {
             "/rpc/chat/create-dm",
             "/rpc/chat/create-thread",
             "/rpc/chat/create-reply-thread",
+            "/rpc/chats/auto-delete",
             "/rpc/chat/reply-thread-anchor",
             "/rpc/send",
             "/rpc/send_text",
@@ -2330,6 +2377,65 @@ mod tests {
         assert!(
             matches!(response.outcome, SidecarOutcome::Error(error) if error.category == ClientErrorCategory::InvalidInput)
         );
+    }
+
+    #[tokio::test]
+    async fn auto_delete_periods_page_accessible_chats() {
+        for after_chat_id in [0, 6] {
+            let backend = InMemoryBackend::new();
+            backend.handle_rpc(move |method, input| {
+                assert_eq!(method, proto::Method::GetChats);
+                let proto::rpc_call::Input::GetChats(input) = input else {
+                    panic!("expected GetChats");
+                };
+                assert_eq!(input.limit, Some(100));
+                assert_eq!(input.order(), proto::ChatListOrder::Id);
+                assert_eq!(input.scope(), proto::ChatListScope::Accessible);
+                assert_eq!(
+                    input.offset.map(|o| o.chat_id),
+                    (after_chat_id > 0).then_some(6)
+                );
+                Box::pin(async move {
+                    Ok(proto::rpc_result::Result::GetChats(proto::GetChatsResult {
+                        chats: vec![
+                            proto::Chat {
+                                id: 7,
+                                auto_delete_period: Some(604800),
+                                ..Default::default()
+                            },
+                            proto::Chat {
+                                id: 8,
+                                ..Default::default()
+                            },
+                        ],
+                        next_offset: (after_chat_id == 0).then_some(proto::ChatListOffset {
+                            chat_id: 8,
+                            date: None,
+                        }),
+                        ..Default::default()
+                    }))
+                })
+            });
+            let client = InlineClient::builder().backend(backend).build().spawn();
+            let command =
+                SidecarCommand::AutoDeletePeriods(AutoDeletePeriodsRequest { after_chat_id });
+            assert_eq!(
+                handle_command(&client, command).await.unwrap(),
+                SidecarResult::AutoDeletePeriods {
+                    chats: vec![
+                        AutoDeletePeriod {
+                            chat_id: 7,
+                            period: 604800
+                        },
+                        AutoDeletePeriod {
+                            chat_id: 8,
+                            period: 0
+                        }
+                    ],
+                    next_after_chat_id: if after_chat_id == 0 { 8 } else { 0 }
+                }
+            );
+        }
     }
 
     #[tokio::test]

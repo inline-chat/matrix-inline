@@ -1,12 +1,17 @@
 package connector
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
+	"go.mau.fi/util/exfmt"
+	"go.mau.fi/util/ptr"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/event"
@@ -78,16 +83,41 @@ func portalIdentityMetadata(portal *bridgev2.Portal) *PortalMetadata {
 	return meta
 }
 
+func autoDeleteWarning(period int32) string {
+	if period <= 0 {
+		return ""
+	}
+	return "Auto-delete is on: Inline deletes messages here for everyone after " +
+		exfmt.DurationCustom(time.Duration(period)*time.Second, nil, exfmt.Day) +
+		". Reply threads under a deleted message are deleted too, even if they have recent replies."
+}
+
+func withoutAutoDeleteWarning(topic string, periods ...int32) string {
+	for _, period := range periods {
+		warning := autoDeleteWarning(period)
+		if warning == "" {
+			continue
+		}
+		leading := strings.HasPrefix(topic, warning)
+		topic = strings.ReplaceAll(strings.ReplaceAll(topic, "\n\n"+warning, ""), warning, "")
+		if leading {
+			topic = strings.TrimLeft(topic, " \n")
+		}
+	}
+	return topic
+}
+
 func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2.Portal, dialog sidecar.DialogRecord) bool {
-	if portal == nil || !dialog.StructureKnown {
+	return portal != nil && ic.updateTopic(ctx, portal, dialog, portalIdentityMetadata(portal).AutoDeletePeriod)
+}
+
+func (ic *InlineClient) updateTopic(ctx context.Context, portal *bridgev2.Portal, dialog sidecar.DialogRecord, period int32) bool {
+	if !dialog.StructureKnown {
 		return false
 	}
 	meta := portalIdentityMetadata(portal)
 	changed := !int64PtrEqual(meta.InlineParentChatID, dialog.ParentChatID) || !int64PtrEqual(meta.InlineParentMessageID, dialog.ParentMessageID)
 	meta.InlineParentChatID, meta.InlineParentMessageID = dialog.ParentChatID, dialog.ParentMessageID
-	if meta.UserTopic || (portal.Topic != "" && (!meta.ChildTopicOwned || portal.Topic != meta.OwnedChildTopic)) {
-		return changed
-	}
 	if portal.MXID != "" {
 		// Offline edits (including an intentionally empty topic) may precede
 		// this bridge version or its local state. Inspect Matrix ownership before
@@ -100,68 +130,90 @@ func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2
 			return changed
 		}
 		current, err := reader.GetStateEvent(ctx, portal.MXID, event.StateTopic, "")
-		if err != nil {
+		if err != nil && !errors.Is(err, mautrix.MNotFound) {
 			return changed
 		}
 		if current != nil {
 			_ = current.Content.ParseRaw(event.StateTopic)
 			topic := current.Content.AsTopic().Topic
-			if current.Sender != "" && current.Sender != portal.Bridge.Bot.GetMXID() {
+			switch {
+			case meta.UserTopic || current.Sender == "":
+			case current.Sender == portal.Bridge.Bot.GetMXID():
+				changed = changed || !meta.ChildTopicOwned || meta.OwnedChildTopic != topic
+				meta.ChildTopicOwned, meta.OwnedChildTopic = true, topic
+			default:
 				meta.UserTopic, meta.ChildTopicOwned, meta.OwnedChildTopic = true, false, ""
-				portal.Topic, portal.TopicSet = topic, true
-				return true
+				portal.TopicSet, changed = true, true
 			}
 			if topic != portal.Topic {
-				portal.Topic, portal.TopicSet = topic, true
-				changed = true
-				if topic != "" && (!meta.ChildTopicOwned || topic != meta.OwnedChildTopic) {
-					return changed
-				}
+				portal.Topic, portal.TopicSet, changed = topic, true, true
 			}
 		}
+	}
+	if !meta.UserTopic && portal.Topic != "" && (!meta.ChildTopicOwned || portal.Topic != meta.OwnedChildTopic) {
+		meta.UserTopic, meta.ChildTopicOwned, meta.OwnedChildTopic = true, false, ""
+		changed = true
 	}
 	topic := ""
-	if dialog.Description != nil {
-		topic = strings.TrimSpace(*dialog.Description)
-	}
-	if dialog.ParentChatID != nil && *dialog.ParentChatID > 0 {
-		parent, err := ic.accessibleMappedParent(ctx, *dialog.ParentChatID)
-		// A temporary source lookup failure must not delete known context. Missing
-		// mappings also never cause the bridge to create or advertise a parent room.
-		if err != nil || parent == nil {
-			return changed
-		}
-		link := "https://matrix.to/#/" + string(parent.MXID)
-		if dialog.ParentMessageID != nil && *dialog.ParentMessageID > 0 {
-			message, err := ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, parent.Receiver, makeMessageID(*dialog.ParentChatID, *dialog.ParentMessageID))
-			if err == nil && message != nil && message.Room == parent.PortalKey && message.MXID != "" {
-				link += "/" + string(message.MXID)
+	if meta.UserTopic {
+		topic = withoutAutoDeleteWarning(portal.Topic, meta.AutoDeletePeriod, period)
+	} else {
+		topic = strings.TrimSpace(ptr.Val(dialog.Description))
+		if dialog.ParentChatID != nil && *dialog.ParentChatID > 0 {
+			parent, err := ic.accessibleMappedParent(ctx, *dialog.ParentChatID)
+			// A temporary source lookup failure must not delete known context. Missing
+			// mappings also never cause the bridge to create or advertise a parent room.
+			if err != nil || parent == nil {
+				if period == meta.AutoDeletePeriod {
+					return changed
+				}
+				if meta.OwnedChildTopic != "" {
+					topic = withoutAutoDeleteWarning(meta.OwnedChildTopic, meta.AutoDeletePeriod, period)
+				}
+			} else {
+				link := "https://matrix.to/#/" + string(parent.MXID)
+				if dialog.ParentMessageID != nil && *dialog.ParentMessageID > 0 {
+					message, err := ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, parent.Receiver, makeMessageID(*dialog.ParentChatID, *dialog.ParentMessageID))
+					if err == nil && message != nil && message.Room == parent.PortalKey && message.MXID != "" {
+						link += "/" + string(message.MXID)
+					}
+				}
+				name := cmp.Or(strings.TrimSpace(parent.Name), fmt.Sprintf("Inline chat %d", *dialog.ParentChatID))
+				if topic != "" {
+					topic += "\n\n"
+				}
+				topic += "Parent conversation: " + name + " — " + link
 			}
 		}
-		name := strings.TrimSpace(parent.Name)
-		if name == "" {
-			name = fmt.Sprintf("Inline chat %d", *dialog.ParentChatID)
-		}
+	}
+	if warning := autoDeleteWarning(period); warning != "" {
 		if topic != "" {
 			topic += "\n\n"
 		}
-		topic += "Parent conversation: " + name + " — " + link
+		topic += warning
 	}
-	if topic == portal.Topic && meta.ChildTopicOwned && meta.OwnedChildTopic == topic {
-		return changed
-	}
-	if portal.MXID != "" {
-		if portal.Bridge == nil || portal.Bridge.Bot == nil {
-			return changed
+	if topic != portal.Topic {
+		if portal.MXID != "" {
+			// Save ownership before the bot becomes the topic's sender.
+			if err := portal.Save(ctx); err != nil {
+				return changed
+			}
+			_, err := portal.Bridge.Bot.SendState(ctx, portal.MXID, event.StateTopic, "", &event.Content{Parsed: &event.TopicEventContent{Topic: topic}, Raw: map[string]any{"com.beeper.exclude_from_timeline": true}}, time.Now())
+			if err != nil {
+				return changed
+			}
 		}
-		_, err := portal.Bridge.Bot.SendState(ctx, portal.MXID, event.StateTopic, "", &event.Content{Parsed: &event.TopicEventContent{Topic: topic}, Raw: map[string]any{"com.beeper.exclude_from_timeline": true}}, time.Now())
-		if err != nil {
-			return changed
-		}
+		portal.Topic, portal.TopicSet = topic, portal.MXID != ""
+		changed = true
 	}
-	portal.Topic, portal.TopicSet = topic, portal.MXID != ""
-	meta.ChildTopicOwned, meta.OwnedChildTopic = true, topic
-	return true
+	if meta.AutoDeletePeriod != period {
+		meta.AutoDeletePeriod, changed = period, true
+	}
+	if !meta.UserTopic && (!meta.ChildTopicOwned || meta.OwnedChildTopic != topic) {
+		meta.ChildTopicOwned, meta.OwnedChildTopic = true, topic
+		changed = true
+	}
+	return changed
 }
 
 func (ic *InlineClient) accessibleMappedParent(ctx context.Context, chatID int64) (*bridgev2.Portal, error) {

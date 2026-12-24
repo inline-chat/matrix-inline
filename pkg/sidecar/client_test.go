@@ -336,6 +336,12 @@ func TestClientParticipantsAndChatCreation(t *testing.T) {
 				ParentChatID:    int64Ptr(7),
 				ParentMessageID: int64Ptr(11),
 			})
+		case "/rpc/chats/auto-delete":
+			var request AutoDeletePeriodsRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.AfterChatID != 7 || r.Method != http.MethodPost {
+				t.Errorf("auto-delete request: %s %+v, %v", r.Method, request, err)
+			}
+			writeRPCResult(t, w, "auto_delete_periods", map[string]any{"chats": []map[string]int{{"chat_id": 8, "period": 604800}}, "next_after_chat_id": 8})
 		case "/rpc/chat/reply-thread-anchor":
 			var request ReplyThreadAnchorRequest
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -409,6 +415,10 @@ func TestClientParticipantsAndChatCreation(t *testing.T) {
 		t.Fatalf("reply thread = %#v, want chat 101 parent message 11", reply)
 	}
 
+	setting, err := client.AutoDeletePeriods(context.Background(), AutoDeletePeriodsRequest{AfterChatID: 7})
+	if err != nil || setting.NextAfterChatID != 8 || len(setting.Chats) != 1 || setting.Chats[0] != (AutoDeletePeriod{ChatID: 8, Period: 604800}) {
+		t.Fatalf("AutoDeletePeriods() = %+v, %v", setting, err)
+	}
 	anchor, err := client.ReplyThreadAnchor(context.Background(), ReplyThreadAnchorRequest{ChatID: 101})
 	if err != nil {
 		t.Fatalf("ReplyThreadAnchor() error = %v", err)

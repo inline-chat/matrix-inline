@@ -3,8 +3,8 @@
 ## Upgrading
 
 Upgrade the Go bridge and Rust adapter together: this source uses adapter
-protocol **5**. Bare `/rpc/*` requests require the
-`X-Inline-Protocol-Version: 7` header; `/rpc` validates its versioned envelope.
+protocol **8**. Bare `/rpc/*` requests require the
+`X-Inline-Protocol-Version: 8` header; `/rpc` validates its versioned envelope.
 `/health` and `/status` remain usable for diagnostics. Build the native client revision pinned in the CI workflows.
 Back up both databases before upgrading. Native client structure and directory
 state use additive SQLite changes; preserve the backup if rolling back binaries.
@@ -24,7 +24,8 @@ can show parent context and a backlink when the parent is accessible and already
 mapped for that login. Private child details are never written into the parent.
 Hidden dialogs remain excluded by default.
 
-User-authored Matrix topics are preserved. Pending child context and workspace
+User-authored Matrix topics are preserved, with only the
+[auto-delete](#auto-delete) warning added. Pending child context and workspace
 links retry in bounded passes even when the room is idle. Workspace Spaces are
 scoped to the source account. Confirmed workspace removal removes navigation;
 a temporary refresh failure retains known navigation. Neither cached membership
@@ -88,6 +89,29 @@ and reading a thread the account never opened changes nothing in Inline.
 
 Inline doesn't tell Matrix clients which threads the account follows. Each
 client decides which threads notify.
+
+## Auto-delete
+
+When auto-delete is on for an Inline chat, including a direct message, the room
+topic ends with a warning that gives the current period:
+
+> Auto-delete is on: Inline deletes messages here for everyone after 7 days. Reply threads under a deleted message are deleted too, even if they have recent replies.
+
+The warning follows changes made in Inline and goes away when auto-delete is
+turned off.
+
+- A topic written in Matrix gets the warning too, after its own text, which is
+  kept. If someone removes the warning while auto-delete is on, it comes back.
+  Adding or removing the warning rewrites the topic as plain text, so its
+  formatting isn't kept.
+- The topic isn't updated at once. One check of up to 100 chats runs about every
+  30 seconds, so accounts with more chats wait longer. A failed check changes
+  nothing.
+- Rooms that already exist for excluded hidden dialogs, or for chats that aren't
+  DMs under `dm_only`, aren't checked. Their topic can lack the warning or keep
+  an old one.
+- The topic covers only the room's own chat, not a reply thread shown inside it.
+- The period can't be changed from Matrix.
 
 ## People and chat creation
 

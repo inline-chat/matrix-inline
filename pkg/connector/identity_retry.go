@@ -56,11 +56,15 @@ func (ic *InlineClient) retryIdentityProjection(ctx context.Context) {
 		ic.mu.Unlock()
 		// This event cannot create a room or change its audience/classification.
 		info := ic.chatInfoForDialog(ctx, dialog, nil)
-		ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, &simplevent.ChatResync{
-			EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventChatResync, PortalKey: ic.portalKeyForChat(dialog.ChatID), Timestamp: time.Now()},
-			ChatInfo:  &bridgev2.ChatInfo{ExtraUpdates: info.ExtraUpdates, ExcludeChangesFromTimeline: true},
-		})
+		ic.queueTopicUpdate(dialog.ChatID, info.ExtraUpdates)
 	}
+}
+
+func (ic *InlineClient) queueTopicUpdate(chatID int64, update bridgev2.ExtraUpdater[*bridgev2.Portal]) {
+	ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, &simplevent.ChatResync{
+		EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventChatResync, PortalKey: ic.portalKeyForChat(chatID), Timestamp: time.Now()},
+		ChatInfo:  &bridgev2.ChatInfo{ExtraUpdates: update, ExcludeChangesFromTimeline: true},
+	})
 }
 
 func (ic *InlineClient) retryWorkspaceLinks(ctx context.Context) {
