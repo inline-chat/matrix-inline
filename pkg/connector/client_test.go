@@ -949,11 +949,11 @@ func TestHiddenDialogsAreExcludedByDefault(t *testing.T) {
 	hidden := true
 	dialog := sidecar.DialogRecord{ChatID: 7, ChatListHidden: &hidden}
 	client := &InlineClient{}
-	if client.shouldProjectDialog(dialog) {
+	if client.shouldProjectDialog(t.Context(), dialog) {
 		t.Fatal("default policy projected a hidden dialog")
 	}
 	client.hiddenDialogsOverride = hiddenDialogsInclude
-	if !client.shouldProjectDialog(dialog) {
+	if !client.shouldProjectDialog(t.Context(), dialog) {
 		t.Fatal("include override did not project a hidden dialog")
 	}
 }

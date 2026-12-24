@@ -1,0 +1,329 @@
+package connector
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/inline-chat/matrix-inline/pkg/sidecar"
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
+	"maunium.net/go/mautrix/bridgev2/commands"
+	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
+)
+
+func (*threadMatrix) GenerateDeterministicRoomID(key networkid.PortalKey) id.RoomID {
+	return id.RoomID("!" + string(key.ID) + ":example.org")
+}
+
+func (*threadMatrix) GetCapabilities() *bridgev2.MatrixCapabilities {
+	return &bridgev2.MatrixCapabilities{AutoJoinInvites: true}
+}
+
+func (m *threadMatrix) GetMembers(context.Context, id.RoomID) (map[id.UserID]*event.MemberEventContent, error) {
+	return m.members, m.membersErr
+}
+
+func (i *threadIntent) EnsureInvited(_ context.Context, room id.RoomID, user id.UserID) error {
+	i.invitedRoom, i.invitedUser = room, user
+	return nil
+}
+
+func (i *threadIntent) CreateRoom(_ context.Context, req *mautrix.ReqCreateRoom) (id.RoomID, error) {
+	if i.createErr != nil {
+		return "", i.createErr
+	}
+	return req.BeeperLocalRoomID, nil
+}
+
+func (*deliveryTestNetwork) GetName() bridgev2.BridgeName { return (&InlineConnector{}).GetName() }
+
+const managementRoom id.RoomID = "!management:example.org"
+
+func (b *threadBridge) openReplies(room id.RoomID, event id.EventID) []sentEvent {
+	b.t.Helper()
+	b.setLoggedIn(true)
+	return b.openAs(b.UserLogin.User, room, event)
+}
+
+func (b *threadBridge) openAs(user *bridgev2.User, room id.RoomID, eventID id.EventID) []sentEvent {
+	b.t.Helper()
+	br := b.UserLogin.Bridge
+	b.matrix.members = map[id.UserID]*event.MemberEventContent{
+		user.MXID:            {Membership: event.MembershipJoin},
+		br.Bot.GetMXID():     {Membership: event.MembershipJoin},
+		"@guest:example.org": {Membership: b.matrix.guest},
+	}
+	user.ManagementRoom = managementRoom
+	user.Permissions = bridgeconfig.PermissionLevelUser
+	br.Commands = commands.NewProcessor(br)
+	registerInlineCommands(br)
+	br.Commands.Handle(b.t.Context(), room, "$cmd", user, "inline-open-replies "+b.room.MXID.EventURI(eventID).MatrixToURL(), "")
+	if b.inline.creates != 0 {
+		b.t.Fatal("created a reply chat in Inline")
+	}
+	return b.matrix.out.take()
+}
+
+func nestedReplies(t *testing.T) *threadBridge {
+	b := newThreadBridge(t)
+	b.reply(1, 2000)
+	b.reply(2, 2001)
+	b.stored(b.original())
+	b.wantReplies(1, 2)
+	hidden := true
+	for i, child := range []int64{80, 81} {
+		b.inline.messages[70][i].Metadata.ReplyThread = &sidecar.MessageReplyThreadRecord{ChatID: child, ReplyCount: 1}
+		b.inline.anchors[child] = sidecar.ReplyThreadAnchor{ChatID: child, ParentChatID: 70, ParentMessageID: int64(i + 1)}
+		b.inline.dialogs[child] = sidecar.DialogRecord{ChatID: child, ChatListHidden: &hidden, StructureKnown: true, ParentMessageID: int64Ptr(int64(i + 1)), ParentChatID: int64Ptr(70)}
+		b.inline.messages[child] = []sidecar.MessageRecord{textMessage(child, 1, 2100)}
+	}
+	return b
+}
+
+func (b *threadBridge) wantNotice(sent []sentEvent, room id.RoomID, body string) {
+	b.t.Helper()
+	if len(sent) != 1 || sent[0].room != room || sent[0].message.Body != body {
+		b.t.Fatalf("want %q in %s, got %+v", body, room, sent)
+	}
+}
+
+func TestOpenRepliesEmptyChat(t *testing.T) {
+	b := nestedReplies(t)
+	b.inline.messages[80] = nil
+	b.wantNotice(b.openReplies(managementRoom, "$sent1"), managementRoom, "There are no replies I can open for that message.")
+	room, err := b.UserLogin.Bridge.DB.Portal.GetByKey(t.Context(), b.portalKeyForChat(80))
+	mustNoError(t)(err)
+	if room != nil {
+		t.Fatal("empty chat created a portal")
+	}
+}
+
+func TestOpenRepliesLoggedOut(t *testing.T) {
+	b := nestedReplies(t)
+	b.setLoggedIn(false)
+	b.wantNotice(b.openAs(b.UserLogin.User, managementRoom, "$sent1"), managementRoom, "Couldn't open the replies. Try again later.")
+}
+
+func TestOpenRepliesOnlySelectedChat(t *testing.T) {
+	for _, name := range []string{"hidden", "ID only"} {
+		t.Run(name, func(t *testing.T) {
+			b := nestedReplies(t)
+			if name == "ID only" {
+				for _, child := range []int64{80, 81} {
+					b.inline.dialogs[child] = sidecar.DialogRecord{ChatID: child}
+				}
+			}
+			b.inline.takeCalls()
+			sent := b.openReplies(managementRoom, "$sent1")
+			var participants int
+			for _, call := range b.inline.takeCalls() {
+				if call == "/rpc/chat/participants" {
+					participants++
+				}
+			}
+			if participants > 2 {
+				t.Errorf("got %d participant requests, want at most two", participants)
+			}
+			if len(sent) != 2 {
+				for _, s := range sent {
+					t.Log(s.message.Body)
+				}
+				t.Fatalf("want one reply and a room link, got %d", len(sent))
+			}
+			room := sent[0].room
+			if room != "!80:example.org" || sent[0].message.Body != "80/1" || sent[1].room != managementRoom || !strings.Contains(sent[1].message.Body, room.URI().MatrixToURL()) {
+				t.Fatalf("unexpected events: %+v", sent)
+			}
+			if exists, err := b.hasMatrixRoom(t.Context(), 81); err != nil || exists {
+				t.Fatalf("sibling room: %v, %v", exists, err)
+			}
+			b.stored(textMessage(80, 2, 2200))
+			b.stored(textMessage(81, 2, 2201))
+			if got := b.matrix.out.take(); len(got) != 1 || got[0].room != room || got[0].message.Body != "80/2" {
+				t.Fatalf("live messages: %+v", got)
+			}
+		})
+	}
+}
+
+func TestOpenRepliesAfterRestart(t *testing.T) {
+	b := nestedReplies(t)
+	first := b.openReplies(managementRoom, "$sent1")
+	if len(first) != 2 {
+		t.Fatalf("first open: %+v", first)
+	}
+	login := b.UserLogin
+	for n := int64(2); n <= 22; n++ {
+		b.inline.messages[80] = append(b.inline.messages[80], textMessage(80, n, 2200+n))
+	}
+	saved, err := login.Bridge.DB.Portal.GetByKey(t.Context(), b.portalKeyForChat(80))
+	mustNoError(t)(err)
+	if saved == nil || !saved.Metadata.(*PortalMetadata).Opened {
+		t.Fatal("opened chat was not saved")
+	}
+	meta := &UserLoginMetadata{}
+	login.Metadata = meta
+	client := newInlineClient(login, meta, "")
+	client.Sidecar = b.Sidecar
+	b.InlineClient = client
+	login.Client = client
+	if !client.shouldProjectDialog(t.Context(), b.inline.dialogs[80]) || client.shouldProjectDialog(t.Context(), b.inline.dialogs[81]) {
+		t.Fatal("fresh login lost the selected chat or included its sibling")
+	}
+	b.matrix.out.invitedRoom = ""
+
+	got := b.openReplies(managementRoom, "$sent1")
+	if b.matrix.out.invitedRoom != first[0].room || b.matrix.out.invitedUser != login.UserMXID {
+		t.Error("did not invite requester back")
+	}
+	if len(got) != 22 {
+		t.Fatalf("want 21 missed replies and a notice, got %d events", len(got))
+	}
+	for i, reply := range got[:21] {
+		if reply.room != first[0].room || reply.message.Body != fmt.Sprintf("80/%d", i+2) {
+			t.Fatalf("offline reply %d: %+v", i, reply)
+		}
+	}
+	b.wantNotice(got[21:], managementRoom, first[1].message.Body)
+	b.wantNotice(b.openReplies(managementRoom, "$sent1"), managementRoom, first[1].message.Body)
+	checkpoint, err := client.loadHistoryCheckpoint(t.Context(), 80)
+	mustNoError(t)(err)
+	if checkpoint != 22 {
+		t.Fatalf("checkpoint after reopen: %d", checkpoint)
+	}
+	b.stored(textMessage(80, 23, 2300))
+	b.stored(textMessage(81, 2, 2301))
+	if got := b.matrix.out.take(); len(got) != 1 || got[0].room != first[0].room || got[0].message.Body != "80/23" {
+		t.Fatalf("after fresh login: %+v", got)
+	}
+	b.inline.deleted[80] = true
+	b.wantNotice(b.openReplies(managementRoom, "$sent1"), managementRoom, "There are no replies I can open for that message.")
+}
+
+func TestOpenRepliesOrdinaryThread(t *testing.T) {
+	b := newThreadBridge(t)
+	b.reply(1, 2000)
+	b.inline.messages[7] = []sidecar.MessageRecord{b.original()}
+	b.wantNotice(b.openReplies(managementRoom, "$root"), managementRoom, "Replies to that message belong in its thread: "+b.room.MXID.EventURI("$root").MatrixToURL())
+	link := b.room.MXID.EventURI("$root").MatrixToURL()
+	b.UserLogin.Bridge.Commands.Handle(t.Context(), managementRoom, "$cmd2", b.UserLogin.User, "inline-open-replies "+link+"?via=example.org", "")
+	b.wantNotice(b.matrix.out.take(), managementRoom, "Replies to that message belong in its thread: "+link)
+	b.inline.deleted[70] = true
+	b.wantNotice(b.openReplies(managementRoom, "$root"), managementRoom, "There are no replies I can open for that message.")
+	b.wantNoThreadRoom()
+}
+
+func TestOpenRepliesExistingThreadWithHiddenParent(t *testing.T) {
+	b := newThreadBridge(t)
+	b.reply(1, 2000)
+	b.stored(b.original())
+	b.wantReplies(1)
+	b.inline.messages[7] = []sidecar.MessageRecord{b.original()}
+	hidden := true
+	dialog := b.inline.dialogs[7]
+	dialog.ChatListHidden = &hidden
+	b.inline.dialogs[7] = dialog
+	b.rememberDialog(dialog)
+	b.wantNotice(b.openReplies(managementRoom, "$root"), managementRoom, "Replies to that message belong in its thread: "+b.room.MXID.EventURI("$root").MatrixToURL())
+	b.wantNoThreadRoom()
+}
+
+func TestOpenRepliesParticipantsRefused(t *testing.T) {
+	b := nestedReplies(t)
+	b.inline.refuseParticipants = 80
+	b.wantNotice(b.openReplies(managementRoom, "$sent1"), managementRoom, noReplies)
+	b.stored(textMessage(80, 2, 2200))
+	saved, err := b.UserLogin.Bridge.DB.Portal.GetByKey(t.Context(), b.portalKeyForChat(80))
+	mustNoError(t)(err)
+	if saved != nil && (saved.MXID != "" || saved.Metadata.(*PortalMetadata).Opened) {
+		t.Fatalf("after refused participants and live reply: room=%q opened=%v", saved.MXID, saved.Metadata.(*PortalMetadata).Opened)
+	}
+}
+
+func TestOpenRepliesRefused(t *testing.T) {
+	t.Run("room creation failed", func(t *testing.T) {
+		b := nestedReplies(t)
+		b.matrix.out.createErr = errors.New("unavailable")
+		b.wantNotice(b.openReplies(managementRoom, "$sent1"), managementRoom, "Couldn't open the replies. Try again later.")
+		saved, err := b.UserLogin.Bridge.DB.Portal.GetByKey(t.Context(), b.portalKeyForChat(80))
+		mustNoError(t)(err)
+		if saved != nil && saved.Metadata.(*PortalMetadata).Opened {
+			t.Fatal("failed room creation saved the choice to open replies")
+		}
+	})
+	b := nestedReplies(t)
+	const missing = "There are no replies I can open for that message."
+	b.inline.takeCalls()
+	for _, membership := range []event.Membership{event.MembershipJoin, event.MembershipInvite, ""} {
+		t.Run("private room "+string(membership), func(t *testing.T) {
+			b := nestedReplies(t)
+			b.matrix.guest = membership
+			if membership == "" {
+				b.matrix.membersErr = errors.New("unavailable")
+			}
+			b.inline.takeCalls()
+			b.wantNotice(b.openReplies(managementRoom, "$sent1"), managementRoom, "Send this in your management room with the bridge bot.")
+			if calls := b.inline.takeCalls(); len(calls) > 0 {
+				t.Fatalf("Inline calls: %v", calls)
+			}
+		})
+	}
+	key := b.portalKeyForChat(80)
+	db := b.UserLogin.Bridge.DB
+	b.inline.refuseChat = 80
+	b.wantNotice(b.openReplies(managementRoom, "$sent1"), managementRoom, missing)
+	refused, err := db.Portal.GetByKey(t.Context(), key)
+	mustNoError(t)(err)
+	if refused != nil {
+		t.Fatal("refused history lookup created a portal")
+	}
+	_, err = b.UserLogin.Bridge.GetPortalByKey(t.Context(), key)
+	mustNoError(t)(err)
+	before, err := db.Portal.GetByKey(t.Context(), key)
+	mustNoError(t)(err)
+	b.inline.refuseChat = 0
+	b.inline.takeCalls()
+	b.wantNotice(b.openReplies(b.room.MXID, "$sent1"), b.room.MXID, "Send this in your management room with the bridge bot.")
+	br := b.UserLogin.Bridge
+	must := mustNoError(t)
+	must(br.DB.User.Insert(t.Context(), &database.User{MXID: "@other:example.org"}))
+	must(br.DB.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "43", UserMXID: "@other:example.org", Metadata: &UserLoginMetadata{}}))
+	other, err := br.GetExistingUserLoginByID(t.Context(), "43")
+	must(err)
+	t.Cleanup(other.BridgeState.Destroy)
+	other.Client.(*InlineClient).setLoggedIn(true)
+	b.wantNotice(b.openAs(other.User, managementRoom, "$sent1"), managementRoom, missing)
+	if calls := b.inline.takeCalls(); len(calls) > 0 {
+		t.Fatalf("unexpected Inline lookup: %v", calls)
+	}
+	b.inline.messages[7] = []sidecar.MessageRecord{textMessage(7, 11, 100)}
+	b.wantNotice(b.openReplies(managementRoom, "$root"), managementRoom, missing)
+	b.inline.deleted[70] = true
+	b.wantNotice(b.openReplies(managementRoom, "$sent1"), managementRoom, missing)
+	delete(b.inline.deleted, 70)
+	b.dmOnly = true
+	b.wantNotice(b.openReplies(managementRoom, "$sent1"), managementRoom, missing)
+	after, err := db.Portal.GetByKey(t.Context(), key)
+	must(err)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("refused open changed portal: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestOpenRepliesIdentityRetry(t *testing.T) {
+	b := nestedReplies(t)
+	b.openReplies(managementRoom, "$sent1")
+	b.dialogs = map[int64]sidecar.DialogRecord{80: b.inline.dialogs[80]}
+	b.retryIdentityProjection(t.Context())
+	if b.identityRetryCursor != 80 {
+		t.Fatal("skipped opened hidden room")
+	}
+}

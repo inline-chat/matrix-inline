@@ -20,11 +20,10 @@ func (ic *InlineClient) retryIdentityProjection(ctx context.Context) {
 		return
 	}
 	ic.retryWorkspaceLinks(ctx)
-	policy := ic.effectiveHiddenDialogsPolicy()
 	ic.mu.Lock()
 	dialogs := make([]sidecar.DialogRecord, 0, len(ic.dialogs))
 	for _, dialog := range ic.dialogs {
-		if dialog.StructureKnown && (!ic.dmOnly || isDMDialog(dialog)) && (policy == hiddenDialogsInclude || dialog.ChatListHidden == nil || !*dialog.ChatListHidden) {
+		if dialog.StructureKnown {
 			dialogs = append(dialogs, dialog)
 		}
 	}
@@ -44,6 +43,9 @@ func (ic *InlineClient) retryIdentityProjection(ctx context.Context) {
 			return
 		}
 		dialog := dialogs[(start+offset)%len(dialogs)]
+		if !ic.shouldProjectDialog(ctx, dialog) {
+			continue
+		}
 		if dialog.ParentMessageID != nil {
 			// A reply thread usually has no room of its own to update.
 			if hasRoom, err := ic.hasMatrixRoom(ctx, dialog.ChatID); err != nil || !hasRoom {
@@ -85,7 +87,7 @@ func (ic *InlineClient) retryWorkspaceLinks(ctx context.Context) {
 			remove := !space.Active
 			if parsed, err := strconv.ParseInt(chatID, 10, 64); err == nil {
 				if dialog, known := ic.cachedDialog(parsed); known {
-					remove = remove || !ic.shouldProjectDialog(dialog) || (dialog.StructureKnown && (dialog.SpaceID == nil || *dialog.SpaceID != space.SpaceID))
+					remove = remove || !ic.shouldProjectDialog(ctx, dialog) || (dialog.StructureKnown && (dialog.SpaceID == nil || *dialog.SpaceID != space.SpaceID))
 				}
 			}
 			if !remove && link.Attached {

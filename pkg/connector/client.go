@@ -1223,14 +1223,25 @@ func (ic *InlineClient) hiddenDialogsSettings() (defaults, override, effective h
 	return
 }
 
-func (ic *InlineClient) shouldProjectDialog(dialog sidecar.DialogRecord) bool {
+func (ic *InlineClient) shouldProjectDialog(ctx context.Context, dialog sidecar.DialogRecord) bool {
 	if ic.dmOnly && !isDMDialog(dialog) {
 		return false
 	}
 	if ic.effectiveHiddenDialogsPolicy() == hiddenDialogsInclude {
 		return true
 	}
-	return dialog.ChatListHidden == nil || !*dialog.ChatListHidden
+	if dialog.ChatListHidden == nil || !*dialog.ChatListHidden {
+		return true
+	}
+	if !ic.bridgeReady() {
+		return false
+	}
+	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(dialog.ChatID))
+	if err != nil || portal == nil {
+		return false
+	}
+	meta, _ := portal.Metadata.(*PortalMetadata)
+	return meta != nil && meta.Opened
 }
 
 func (ic *InlineClient) shouldProjectChat(ctx context.Context, chatID int64, refresh bool) (bool, error) {
@@ -1254,7 +1265,7 @@ func (ic *InlineClient) shouldProjectChat(ctx context.Context, chatID int64, ref
 	if err != nil {
 		return false, err
 	}
-	return ic.projectsTo(place, dialog), nil
+	return ic.projectsTo(ctx, place, dialog), nil
 }
 
 func (ic *InlineClient) skipHiddenChatEvent(ctx context.Context, chatID int64, refresh bool, eventType string) (bool, error) {
@@ -1565,7 +1576,7 @@ func (ic *InlineClient) prioritizedHistoryDialogs(dialogs []sidecar.DialogRecord
 }
 
 func (ic *InlineClient) syncDialogDetails(ctx context.Context, dialog sidecar.DialogRecord) error {
-	if !ic.shouldProjectDialog(dialog) {
+	if !ic.shouldProjectDialog(ctx, dialog) {
 		return nil
 	}
 	name := ic.dialogName(dialog)
@@ -1573,10 +1584,14 @@ func (ic *InlineClient) syncDialogDetails(ctx context.Context, dialog sidecar.Di
 	if err != nil {
 		return err
 	}
+	return ic.queueDialogDetails(dialog.ChatID, info)
+}
+
+func (ic *InlineClient) queueDialogDetails(chatID int64, info *bridgev2.ChatInfo) error {
 	result := ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, &simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatResync,
-			PortalKey:    ic.portalKeyForChat(dialog.ChatID),
+			PortalKey:    ic.portalKeyForChat(chatID),
 			Timestamp:    time.Now(),
 			CreatePortal: true,
 		},
@@ -1587,7 +1602,7 @@ func (ic *InlineClient) syncDialogDetails(ctx context.Context, dialog sidecar.Di
 }
 
 func (ic *InlineClient) syncRecentHistory(ctx context.Context, dialog sidecar.DialogRecord) error {
-	if !ic.shouldProjectDialog(dialog) || !ic.needsHistoryDelivery(dialog) {
+	if !ic.shouldProjectDialog(ctx, dialog) || !ic.needsHistoryDelivery(dialog) {
 		return nil
 	}
 	frontier := ic.historyCheckpoint(dialog.ChatID)
@@ -3003,7 +3018,7 @@ func (ic *InlineClient) queueSpaceDialogResync(ctx context.Context, spaceID int6
 	}
 	ic.mu.RUnlock()
 	for _, dialog := range dialogs {
-		if !ic.shouldProjectDialog(dialog) {
+		if !ic.shouldProjectDialog(ctx, dialog) {
 			continue
 		}
 		ic.markDialogDetailsStale(dialog.ChatID)

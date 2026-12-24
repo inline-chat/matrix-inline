@@ -1,0 +1,201 @@
+package connector
+
+import (
+	"context"
+	"errors"
+
+	"maunium.net/go/mautrix/bridgev2/commands"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
+
+	"github.com/inline-chat/matrix-inline/pkg/sidecar"
+)
+
+const noReplies = "There are no replies I can open for that message."
+
+func privateManagementRoom(ce *commands.Event) bool {
+	if ce.RoomID != ce.User.ManagementRoom {
+		return false
+	}
+	members, err := ce.Bridge.Matrix.GetMembers(ce.Ctx, ce.RoomID)
+	if err != nil {
+		return false
+	}
+	bot := ce.Bridge.Bot.GetMXID()
+	for user, member := range members {
+		if member.Membership != event.MembershipJoin && member.Membership != event.MembershipInvite {
+			continue
+		}
+		if user != ce.User.MXID && user != bot {
+			return false
+		}
+	}
+	return true
+}
+
+func fnInlineOpenReplies(ce *commands.Event) {
+	if !privateManagementRoom(ce) {
+		ce.Reply("Send this in your management room with the bridge bot.")
+		return
+	}
+	const usage = "Usage: `$cmdprefix inline-open-replies <message link>`"
+	if len(ce.Args) != 1 {
+		ce.Reply(usage)
+		return
+	}
+	link, err := id.ParseMatrixURIOrMatrixToURL(ce.Args[0])
+	if err != nil || link.EventID() == "" || link.RoomID() == "" {
+		ce.Reply(usage)
+		return
+	}
+	answer, err := openReplies(ce, link)
+	if isFinalInlineError(err) {
+		ce.Reply(noReplies)
+	} else if err != nil {
+		ce.Log.Err(err).Msg("Failed to open Inline replies")
+		ce.Reply("Couldn't open the replies. Try again later.")
+	} else {
+		ce.Reply("%s", answer)
+	}
+}
+
+func openReplies(ce *commands.Event, link *id.MatrixURI) (string, error) {
+	ctx := ce.Ctx
+	row, err := ce.Bridge.DB.Message.GetPartByMXID(ctx, link.EventID())
+	if err != nil || row == nil || row.HasFakeMXID() {
+		return noReplies, err
+	}
+	login := ce.Bridge.GetCachedUserLoginByID(row.Room.Receiver)
+	if login == nil || login.UserMXID != ce.User.MXID {
+		return noReplies, nil
+	}
+	ic, ok := login.Client.(*InlineClient)
+	if !ok || !ic.IsLoggedIn() {
+		return "", errors.New("source account is not logged in to Inline")
+	}
+	portal, err := ce.Bridge.GetExistingPortalByKey(ctx, row.Room)
+	if err != nil || portal == nil || portal.MXID != link.RoomID() {
+		return noReplies, err
+	}
+	parent, messageID, err := parseMessageID(row.ID)
+	if err != nil {
+		return noReplies, nil
+	}
+	msg, err := ic.inlineMessage(ctx, parent, messageID)
+	if err != nil || msg == nil || msg.Metadata.ReplyThread == nil {
+		return noReplies, err
+	}
+	child := msg.Metadata.ReplyThread.ChatID
+	if child <= 0 || child == parent {
+		return noReplies, nil
+	}
+	exists, err := ic.hasMatrixRoom(ctx, child)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		place := chatPlace{key: row.Room, threadRoot: row.ID}
+		bridged, err := ic.bridgedReplies(ctx, place, child)
+		if err != nil {
+			return "", err
+		}
+		if len(bridged) == 0 {
+			anchor := sidecar.ReplyThreadAnchor{ChatID: child, ParentChatID: parent, ParentMessageID: messageID}
+			place, err = ic.placeReplyThread(ctx, chatPlace{key: ic.portalKeyForChat(child)}, anchor)
+			if err != nil {
+				return "", err
+			}
+		}
+		if place.threaded() {
+			_, err := ic.Sidecar.ChatParticipants(ctx, sidecar.ChatParticipantsRequest{ChatID: child})
+			return "Replies to that message belong in its thread: " + portal.MXID.EventURI(row.MXID).MatrixToURL(), err
+		}
+	}
+	if ic.dmOnly {
+		return noReplies, nil
+	}
+	return ic.openReplyRoom(ctx, child, exists)
+}
+
+func markReplyRoomOpened(meta *PortalMetadata) bool {
+	if meta.Opened {
+		return false
+	}
+	meta.Opened = true
+	return true
+}
+
+func (ic *InlineClient) openReplyRoom(ctx context.Context, child int64, exists bool) (string, error) {
+	replies, err := ic.missingReplies(ctx, child, nil, firstThreadReplies)
+	if err != nil {
+		return "", err
+	}
+	if !exists && len(replies) == 0 {
+		return noReplies, nil
+	}
+	if !exists {
+		dialog, _, err := ic.dialogState(ctx, child)
+		if err != nil {
+			return "", err
+		}
+		info, err := ic.chatInfoForChat(ctx, child, ic.dialogName(dialog))
+		if err != nil {
+			return "", err
+		}
+		if err = ic.queueDialogDetails(child, info); err != nil {
+			return "", err
+		}
+	}
+	room, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(child))
+	if err != nil {
+		return "", err
+	}
+	if room == nil || room.MXID == "" {
+		return "", errors.New("Inline reply room was not created")
+	}
+	if err = ic.updateThreadMetadata(ctx, child, markReplyRoomOpened); err != nil {
+		return "", err
+	}
+	if err = ic.UserLogin.Bridge.Bot.EnsureInvited(ctx, room.MXID, ic.UserLogin.UserMXID); err != nil {
+		return "", err
+	}
+	if err := ic.deliverReplyHistory(ctx, child, replies); err != nil {
+		return "", err
+	}
+	return "Replies to that message are in their own room: " + room.MXID.URI().MatrixToURL(), nil
+}
+
+func (ic *InlineClient) deliverReplyHistory(ctx context.Context, child int64, replies []sidecar.MessageRecord) error {
+	if len(replies) == 0 {
+		return nil
+	}
+	checkpoint, err := ic.loadHistoryCheckpoint(ctx, child)
+	if err != nil {
+		return err
+	}
+	newest := replies[len(replies)-1].MessageID
+	if checkpoint == 0 {
+		for _, reply := range replies {
+			if err := eventHandlingResultError("reply", ic.queueInlineMessage(ctx, reply)); err != nil {
+				return err
+			}
+		}
+		if err := ic.persistHistoryCheckpoint(ctx, child, newest); err != nil {
+			return err
+		}
+		ic.rememberHistoryDelivered(child, newest)
+		return nil
+	}
+	dialog := sidecar.DialogRecord{ChatID: child, LastMessageID: &newest}
+	for ic.needsHistoryDelivery(dialog) {
+		if err := ic.syncRecentHistory(ctx, dialog); err != nil {
+			return err
+		}
+		next := ic.historyCheckpoint(child)
+		if next <= checkpoint {
+			return errors.New("Inline reply history checkpoint did not advance")
+		}
+		checkpoint = next
+	}
+	return nil
+}

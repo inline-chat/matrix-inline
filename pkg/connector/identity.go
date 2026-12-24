@@ -169,7 +169,7 @@ func (ic *InlineClient) accessibleMappedParent(ctx context.Context, chatID int64
 		return nil, nil
 	}
 	dialog, known := ic.cachedDialog(chatID)
-	if !known || !ic.shouldProjectDialog(dialog) {
+	if !known || !ic.shouldProjectDialog(ctx, dialog) {
 		return nil, nil
 	}
 	parent, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(chatID))
