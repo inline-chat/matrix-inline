@@ -621,6 +621,8 @@ func TestRateLimitRetryDelayUsesTypedHint(t *testing.T) {
 }
 
 func TestMatrixChatManagementCallsSidecar(t *testing.T) {
+	dialog := sidecar.DialogRecord{ChatID: 7, Emoji: stringPtr("🚀")}
+	var updated sidecar.UpdateChatInfoRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/rpc/marked-unread":
@@ -639,13 +641,20 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 			if request.ChatID != 7 || request.Mode == nil || *request.Mode != sidecar.DialogNotificationNone {
 				t.Fatalf("notification request = %#v, want chat 7 none", request)
 			}
-		case "/rpc/chat/info":
-			var request sidecar.UpdateChatInfoRequest
+		case "/rpc/state/chat":
+			var request sidecar.ChatStateRequest
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				t.Fatalf("decode update chat request: %v", err)
+				t.Errorf("decode chat state request: %v", err)
 			}
-			if request.ChatID != 7 || request.Title == nil || *request.Title != "Renamed" {
-				t.Fatalf("update chat request = %#v, want chat 7 Renamed", request)
+			if request.ChatID != 7 {
+				http.Error(w, "unknown chat", http.StatusNotFound)
+				return
+			}
+			writeConnectorSidecarResult(t, w, "chat_state", sidecar.ChatStateSnapshot{ChatID: 7, Dialog: &dialog})
+			return
+		case "/rpc/chat/info":
+			if err := json.NewDecoder(r.Body).Decode(&updated); err != nil {
+				t.Errorf("decode update chat request: %v", err)
 			}
 		case "/rpc/chat/participants/add":
 			var request sidecar.AddChatParticipantRequest
@@ -696,17 +705,45 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("HandleMute() error = %v", err)
 	}
-	changed, err := ic.HandleMatrixRoomName(context.Background(), &bridgev2.MatrixRoomName{
-		MatrixEventBase: bridgev2.MatrixEventBase[*event.RoomNameEventContent]{
-			Portal:  portal,
-			Content: &event.RoomNameEventContent{Name: " Renamed "},
-		},
-	})
-	if err != nil || !changed {
-		t.Fatalf("HandleMatrixRoomName() = %v, %v; want true, nil", changed, err)
-	}
-	if portal.Name != "Renamed" || !portal.NameSet {
-		t.Fatalf("portal name state = %q/%v, want Renamed/true", portal.Name, portal.NameSet)
+	for _, test := range []struct {
+		name, chatID, input, wantName, wantErr string
+		cached                                 bool
+	}{
+		{"uncached", "7", "🚀 Renamed", "🚀 Renamed", "", false},
+		{"lookup failure", "8", "🚀 Renamed", "", "fetch Inline chat 8 state", false},
+		{"cached", "7", " 🚀 Renamed ", "🚀 Renamed", "", true},
+		{"no prefix", "7", " Renamed ", "Renamed", "", true},
+		{"no space", "7", "🚀Renamed", "🚀Renamed", "", true},
+		{"emoji only", "7", "🚀", "", "cannot be empty", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := &InlineClient{Sidecar: ic.Sidecar}
+			if test.cached {
+				client.rememberDialog(dialog)
+			}
+			updated = sidecar.UpdateChatInfoRequest{}
+			room := testPortal(test.chatID)
+			changed, err := client.HandleMatrixRoomName(context.Background(), &bridgev2.MatrixRoomName{
+				MatrixEventBase: bridgev2.MatrixEventBase[*event.RoomNameEventContent]{
+					Portal:  room,
+					Content: &event.RoomNameEventContent{Name: test.input},
+				},
+			})
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) || changed || updated.Title != nil || room.NameSet {
+					t.Fatalf("rename = %v, %v, title %v; want %q without update", changed, err, updated.Title, test.wantErr)
+				}
+				return
+			}
+			if err != nil || !changed || room.Name != test.wantName || !room.NameSet {
+				t.Fatalf("rename = %v, %v, name %q/%v; want %q set", changed, err, room.Name, room.NameSet, test.wantName)
+			}
+			synced := dialog
+			synced.Title = updated.Title
+			if updated.ChatID != 7 || optionalStringValue(updated.Title) != "Renamed" || client.names.chatName(synced) != "🚀 Renamed" {
+				t.Errorf("updated chat %d title %q, want chat 7 Renamed syncing as 🚀 Renamed", updated.ChatID, optionalStringValue(updated.Title))
+			}
+		})
 	}
 
 	ghost := &bridgev2.Ghost{Ghost: &database.Ghost{ID: makeUserID("42")}}
@@ -955,6 +992,14 @@ func TestHiddenDialogsAreExcludedByDefault(t *testing.T) {
 	client.hiddenDialogsOverride = hiddenDialogsInclude
 	if !client.shouldProjectDialog(dialog) {
 		t.Fatal("include override did not project a hidden dialog")
+	}
+}
+
+func TestDialogEmojiChangeTriggersResyncComparison(t *testing.T) {
+	left := sidecar.DialogRecord{ChatID: 7, Emoji: stringPtr("🚀")}
+	right := sidecar.DialogRecord{ChatID: 7, Emoji: stringPtr("🎯")}
+	if sameDialogRecord(left, right) {
+		t.Fatal("dialog emoji change was treated as unchanged")
 	}
 }
 
@@ -1503,39 +1548,4 @@ func mustConnectorJSON(t *testing.T, value any) json.RawMessage {
 
 func stringPtr(value string) *string {
 	return &value
-}
-
-func TestMatrixRoomNameKeepsChatEmojiOutOfTitle(t *testing.T) {
-	var request sidecar.UpdateChatInfoRequest
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-			t.Errorf("decode update chat request: %v", err)
-		}
-		writeConnectorSidecarResult(t, w, "empty", struct{}{})
-	}))
-	defer server.Close()
-
-	ic := &InlineClient{Sidecar: sidecar.NewClient(server.URL)}
-	title, emoji := "Launch", "🚀"
-	dialog := sidecar.DialogRecord{ChatID: 7, Title: &title, Emoji: &emoji}
-	ic.rememberDialog(dialog)
-	portal := testPortal("7")
-	portal.Name = ic.names.chatName(dialog)
-	const renamed = "🚀 Launch v2"
-	changed, err := ic.HandleMatrixRoomName(context.Background(), &bridgev2.MatrixRoomName{
-		MatrixEventBase: bridgev2.MatrixEventBase[*event.RoomNameEventContent]{
-			Portal:  portal,
-			Content: &event.RoomNameEventContent{Name: renamed},
-		},
-	})
-	if err != nil || !changed {
-		t.Fatalf("HandleMatrixRoomName() = %v, %v; want true, nil", changed, err)
-	}
-	if got := optionalStringValue(request.Title); got != "Launch v2" {
-		t.Errorf("Inline title = %q, want Launch v2", got)
-	}
-	dialog.Title = request.Title
-	if got := ic.names.chatName(dialog); got != renamed || portal.Name != renamed {
-		t.Errorf("synced name = %q, portal name = %q, want %q", got, portal.Name, renamed)
-	}
 }

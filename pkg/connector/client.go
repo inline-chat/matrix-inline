@@ -892,18 +892,17 @@ func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.
 		return false, bridgev2.ErrRoomMetadataNotSupported
 	}
 	name := strings.TrimSpace(msg.Content.Name)
-	if name == "" {
-		return false, fmt.Errorf("Inline thread names cannot be empty")
-	}
 	chatID, err := chatIDFromPortal(msg.Portal)
 	if err != nil {
 		return false, err
 	}
-	title := name
-	if dialog, ok := ic.cachedDialog(chatID); ok {
-		if emoji := optionalStringValue(dialog.Emoji); emoji != "" {
-			title = strings.TrimSpace(strings.TrimPrefix(name, emoji+" "))
-		}
+	dialog, _, err := ic.dialogState(ctx, chatID)
+	if err != nil {
+		return false, err
+	}
+	title := strings.TrimSpace(strings.TrimPrefix(name, optionalStringValue(dialog.Emoji)))
+	if title == "" {
+		return false, fmt.Errorf("Inline thread names cannot be empty")
 	}
 	if err := ic.Sidecar.UpdateChatInfo(ctx, sidecar.UpdateChatInfoRequest{
 		ChatID: chatID,
@@ -3115,6 +3114,7 @@ func sameDialogRecord(left, right sidecar.DialogRecord) bool {
 	return sameDialogStructure(left, right) && left.ChatID == right.ChatID &&
 		int64PtrEqual(left.PeerUserID, right.PeerUserID) &&
 		stringPtrEqual(left.Title, right.Title) &&
+		stringPtrEqual(left.Emoji, right.Emoji) &&
 		int64PtrEqual(left.LastMessageID, right.LastMessageID) &&
 		int64PtrEqual(left.SyncedThroughMessageID, right.SyncedThroughMessageID) &&
 		boolPtrEqual(left.ChatListHidden, right.ChatListHidden) &&
