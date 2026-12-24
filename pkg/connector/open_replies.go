@@ -159,13 +159,13 @@ func (ic *InlineClient) openReplyRoom(ctx context.Context, child int64, exists b
 	if err = ic.UserLogin.Bridge.Bot.EnsureInvited(ctx, room.MXID, ic.UserLogin.UserMXID); err != nil {
 		return "", err
 	}
-	if err := ic.deliverReplyHistory(ctx, child, replies); err != nil {
+	if err := ic.deliverReplyHistory(ctx, child, replies, exists); err != nil {
 		return "", err
 	}
 	return "Replies to that message are in their own room: " + room.MXID.URI().MatrixToURL(), nil
 }
 
-func (ic *InlineClient) deliverReplyHistory(ctx context.Context, child int64, replies []sidecar.MessageRecord) error {
+func (ic *InlineClient) deliverReplyHistory(ctx context.Context, child int64, replies []sidecar.MessageRecord, exists bool) error {
 	if len(replies) == 0 {
 		return nil
 	}
@@ -179,6 +179,9 @@ func (ic *InlineClient) deliverReplyHistory(ctx context.Context, child int64, re
 			if err := eventHandlingResultError("reply", ic.queueInlineMessage(ctx, reply)); err != nil {
 				return err
 			}
+		}
+		if exists {
+			return nil
 		}
 		if err := ic.persistHistoryCheckpoint(ctx, child, newest); err != nil {
 			return err

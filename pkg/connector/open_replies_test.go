@@ -154,6 +154,33 @@ func TestOpenRepliesOnlySelectedChat(t *testing.T) {
 	}
 }
 
+func TestOpenRepliesExistingRoomWithoutCheckpoint(t *testing.T) {
+	b := nestedReplies(t)
+	key := b.portalKeyForChat(80)
+	const room = "!replies:example.org"
+	mustNoError(t)(b.UserLogin.Bridge.DB.Portal.Insert(t.Context(), &database.Portal{
+		PortalKey: key, MXID: room, Metadata: &PortalMetadata{},
+	}))
+	for n := int64(2); n <= 45; n++ {
+		b.inline.messages[80] = append(b.inline.messages[80], textMessage(80, n, 2200+n))
+	}
+
+	got := b.openReplies(managementRoom, "$sent1")
+	if len(got) != 21 {
+		t.Fatalf("want 20 replies and a notice, got %d events", len(got))
+	}
+	for i, reply := range got[:20] {
+		if reply.room != room || reply.message.Body != fmt.Sprintf("80/%d", i+26) {
+			t.Fatalf("reply %d: %+v", i, reply)
+		}
+	}
+	saved, err := b.UserLogin.Bridge.DB.Portal.GetByKey(t.Context(), key)
+	mustNoError(t)(err)
+	if checkpoint := saved.Metadata.(*PortalMetadata).HistoryCheckpoint; checkpoint != 0 {
+		t.Fatalf("saved checkpoint %d after delivering only the latest 20 replies", checkpoint)
+	}
+}
+
 func TestOpenRepliesAfterRestart(t *testing.T) {
 	b := nestedReplies(t)
 	first := b.openReplies(managementRoom, "$sent1")

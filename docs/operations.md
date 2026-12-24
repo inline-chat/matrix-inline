@@ -147,8 +147,10 @@ first open fetches up to 20 of the latest replies; with backfill enabled, a new
 room may get more. Older replies that aren't fetched stay only in Inline, and
 reading a newer reply in Matrix marks them read there too. The room keeps
 getting new replies under `exclude`, even after a restart or a new login. Send
-the command again to get replies missed while the bridge was offline. With
-`dm_only`, it opens no rooms. It never creates a thread in Inline.
+the command again to get replies missed while the bridge was offline. If the
+room's history never finished loading, rerunning the command fetches only the
+latest 20 replies. With `dm_only`, it opens no rooms. It never creates a thread
+in Inline.
 
 ### DMs only, muted channels, archive tags and names
 
