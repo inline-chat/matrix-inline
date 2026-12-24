@@ -227,9 +227,12 @@ read mutation. Unverifiable timelines withhold receipts rather than guessing.
 Automatic source-driven marked-unread and mute writes are not performed:
 they can overwrite later Matrix user choices. The one exception is a new room,
 which starts muted if the chat is muted in Inline, or if it's a workspace
-channel and `mute_channels_by_default` is on. That mute is never reapplied, and
-it isn't echoed back to Inline. Once the user unmutes the room, later mutes are
-theirs and do reach Inline.
+channel and `mute_channels_by_default` is on. A thread with no setting of its
+own follows the nearest one above it that the bridge can find through saved
+links. That mute is never reapplied, and it isn't echoed back to Inline.
+Unmuting the room clears only that chat's own setting in Inline, so Inline's
+apps still follow a mute above it. Once the user unmutes the room, later mutes
+are theirs and do reach Inline.
 
 A pinned Inline chat is a Favourite in Matrix, and Low priority in Matrix
 archives the chat in Inline. Chats archived in Inline go to Low priority only

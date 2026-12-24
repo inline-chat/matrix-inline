@@ -81,11 +81,14 @@ type fakeInline struct {
 	anchors  map[int64]sidecar.ReplyThreadAnchor
 	deleted  map[int64]bool
 	// sendState answers sends. Completed sends get the next message ID.
-	sendState sidecar.TransactionState
-	calls     []string
-	sends     []sidecar.SendTextRequest
-	reads     []sidecar.ReadRequest
-	creates   int
+	sendState     sidecar.TransactionState
+	calls         []string
+	sends         []sidecar.SendTextRequest
+	reads         []sidecar.ReadRequest
+	creates       int
+	failChat      int64
+	participants  bool
+	notifications []sidecar.UpdateDialogNotificationsRequest
 }
 
 func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -101,6 +104,11 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/rpc/state/chat":
 		var request sidecar.ChatStateRequest
 		decode(&request)
+		if request.ChatID == f.failChat {
+			f.failChat = 0
+			writeConnectorSidecarError(f.t, w, "Unavailable", "chat state unavailable")
+			return
+		}
 		state := sidecar.ChatStateSnapshot{ChatID: request.ChatID, Deleted: f.deleted[request.ChatID]}
 		if dialog, ok := f.dialogs[request.ChatID]; ok {
 			state.Dialog = &dialog
@@ -138,6 +146,17 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			mutation.MessageID = &messageID
 		}
 		writeConnectorSidecarResult(f.t, w, "message", mutation)
+	case "/rpc/chat/participants":
+		if !f.participants {
+			writeConnectorSidecarError(f.t, w, "Unsupported", "participants unavailable")
+			return
+		}
+		writeConnectorSidecarResult(f.t, w, "chat_participants", sidecar.ChatParticipantsPage{})
+	case "/rpc/dialog/notifications":
+		var request sidecar.UpdateDialogNotificationsRequest
+		decode(&request)
+		f.notifications = append(f.notifications, request)
+		writeConnectorSidecarResult(f.t, w, "empty", nil)
 	case "/rpc/read":
 		var request sidecar.ReadRequest
 		decode(&request)
@@ -691,5 +710,163 @@ func TestBackfillBringsThreadsAlong(t *testing.T) {
 		if message.ThreadRoot == nil || *message.ThreadRoot != makeMessageID(7, 11) {
 			t.Fatalf("reply %s has thread root %v", message.ID, message.ThreadRoot)
 		}
+	}
+}
+
+func TestThreadRoomInheritsTheParentsMute(t *testing.T) {
+	none, all, mentions := "none", "all", "mentions"
+	child := sidecar.DialogRecord{ChatID: 70, StructureKnown: true, ParentChatID: int64Ptr(7)}
+	muted := child
+	muted.NotificationMode = &none
+	loud := child
+	loud.NotificationMode = &all
+	channel := loud
+	channel.SpaceID = int64Ptr(3)
+	nested := child
+	nested.ParentChatID = int64Ptr(60)
+	for _, tc := range []struct {
+		name   string
+		dialog sidecar.DialogRecord
+		parent sidecar.DialogRecord
+		want   bool
+	}{
+		// The fixture caches chat 7 without a setting, behind the adapter.
+		{"muted parent, subthread", child, sidecar.DialogRecord{NotificationMode: &none}, true},
+		{"stored all, cached without setting", child, sidecar.DialogRecord{NotificationMode: &none}, false},
+		{"stored all, cached none", muted, sidecar.DialogRecord{NotificationMode: &none}, false},
+		{"stored grandparent", nested, sidecar.DialogRecord{ParentChatID: int64Ptr(8)}, true},
+		{"nearer mentions", nested, sidecar.DialogRecord{ParentChatID: int64Ptr(8), NotificationMode: &mentions}, false},
+		{"unopened parent", nested, sidecar.DialogRecord{}, false},
+		{"saved subthread", nested, sidecar.DialogRecord{}, true},
+		{"only ID", sidecar.DialogRecord{ChatID: 70}, sidecar.DialogRecord{NotificationMode: &none}, true},
+		{"cycle", nested, sidecar.DialogRecord{ParentChatID: int64Ptr(70)}, false},
+		{"only ID, channel default", sidecar.DialogRecord{ChatID: 70}, sidecar.DialogRecord{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			b := newThreadBridge(t)
+			b.inline.dialogs[8] = sidecar.DialogRecord{ChatID: 8, StructureKnown: true, NotificationMode: &none}
+			parent := tc.parent
+			parent.ChatID, parent.StructureKnown = 7, true
+			if tc.dialog.ParentChatID != nil {
+				parent.ChatID = *tc.dialog.ParentChatID
+			}
+			switch tc.name {
+			case "unopened parent":
+				b.inline.anchors[60] = sidecar.ReplyThreadAnchor{ChatID: 60, ParentChatID: 8, ParentMessageID: 9}
+			case "saved subthread":
+				portal, err := b.UserLogin.Bridge.GetPortalByKey(ctx, b.portalKeyForChat(60))
+				mustNoError(t)(err)
+				b.updateChildContext(ctx, portal, sidecar.DialogRecord{ChatID: 60, StructureKnown: true, ParentChatID: int64Ptr(8)})
+				mustNoError(t)(portal.Save(ctx))
+			default:
+				b.inline.dialogs[parent.ChatID] = parent
+			}
+			b.rememberDialog(tc.dialog)
+			if tc.name == "cycle" {
+				b.inline.dialogs[70] = tc.dialog
+			} else if tc.name == "stored all, cached without setting" || tc.name == "stored all, cached none" {
+				b.inline.dialogs[70] = loud
+			}
+			if !tc.dialog.StructureKnown {
+				b.inline.dialogs[70] = child
+				if tc.name == "only ID, channel default" {
+					b.muteChannelsByDefault = true
+					b.inline.dialogs[70] = channel
+				}
+			}
+			info, err := b.guardedChatInfo(b.chatInfoForDialog(ctx, tc.dialog, nil))(ctx, optionsTestPortal("70", ""))
+			mustNoError(t)(err)
+			if got := info.UserLocal != nil && info.UserLocal.MutedUntil != nil; got != tc.want {
+				t.Errorf("starts muted = %v, want %v", got, tc.want)
+			}
+			for _, path := range b.inline.takeCalls() {
+				if path != "/rpc/state/chat" {
+					t.Errorf("unexpected call %s", path)
+				}
+			}
+		})
+	}
+}
+
+func TestThreadMutePerLogin(t *testing.T) {
+	ctx, must := t.Context(), mustNoError(t)
+	b := newThreadBridge(t)
+	br := b.UserLogin.Bridge
+	must(br.DB.UserLogin.Insert(ctx, &database.UserLogin{ID: "43", UserMXID: b.UserLogin.UserMXID, Metadata: &UserLoginMetadata{}}))
+	login, err := br.GetExistingUserLoginByID(ctx, "43")
+	must(err)
+	t.Cleanup(login.BridgeState.Destroy)
+	inline := &fakeInline{t: t, dialogs: map[int64]sidecar.DialogRecord{7: {ChatID: 7, NotificationMode: stringPtr("all")}}}
+	server := httptest.NewServer(inline)
+	t.Cleanup(server.Close)
+	other := &InlineClient{UserLogin: login, AccountID: "43", Sidecar: sidecar.NewClient(server.URL)}
+
+	b.inline.dialogs[7] = sidecar.DialogRecord{ChatID: 7, NotificationMode: stringPtr("none")}
+	child := sidecar.DialogRecord{ChatID: 70, StructureKnown: true, ParentChatID: int64Ptr(60)}
+	for _, ic := range []*InlineClient{b.InlineClient, other} {
+		must(br.DB.Portal.Insert(ctx, &database.Portal{PortalKey: ic.portalKeyForChat(60), Metadata: &PortalMetadata{InlineParentChatID: int64Ptr(7)}}))
+		ic.rememberDialog(child)
+		info, err := ic.chatInfoForPortal(ctx, optionsTestPortal("70", ""), ic.chatInfoForDialog(ctx, child, nil))
+		must(err)
+		if muted := info.UserLocal != nil && info.UserLocal.MutedUntil != nil; muted != (ic == b.InlineClient) {
+			t.Errorf("login %s starts muted = %v", ic.AccountID, muted)
+		}
+	}
+}
+
+func TestThreadMuteReadFailure(t *testing.T) {
+	for _, path := range []string{"guarded", "GetChatInfo", "cached fallback"} {
+		t.Run(path, func(t *testing.T) {
+			b := newThreadBridge(t)
+			child := sidecar.DialogRecord{ChatID: 70, StructureKnown: true, ParentChatID: int64Ptr(7)}
+			b.rememberDialog(child)
+			b.inline.dialogs[7] = sidecar.DialogRecord{ChatID: 7, StructureKnown: true, NotificationMode: stringPtr("none")}
+			b.inline.failChat = 7
+			b.inline.participants = path == "GetChatInfo"
+			get := b.GetChatInfo
+			if path == "guarded" {
+				get = b.guardedChatInfo(b.chatInfoForDialog(t.Context(), child, nil))
+			}
+			portal := optionsTestPortal("70", "")
+			if info, err := get(t.Context(), portal); err == nil || info != nil {
+				t.Fatalf("failed parent read returned info=%v, err=%v", info, err)
+			}
+			info, err := get(t.Context(), portal)
+			mustNoError(t)(err)
+			if info.UserLocal == nil || info.UserLocal.MutedUntil == nil {
+				t.Fatal("retry lost the inherited mute")
+			}
+		})
+	}
+}
+
+func TestInheritedMuteIsNotReappliedOnResync(t *testing.T) {
+	ic := newThreadBridge(t)
+	ic.inline.dialogs[7] = sidecar.DialogRecord{ChatID: 7, StructureKnown: true, NotificationMode: stringPtr("none")}
+	child := sidecar.DialogRecord{ChatID: 8, StructureKnown: true, ParentChatID: int64Ptr(7)}
+	ic.rememberDialog(child)
+	portal := optionsTestPortal("8", "")
+	roomInfo := func() *bridgev2.ChatInfo {
+		info, err := ic.chatInfoForPortal(t.Context(), portal, ic.chatInfoForDialog(t.Context(), child, nil))
+		mustNoError(t)(err)
+		return info
+	}
+	if created := roomInfo(); created.UserLocal == nil || created.UserLocal.MutedUntil == nil {
+		t.Fatal("room did not inherit the mute")
+	}
+	portal.MXID = "!room:example.org"
+	mustNoError(t)(ic.HandleMute(t.Context(), &bridgev2.MatrixMute{MatrixEventBase: bridgev2.MatrixEventBase[*event.BeeperMuteEventContent]{
+		Portal: portal, Content: &event.BeeperMuteEventContent{MutedUntil: -1},
+	}}))
+	if got := ic.inline.notifications; len(got) != 0 {
+		t.Fatalf("creation echo reached Inline: %v", got)
+	}
+	ic.inline.takeCalls()
+	if synced := roomInfo(); synced.UserLocal != nil && synced.UserLocal.MutedUntil != nil {
+		t.Fatal("resync muted the room again")
+	}
+	if calls := ic.inline.takeCalls(); len(calls) != 0 {
+		t.Errorf("resync looked up ancestors: %v", calls)
 	}
 }

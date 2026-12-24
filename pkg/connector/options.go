@@ -2,6 +2,7 @@ package connector
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"strings"
@@ -169,26 +170,29 @@ func connectorForLogin(login *bridgev2.UserLogin) *InlineConnector {
 	return nil
 }
 
-// A new room starts muted when Inline already mutes the chat, or when it is a
-// workspace channel and mute_channels_by_default is on. Only room creation
-// applies it (see chatInfoForPortal), so a later unmute in Matrix stays.
+// mutedAtCreation checks the DM's own setting and the operator's channel
+// default. For non-DMs, inheritedMute reads the chat's own setting from
+// the stored record before checking its parents.
 func (ic *InlineClient) mutedAtCreation(dialog sidecar.DialogRecord) bool {
-	if dialog.NotificationMode != nil && *dialog.NotificationMode == string(sidecar.DialogNotificationNone) {
-		return true
+	if isDMDialog(dialog) {
+		return dialog.NotificationMode != nil && *dialog.NotificationMode == string(sidecar.DialogNotificationNone)
 	}
-	return ic.muteChannelsByDefault && !isDMDialog(dialog) && dialog.SpaceID != nil
+	return ic.muteChannelsByDefault && dialog.SpaceID != nil
 }
 
 // The creation mute comes back from Matrix as a mute event. Recording it lets
 // HandleMute skip that echo instead of muting the chat in Inline too.
 const seededMuteEchoWindow = 10 * time.Minute
 
-func (ic *InlineClient) chatInfoForPortal(portal *bridgev2.Portal, info *bridgev2.ChatInfo) *bridgev2.ChatInfo {
+func (ic *InlineClient) chatInfoForPortal(ctx context.Context, portal *bridgev2.Portal, info *bridgev2.ChatInfo) (*bridgev2.ChatInfo, error) {
 	info = preserveExistingRoomClassification(portal, info)
-	if info == nil || info.UserLocal == nil || portal == nil {
-		return info
+	if info == nil || portal == nil {
+		return info, nil
 	}
 	if portal.MXID != "" {
+		if info.UserLocal == nil {
+			return info, nil
+		}
 		// The mute is a creation default (mute_channels_by_default must not
 		// repeat). The tag follows Inline on resync when the operator turned
 		// off tag_only_on_create.
@@ -197,20 +201,75 @@ func (ic *InlineClient) chatInfoForPortal(portal *bridgev2.Portal, info *bridgev
 		if info.UserLocal.Tag != nil {
 			copy.UserLocal = &bridgev2.UserLocalPortalInfo{Tag: info.UserLocal.Tag}
 		}
-		return &copy
+		return &copy, nil
 	}
-	if info.UserLocal.MutedUntil == nil {
-		return info
+	chatID, err := chatIDFromPortal(portal)
+	if err != nil {
+		return info, nil
 	}
-	if chatID, err := chatIDFromPortal(portal); err == nil {
-		ic.mu.Lock()
-		if ic.seededMutes == nil {
-			ic.seededMutes = make(map[int64]time.Time)
+	if info.UserLocal == nil || info.UserLocal.MutedUntil == nil {
+		muted, err := ic.inheritedMute(ctx, chatID)
+		if err != nil {
+			return nil, err
 		}
-		ic.seededMutes[chatID] = time.Now()
-		ic.mu.Unlock()
+		if !muted {
+			return info, nil
+		}
+		copy := *info
+		copy.UserLocal = mutedForeverInfo()
+		if info.UserLocal != nil {
+			copy.UserLocal.Tag = info.UserLocal.Tag
+		}
+		info = &copy
 	}
-	return info
+	ic.mu.Lock()
+	if ic.seededMutes == nil {
+		ic.seededMutes = make(map[int64]time.Time)
+	}
+	ic.seededMutes[chatID] = time.Now()
+	ic.mu.Unlock()
+	return info, nil
+}
+
+// Follow saved links only. The depth limit also bounds malformed cycles.
+func (ic *InlineClient) inheritedMute(ctx context.Context, chatID int64) (bool, error) {
+	dialog, ok := ic.cachedDialog(chatID)
+	if isDMDialog(dialog) {
+		return ic.mutedAtCreation(dialog), nil
+	}
+	for depth := 0; depth < 16; depth++ {
+		// Use the cached child only if the adapter has no record of it.
+		stored, known, err := ic.storedDialog(ctx, chatID)
+		if err != nil {
+			return false, err
+		}
+		if known || !ok || depth > 0 {
+			dialog = stored
+		}
+		if depth == 0 && ic.mutedAtCreation(dialog) {
+			return true, nil
+		}
+		if dialog.NotificationMode != nil {
+			return *dialog.NotificationMode == string(sidecar.DialogNotificationNone), nil
+		}
+		if dialog.ParentChatID != nil {
+			chatID = *dialog.ParentChatID
+			continue
+		}
+		if dialog.StructureKnown || !ic.bridgeReady() {
+			break
+		}
+		portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(chatID))
+		if err != nil || portal == nil {
+			return false, err
+		}
+		meta, _ := portal.Metadata.(*PortalMetadata)
+		if meta == nil || meta.InlineParentChatID == nil {
+			break
+		}
+		chatID = *meta.InlineParentChatID
+	}
+	return false, nil
 }
 
 func (ic *InlineClient) takeSeededMute(chatID int64) bool {
