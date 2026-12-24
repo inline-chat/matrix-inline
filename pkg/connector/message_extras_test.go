@@ -91,11 +91,17 @@ func TestBotButtonsAreListed(t *testing.T) {
 	}
 
 	for _, kind := range []event.MessageType{event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile} {
-		content := &event.MessageEventContent{MsgType: kind, URL: "mxc://test/file", Body: "file.bin", FileName: "file.bin"}
-		converted := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: content}}}
-		appendInlineActionsNotice(converted, "42", 7, 11, []sidecar.MessageActionRecord{{Kind: "callback", Label: "Yes, proceed"}, {Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")}})
-		if content.Body != "file.bin\n\n"+heading+"\ninline-press 42/7/11 Yes, proceed\nDocs (https://example.org/)" || !strings.HasPrefix(content.FormattedBody, `file.bin<br><br><em>`+heading+`<br>inline-press 42/7/11 Yes, proceed<br><a href="https://example.org/">Docs</a>`) {
-			t.Errorf("%s: %+v", kind, content)
+		for _, tc := range []struct{ body, plain, rich string }{
+			{"file.bin", "", ""},
+			{"Caption", "Caption\n\n", "Caption<br><br>"},
+		} {
+			content := &event.MessageEventContent{MsgType: kind, URL: "mxc://test/file", Body: tc.body, FileName: "file.bin"}
+			converted := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: content}}}
+			appendInlineActionsNotice(converted, "42", 7, 11, data.Metadata.Actions[:2])
+			if content.FileName != "file.bin" || content.Body != tc.plain+heading+"\ninline-press 42/7/11 Yes, proceed\nDocs (https://example.org/)" ||
+				content.Format != event.FormatHTML || content.FormattedBody != tc.rich+`<em>`+heading+`<br>inline-press 42/7/11 Yes, proceed<br><a href="https://example.org/">Docs</a></em>` {
+				t.Errorf("%s %q: %+v", kind, tc.body, content)
+			}
 		}
 	}
 

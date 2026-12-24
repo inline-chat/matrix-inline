@@ -1049,12 +1049,17 @@ async fn press_button(
         .into_iter()
         .find(|m| m.id == message_id)
         .ok_or_else(|| BackendError::new(Category::NotFound, "message not found"))?;
+    let label = request
+        .label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut matches = message
         .actions
         .into_iter()
         .flat_map(|a| a.rows)
         .flat_map(|r| r.actions)
-        .filter(|b| b.text.trim() == request.label);
+        .filter(|b| b.text.split_whitespace().collect::<Vec<_>>().join(" ") == label);
     let button = match (matches.next(), matches.next()) {
         (Some(b), None) if matches!(b.action, Some(proto::message_action::Action::Callback(_))) => {
             b
@@ -1649,14 +1654,15 @@ mod tests {
                                         action: Some(Action::CopyText(Default::default())),
                                         ..callback("copy-only", "Copy")
                                     },
-                                    callback("first", "Repeat"),
+                                    callback("first", "Repeat now"),
                                 ],
                             },
                             proto::MessageActionRow {
                                 actions: vec![
-                                    callback("second", "Repeat"),
+                                    callback("second", "Repeat\t now"),
                                     callback("mixed", "Mixed"),
-                                    callback("Approve", "  Approve now ✅  "),
+                                    callback("preview", "  Approve\npreview only  "),
+                                    callback("approve", "Approve"),
                                 ],
                             },
                         ];
@@ -1671,18 +1677,19 @@ mod tests {
                     }
                     Input::InvokeMessageAction(press) => {
                         assert_eq!(method, proto::Method::InvokeMessageAction);
+                        let index = invokes.fetch_add(1, AtomicOrdering::SeqCst);
                         assert_eq!(
                             press,
                             proto::InvokeMessageActionInput {
                                 peer_id,
                                 message_id: 11,
-                                action_id: "Approve".into(),
+                                action_id: if index == 1 { "approve" } else { "preview" }.into(),
                                 ..Default::default()
                             }
                         );
-                        match invokes.fetch_add(1, AtomicOrdering::SeqCst) {
-                            0 => Ok(Output::InvokeMessageAction(Default::default())),
-                            1 => Err(BackendError::new(Category::Internal, "denied")
+                        match index {
+                            0 | 1 => Ok(Output::InvokeMessageAction(Default::default())),
+                            2 => Err(BackendError::new(Category::Internal, "denied")
                                 .with_server_message("You don't have access to this agent action")),
                             _ => Err(BackendError::new(Category::Internal, "server failed")),
                         }
@@ -1703,11 +1710,11 @@ mod tests {
             )
         };
         assert!(
-            matches!(request(12, "Approve now ✅").await, Err(ClientRequestError::Backend(e)) if e.category == Category::Network)
+            matches!(request(12, "Approve preview only").await, Err(ClientRequestError::Backend(e)) if e.category == Category::Network)
         );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
         let press = |label: &str| request(11, label);
-        for label in ["Copy", "Repeat", "Mixed", "approve now ✅"] {
+        for label in ["Copy", "Repeat now", "Mixed", "approve preview only"] {
             assert!(
                 matches!(press(label).await, Err(ClientRequestError::Backend(e)) if e.category == Category::InvalidInput)
             );
@@ -1717,14 +1724,20 @@ mod tests {
             serde_json::json!({"requires_confirmation": true})
         );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
-        assert!(!press("Approve now ✅").await.unwrap().requires_confirmation);
+        assert!(
+            !press("Approve preview only")
+                .await
+                .unwrap()
+                .requires_confirmation
+        );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        assert!(!press("Approve").await.unwrap().requires_confirmation);
         for category in [Category::PermissionDenied, Category::CommitOutcomeUnknown] {
             assert!(
-                matches!(press("Approve now ✅").await,Err(ClientRequestError::Backend(e)) if e.category==category)
+                matches!(press("Approve  preview\tonly").await,Err(ClientRequestError::Backend(e)) if e.category==category)
             );
         }
-        assert_eq!(calls.load(AtomicOrdering::SeqCst), 3);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 4);
         client.shutdown().await.unwrap();
     }
 

@@ -98,10 +98,24 @@ func TestPressCommand(t *testing.T) {
 		lines := strings.Split(listed.Parts[0].Content.Body, "\n")
 		return lines[len(lines)-1]
 	}
-	run(line(70, 71, "Approve"), "Pressed “Approve”.")
-	expect(70, 71, "Approve")
+	data := textMessage(70, 71, 100)
+	data.Metadata.Actions = []sidecar.MessageActionRecord{
+		{Kind: "callback", Label: "Approve\npreview only"},
+		{Kind: "callback", Label: "Approve"},
+	}
+	listed, err := convertInlineMessage(t.Context(), b.room, bot, data)
+	mustNoError(t)(err)
+	lines := strings.Split(listed.Parts[0].Content.Body, "\n")
+	for i, label := range []string{"Approve preview only", "Approve"} {
+		cmd := lines[len(lines)-2+i]
+		if cmd != "inline-press 42/70/71 "+label {
+			t.Fatalf("unexpected commands: %q", lines)
+		}
+		run(cmd, "Pressed “"+label+"”.")
+		expect(70, 71, label)
+	}
 	for _, tc := range []struct{ label, notice string }{
-		{"Yes,  proceed ✅", "Pressed “Yes,  proceed ✅”."},
+		{"Yes, proceed ✅", "Pressed “Yes, proceed ✅”."},
 		{"Delete", "“Delete” asks for confirmation. Press it in Inline."},
 		{"Network", "Couldn't reach Inline. Try again."},
 		{"CommitOutcomeUnknown", "Inline didn't confirm this press. Check Inline before pressing it again."},
@@ -117,20 +131,25 @@ func TestPressCommand(t *testing.T) {
 		{"ipress Approve", usage},
 		{"ipress 42/7/11", usage},
 		{"ipress nonsense Approve", usage},
-		{"ipress 42/7/bad Approve", usage},
+		{"ipress /7/11 Approve", usage},
+		{"ipress 42/7/bad Approve", unavailable},
 		{"ipress 42/7/999 Approve", unavailable},
 		{"ipress 43/7/11 Approve", unavailable},
 	} {
 		run(tc.command, tc.notice)
 	}
 	press := line(7, 11, "Approve")
+	const lookupFailed = "Nothing was pressed: the bridge couldn't look up that message or use your Inline login. Check inline-status and try again."
+	b.setLoggedIn(false)
+	run(press, lookupFailed)
+	b.setLoggedIn(true)
 	admin, err := br.GetUserByMXID(t.Context(), "@admin:example.org")
 	mustNoError(t)(err)
 	admin.Permissions.Admin = true
 	room = "!admin:example.org"
 	admin.ManagementRoom = room
 	user = admin
-	run(press, unavailable)
+	run(press, lookupFailed)
 	room = b.UserLogin.User.ManagementRoom
 	run("sudo "+b.UserLogin.UserMXID.String()+" "+press, "Buttons can't be pressed through sudo. Nothing was pressed.")
 	user, room = b.UserLogin.User, "!group:example.org"

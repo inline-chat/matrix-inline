@@ -32,25 +32,37 @@ func fnInlinePress(ce *commands.Event) {
 		return
 	}
 	account, ref, ok := strings.Cut(ce.Args[0], "/")
-	chat, message, err := parseMessageID(networkid.MessageID(ref))
-	if !ok || account == "" || err != nil {
+	if !ok || account == "" {
 		ce.ReplyAdvanced(usage, false, false)
 		return
 	}
 	const unavailable = "That message isn't bridged to your Inline account."
-	row, err := ce.Bridge.DB.Message.GetFirstPartByID(ce.Ctx, networkid.UserLoginID(account), makeMessageID(chat, message))
-	if err != nil || row == nil {
+	const lookupFailed = "Nothing was pressed: the bridge couldn't look up that message or use your Inline login. Check inline-status and try again."
+	row, err := ce.Bridge.DB.Message.GetFirstPartByID(ce.Ctx, networkid.UserLoginID(account), networkid.MessageID(ref))
+	if err != nil {
+		ce.ReplyAdvanced(lookupFailed, false, false)
+		return
+	}
+	if row == nil {
 		ce.ReplyAdvanced(unavailable, false, false)
 		return
 	}
 	portal, err := ce.Bridge.GetExistingPortalByKey(ce.Ctx, row.Room)
-	if err != nil || portal == nil {
+	if err != nil {
+		ce.ReplyAdvanced(lookupFailed, false, false)
+		return
+	}
+	if portal == nil {
 		ce.ReplyAdvanced(unavailable, false, false)
 		return
 	}
 	login, _, err := portal.FindPreferredLogin(ce.Ctx, ce.User, false)
+	if err != nil {
+		ce.ReplyAdvanced(lookupFailed, false, false)
+		return
+	}
 	var ic *InlineClient
-	if err == nil && login != nil {
+	if login != nil {
 		ic, _ = login.Client.(*InlineClient)
 	}
 	if ic == nil {

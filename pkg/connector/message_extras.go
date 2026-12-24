@@ -119,7 +119,7 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, receiver ne
 	rich := make([]string, 0, len(actions))
 	callback, pressable, linked := false, false, false
 	for _, action := range actions {
-		label := strings.TrimSpace(action.Label)
+		label := strings.Join(strings.Fields(action.Label), " ")
 		if label == "" {
 			continue
 		}
@@ -151,6 +151,9 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, receiver ne
 	default:
 		return
 	}
+	if (content.URL != "" || content.File != nil) && content.Body == content.FileName {
+		content.Body, content.Format, content.FormattedBody = "", "", ""
+	}
 	prefix, suffix := "Links: ", ""
 	sep := ", "
 	if callback {
@@ -165,7 +168,13 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, receiver ne
 	}
 	if content.Format == event.FormatHTML {
 		notice := prefix + strings.Join(rich, sep) + html.EscapeString(suffix)
-		content.FormattedBody += "<br><br><em>" + strings.ReplaceAll(notice, "\n", "<br>") + "</em>"
+		if content.FormattedBody != "" {
+			content.FormattedBody += "<br><br>"
+		}
+		content.FormattedBody += "<em>" + strings.ReplaceAll(notice, "\n", "<br>") + "</em>"
 	}
-	content.Body += "\n\n" + prefix + strings.Join(plain, sep) + suffix
+	if content.Body != "" {
+		content.Body += "\n\n"
+	}
+	content.Body += prefix + strings.Join(plain, sep) + suffix
 }

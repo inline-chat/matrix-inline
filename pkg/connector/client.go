@@ -3721,9 +3721,7 @@ func convertInlineMessage(ctx context.Context, portal *bridgev2.Portal, intent b
 	applyInlineMediaPresentation(converted, data, true)
 	applyInlineRecordEntities(ctx, portal, converted, data)
 	applyInlineForwardNotice(ctx, portal, converted, data.Metadata.Forward)
-	if portal != nil && portal.Portal != nil {
-		appendInlineActionsNotice(converted, portal.Receiver, data.ChatID, data.MessageID, data.Metadata.Actions)
-	}
+	appendInlineActionsNotice(converted, portal.Receiver, data.ChatID, data.MessageID, data.Metadata.Actions)
 	applyInlineLinkPreviews(ctx, portal, intent, converted, data.Metadata.Attachments)
 	fitInlineTextForMatrix(converted)
 	setInlineMessageFingerprint(converted, data)

@@ -155,7 +155,7 @@ func TestMatrixTextUpToInlineLimitIsAccepted(t *testing.T) {
 }
 
 func TestLongInlineTextIsCutToFitAMatrixEvent(t *testing.T) {
-	short, err := convertInlineMessage(context.Background(), nil, nil, sidecar.MessageRecord{
+	short, err := convertInlineMessage(context.Background(), testPortal("7"), nil, sidecar.MessageRecord{
 		ChatID: 7, MessageID: 11, Content: sidecar.MessageContent{Type: "text", Text: "hello"},
 	})
 	if err != nil || short.Parts[0].Content.Body != "hello" {
@@ -168,7 +168,7 @@ func TestLongInlineTextIsCutToFitAMatrixEvent(t *testing.T) {
 		"html-escape": strings.Repeat("<a&b> ", 16_000),
 	} {
 		t.Run(name, func(t *testing.T) {
-			converted, err := convertInlineMessage(context.Background(), nil, nil, sidecar.MessageRecord{
+			converted, err := convertInlineMessage(context.Background(), testPortal("7"), nil, sidecar.MessageRecord{
 				ChatID: 7, MessageID: 12, Content: sidecar.MessageContent{Type: "text", Text: text},
 			})
 			if err != nil {
