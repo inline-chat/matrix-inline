@@ -3,8 +3,8 @@
 ## Upgrading
 
 Upgrade the Go bridge and Rust adapter together: this source uses adapter
-protocol **5**. Bare `/rpc/*` requests require the
-`X-Inline-Protocol-Version: 7` header; `/rpc` validates its versioned envelope.
+protocol **8**. Bare `/rpc/*` requests require the
+`X-Inline-Protocol-Version: 8` header; `/rpc` validates its versioned envelope.
 `/health` and `/status` remain usable for diagnostics. Build the native client revision pinned in the CI workflows.
 Back up both databases before upgrading. Native client structure and directory
 state use additive SQLite changes; preserve the backup if rolling back binaries.
@@ -88,6 +88,18 @@ and reading a thread the account never opened changes nothing in Inline.
 
 Inline doesn't tell Matrix clients which threads the account follows. Each
 client decides which threads notify.
+
+## Message acks
+
+`inline-ack <message link>` in the management room shows who acked a message in
+Inline. Add `set` or `clear` to change your own ack. Each command reads the
+current acks from Inline and applies only to the linked message, including a
+reply in a thread.
+
+Acks are separate from reads, reactions and delivery status. To move yours to
+another message, clear it on the first and set it on the second. If the Inline
+server doesn't support per-message acks, the command says so instead of
+reporting that nobody acked.
 
 ## People and chat creation
 

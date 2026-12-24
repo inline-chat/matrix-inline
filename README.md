@@ -178,6 +178,7 @@ inline-status
 inline-reconnect
 inline-settings
 inline-hidden-chats <exclude|include|default>
+inline-ack <message link> [set|clear]
 logout <login ID>
 ```
 
@@ -188,6 +189,7 @@ istatus
 ireconnect
 isettings
 ihidden
+iack
 ```
 
 Hidden Inline dialogs are excluded from Matrix by default. These are dialogs
