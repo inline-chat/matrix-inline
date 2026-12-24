@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"time"
 
@@ -23,11 +25,6 @@ import (
 // message it hangs off. A reply thread that already has a room keeps that room.
 
 const (
-	// firstThreadReplies is how many replies a thread brings along when it first
-	// shows up in Matrix. Each one may notify, so it's only enough for context.
-	firstThreadReplies = 20
-	// threadHistoryPage and threadCatchupPages bound one catch-up on a thread
-	// that's already in Matrix.
 	threadHistoryPage  = 50
 	threadCatchupPages = 10
 	// threadLookupTTL is how long to trust that a chat isn't a reply thread, or
@@ -151,6 +148,9 @@ func (ic *InlineClient) bridgeThreadRoot(ctx context.Context, parentKey networki
 		}
 		result, _ := ic.deliverInlineMessage(ctx, chatPlace{key: parentKey}, message)
 		if err := eventHandlingResultError("thread original", result); err != nil {
+			return nil, err
+		}
+		if err := ic.resetThreadCheckpoint(ctx, thread.ChatID); err != nil {
 			return nil, err
 		}
 		return ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, parentKey.Receiver, makeMessageID(message.ChatID, message.MessageID))
@@ -361,14 +361,14 @@ func (ic *InlineClient) messageRoom(ctx context.Context, chatID, messageID int64
 }
 
 // syncReplyThread brings a thread in line with its original message, which
-// Inline sends again with a new reply count after every reply. That's how a
-// thread first reaches Matrix, opened in Inline or not, and how replies missed
-// while offline are found: Inline doesn't replay those for unopened threads.
-func (ic *InlineClient) syncReplyThread(ctx context.Context, original sidecar.MessageRecord) error {
+// Inline sends again with a new reply count after every reply. The next
+// dialog sync finishes any pages left after these two requests.
+func (ic *InlineClient) syncReplyThread(ctx context.Context, original sidecar.MessageRecord) (err error) {
 	thread := original.Metadata.ReplyThread
 	if thread == nil || thread.ChatID <= 0 || thread.ChatID == original.ChatID || !ic.bridgeReady() {
 		return nil
 	}
+	defer func() { err = ic.threadFailure(thread.ChatID, err) }()
 	if hasRoom, err := ic.hasMatrixRoom(ctx, thread.ChatID); err != nil || hasRoom {
 		return err
 	}
@@ -383,120 +383,184 @@ func (ic *InlineClient) syncReplyThread(ctx context.Context, original sidecar.Me
 	if err != nil {
 		return err
 	}
-	portal, err := ic.UserLogin.Bridge.GetPortalByKey(ctx, ic.portalKeyForChat(thread.ChatID))
-	if err != nil {
-		return fmt.Errorf("load Inline reply thread %d: %w", thread.ChatID, err)
-	}
-	skipped := portalIdentityMetadata(portal).ThreadRepliesSkipped
-	missing := int(thread.ReplyCount) - len(bridged)
-	if missing > skipped {
-		replies, err := ic.missingReplies(ctx, thread.ChatID, bridged, missing-skipped)
-		if isFinalInlineError(err) {
-			ic.loginLog().Warn().Err(err).Int64("chat_id", thread.ChatID).Msg("Inline refused the history of a reply thread")
-			return nil
-		} else if err != nil {
-			return err
-		}
-		if len(bridged) == 0 && !ic.hasRecentReply(replies) {
-			return ic.saveSkippedReplies(ctx, thread.ChatID, missing)
-		}
-		waiting := false
-		for _, reply := range replies {
-			result, echoPending := ic.deliverInlineMessage(ctx, place, reply)
-			if err := eventHandlingResultError("thread reply", result); err != nil {
+	if len(bridged) < int(thread.ReplyCount) {
+		if len(bridged) == 0 {
+			if err := ic.resetThreadCheckpoint(ctx, thread.ChatID); err != nil {
 				return err
 			}
-			waiting = waiting || echoPending
 		}
-		if waiting {
-			// That reply is on its way, so it's neither missing nor skipped.
-			return nil
+		budget := 2
+		return ic.catchUpThread(ctx, place, thread.ChatID, &budget)
+	}
+	return nil
+}
+
+func (ic *InlineClient) markThread(chatID int64, root networkid.MessageID) {
+	ic.mu.Lock()
+	defer ic.mu.Unlock()
+	if root == "" {
+		delete(ic.behindThreads, chatID)
+		return
+	}
+	if ic.behindThreads == nil {
+		ic.behindThreads = make(map[int64]networkid.MessageID)
+	}
+	ic.behindThreads[chatID] = root
+}
+
+func (ic *InlineClient) threadBehind(chatID int64) bool {
+	ic.mu.RLock()
+	defer ic.mu.RUnlock()
+	_, behind := ic.behindThreads[chatID]
+	return behind
+}
+
+// A failed child must not hold up its siblings or the parent history page.
+// Keep rate-limited work queued for the next pass.
+func (ic *InlineClient) threadFailure(chatID int64, err error) error {
+	if err == nil || isRateLimitedError(err) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	ic.loginLog().Warn().Err(err).Int64("chat_id", chatID).Msg("Failed to load Inline reply thread")
+	ic.markThread(chatID, "")
+	return nil
+}
+
+// catchUpThread advances only through pages confirmed in Matrix. The first
+// request covers ID 1 alone because Inline rejects an after cursor of zero.
+func (ic *InlineClient) catchUpThread(ctx context.Context, place chatPlace, chatID int64, budget *int) error {
+	ic.markThread(chatID, place.threadRoot)
+
+	after, err := ic.loadHistoryCheckpoint(ctx, chatID)
+	if err != nil {
+		return err
+	}
+	bridged, err := ic.bridgedReplies(ctx, place, chatID)
+	if err != nil {
+		return err
+	}
+	for *budget > 0 {
+		limit := uint32(threadHistoryPage)
+		req := sidecar.HistoryRequest{ChatID: chatID, Limit: &limit, AfterMessageID: &after}
+		first := after == 0
+		if first {
+			limit = 1
+			req.AfterMessageID = nil
+			req.BeforeMessageID = new(int64(2))
 		}
-		if bridged, err = ic.bridgedReplies(ctx, place, thread.ChatID); err != nil {
+		*budget--
+		page, err := ic.Sidecar.History(ctx, req)
+		if err != nil {
 			return err
 		}
-		missing = int(thread.ReplyCount) - len(bridged)
-	}
-	return ic.saveSkippedReplies(ctx, thread.ChatID, missing)
-}
-
-// hasRecentReply is false for a thread that was already quiet when this login
-// first got reply threads. Inline resends old messages now and then, and that
-// must not post every old thread again as if it were new.
-func (ic *InlineClient) hasRecentReply(replies []sidecar.MessageRecord) bool {
-	meta, _ := ic.UserLogin.Metadata.(*UserLoginMetadata)
-	if meta == nil {
-		return len(replies) > 0
-	}
-	for _, reply := range replies {
-		if reply.Timestamp >= meta.ThreadsSince {
-			return true
-		}
-	}
-	return false
-}
-
-// startReplyThreads records when this login first got reply threads.
-func (ic *InlineClient) startReplyThreads(ctx context.Context) {
-	if !ic.bridgeReady() {
-		return
-	}
-	meta, _ := ic.UserLogin.Metadata.(*UserLoginMetadata)
-	if meta == nil || meta.ThreadsSince != 0 {
-		return
-	}
-	meta.ThreadsSince = time.Now().Unix()
-	if err := ic.UserLogin.Save(ctx); err != nil {
-		// The next start records it instead.
-		ic.loginLog().Warn().Err(err).Msg("Failed to save when reply threads started")
-	}
-}
-
-// saveSkippedReplies records how many replies stay out of Matrix, usually the
-// oldest ones of a long thread, so only newer ones count as missed.
-func (ic *InlineClient) saveSkippedReplies(ctx context.Context, chatID int64, skipped int) error {
-	skipped = max(skipped, 0)
-	return ic.updateThreadMetadata(ctx, chatID, func(meta *PortalMetadata) bool {
-		changed := meta.ThreadRepliesSkipped != skipped
-		meta.ThreadRepliesSkipped = skipped
-		return changed
-	})
-}
-
-// missingReplies fetches up to want replies Matrix doesn't have, oldest first.
-// A thread that isn't in Matrix yet starts with its latest page.
-func (ic *InlineClient) missingReplies(ctx context.Context, chatID int64, bridged map[int64]struct{}, want int) ([]sidecar.MessageRecord, error) {
-	pages, limit := threadCatchupPages, uint32(threadHistoryPage)
-	if len(bridged) == 0 {
-		pages, limit = 1, firstThreadReplies
-	}
-	var replies []sidecar.MessageRecord
-	var before *int64
-	for ; pages > 0; pages-- {
-		page, err := ic.Sidecar.History(ctx, sidecar.HistoryRequest{ChatID: chatID, Limit: &limit, BeforeMessageID: before})
-		if err != nil {
-			return nil, fmt.Errorf("fetch Inline reply thread %d: %w", chatID, err)
-		}
 		ic.cacheUsers(page.Users)
-		oldest := int64(0)
-		for _, message := range page.Messages {
-			if message.ChatID != chatID || message.MessageID <= 0 {
-				return nil, errors.New("thread history returned a foreign message")
+		sort.Slice(page.Messages, func(i, j int) bool { return page.Messages[i].MessageID < page.Messages[j].MessageID })
+		high, err := cachedHistoryPageMax(page.Messages, after)
+		if err != nil {
+			return err
+		}
+		if page.HasMore && len(page.Messages) == 0 {
+			return errors.New("thread history returned an empty nonterminal page")
+		}
+		for _, msg := range page.Messages {
+			if msg.ChatID != chatID {
+				return errors.New("thread history returned a foreign message")
 			}
-			if oldest == 0 || message.MessageID < oldest {
-				oldest = message.MessageID
-			}
-			if _, ok := bridged[message.MessageID]; !ok {
-				replies = append(replies, message)
+			if _, ok := bridged[msg.MessageID]; !ok {
+				result, pending := ic.deliverInlineMessage(ctx, place, msg)
+				if pending {
+					return nil
+				}
+				if err := eventHandlingResultError("thread reply", result); err != nil {
+					return err
+				}
 			}
 		}
-		if !page.HasMore || oldest == 0 || len(replies) >= want || (before != nil && oldest >= *before) {
+		if first && high == 0 {
+			high = 1 // ID 1 was deleted. Continue with after=1.
+		}
+		if high > after {
+			if err := ic.persistHistoryCheckpoint(ctx, chatID, high); err != nil {
+				return err
+			}
+			ic.rememberHistoryDelivered(chatID, high)
+			after = high
+		}
+		if !first && !page.HasMore {
+			ic.markThread(chatID, "")
 			break
 		}
-		before = &oldest
 	}
-	sort.SliceStable(replies, func(i, j int) bool { return replies[i].MessageID < replies[j].MessageID })
-	return replies, nil
+	return nil
+}
+
+func (ic *InlineClient) listReplyThreads(ctx context.Context) error {
+	var req sidecar.ReplyThreadsRequest
+	for {
+		page, err := ic.Sidecar.ReplyThreads(ctx, req)
+		if err != nil {
+			return err
+		}
+		for _, thread := range page.Threads {
+			hasRoom, err := ic.hasMatrixRoom(ctx, thread.ChatID)
+			if hasRoom {
+				continue
+			}
+			if err == nil {
+				err = ic.rememberReplyThread(ctx, thread.ReplyThreadAnchor)
+			}
+			if err == nil {
+				var checkpoint int64
+				checkpoint, err = ic.loadHistoryCheckpoint(ctx, thread.ChatID)
+				if err == nil && thread.LastMessageID > checkpoint {
+					ic.markThread(thread.ChatID, makeMessageID(thread.ParentChatID, thread.ParentMessageID))
+				}
+			}
+			if err := ic.threadFailure(thread.ChatID, err); err != nil {
+				return err
+			}
+		}
+		if page.NextAfterChatID <= req.AfterChatID {
+			return nil
+		}
+		req.AfterChatID = page.NextAfterChatID
+		if err := sleepWithContext(ctx, startupRPCThrottle); err != nil {
+			return err
+		}
+	}
+}
+
+func (ic *InlineClient) drainReplyThreads(ctx context.Context) error {
+	ic.mu.RLock()
+	behind := maps.Clone(ic.behindThreads)
+	ic.mu.RUnlock()
+	budget := threadCatchupPages
+	for _, chatID := range slices.Sorted(maps.Keys(behind)) {
+		if budget == 0 {
+			break
+		}
+		// Do not let placeChat fetch an old original at the bottom of the room.
+		root, err := ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, ic.portalKeyForChat(chatID).Receiver, behind[chatID])
+		if err == nil && root == nil {
+			continue
+		}
+		if err == nil {
+			var place chatPlace
+			place, err = ic.placeChat(ctx, chatID)
+			if err == nil && place.threadRoot == behind[chatID] {
+				err = ic.catchUpThread(ctx, place, chatID, &budget)
+			} else if err == nil {
+				ic.markThread(chatID, "")
+			}
+		}
+		if err := ic.threadFailure(chatID, err); err != nil {
+			return err
+		}
+		if err := sleepWithContext(ctx, startupRPCThrottle); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // bridgedReplies returns the reply thread's message IDs that Matrix has.
@@ -641,6 +705,9 @@ func (ic *InlineClient) fetchThreadMessages(ctx context.Context, params bridgev2
 			request.AfterMessageID = &messageID
 		}
 	}
+	if request.AfterMessageID == nil {
+		request.BeforeMessageID = new(int64(*request.Limit) + 1)
+	}
 	page, err := ic.Sidecar.History(ctx, request)
 	if err != nil {
 		return nil, fmt.Errorf("fetch Inline reply thread %d: %w", chatID, err)
@@ -655,18 +722,37 @@ func (ic *InlineClient) fetchThreadMessages(ctx context.Context, params bridgev2
 
 // prepareThreadBackfill tells mautrix whether to backfill the thread under a
 // message it's about to backfill.
-func (ic *InlineClient) prepareThreadBackfill(ctx context.Context, original sidecar.MessageRecord) (bool, error) {
+func (ic *InlineClient) prepareThreadBackfill(ctx context.Context, original sidecar.MessageRecord) (backfill bool, err error) {
 	thread := original.Metadata.ReplyThread
 	if thread == nil || thread.ChatID <= 0 || thread.ChatID == original.ChatID || thread.ReplyCount == 0 || !ic.bridgeReady() {
 		return false, nil
 	}
+	defer func() { err = ic.threadFailure(thread.ChatID, err) }()
 	if hasRoom, err := ic.hasMatrixRoom(ctx, thread.ChatID); err != nil || hasRoom {
 		return false, err
 	}
 	if err := ic.rememberReplyThread(ctx, sidecar.ReplyThreadAnchor{ChatID: thread.ChatID, ParentChatID: original.ChatID, ParentMessageID: original.MessageID}); err != nil {
 		return false, err
 	}
-	return true, ic.saveSkippedReplies(ctx, thread.ChatID, int(thread.ReplyCount)-threadHistoryPage)
+	ic.markThread(thread.ChatID, makeMessageID(original.ChatID, original.MessageID))
+	return true, ic.resetThreadCheckpoint(ctx, thread.ChatID)
+}
+
+// resetThreadCheckpoint makes catch-up read a reply thread from its start again,
+// skipping what Matrix still has. persistHistoryCheckpoint only moves forward.
+func (ic *InlineClient) resetThreadCheckpoint(ctx context.Context, chatID int64) error {
+	if err := ic.updateThreadMetadata(ctx, chatID, func(meta *PortalMetadata) bool {
+		changed := meta.HistoryCheckpoint != 0
+		meta.HistoryCheckpoint = 0
+		return changed
+	}); err != nil {
+		return err
+	}
+	ic.mu.Lock()
+	defer ic.mu.Unlock()
+	delete(ic.history, chatID)
+	delete(ic.historyLoaded, chatID)
+	return nil
 }
 
 // isFinalInlineError is an answer from Inline that asking again won't change.

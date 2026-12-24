@@ -262,6 +262,14 @@ func (c *Client) ReplyThreadAnchor(ctx context.Context, request ReplyThreadAncho
 	return &result, nil
 }
 
+func (c *Client) ReplyThreads(ctx context.Context, request ReplyThreadsRequest) (*ReplyThreadsPage, error) {
+	var result ReplyThreadsPage
+	if err := c.doRPC(ctx, http.MethodPost, "/rpc/chats/reply-threads", request, "reply_threads", &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 func (c *Client) SendText(ctx context.Context, request SendTextRequest) (*MessageMutation, error) {
 	var mutation MessageMutation
 	if err := c.doRPC(ctx, http.MethodPost, "/rpc/send", request, "message", &mutation); err != nil {
