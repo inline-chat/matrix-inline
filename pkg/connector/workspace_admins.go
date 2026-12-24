@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"maps"
+	"strconv"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/event"
@@ -32,50 +33,52 @@ func (ic *InlineClient) applyWorkspaceDeleteRule(ctx context.Context, spaceID, c
 		return
 	}
 	level := workspaceDeleteLevel
-	members.PowerLevels = &bridgev2.PowerLevelOverrides{Redact: &level, Custom: func(pl *event.PowerLevelsEventContent) bool {
+	members.PowerLevels = &bridgev2.PowerLevelOverrides{}
+	if len(members.MemberMap) > 0 {
+		members.PowerLevels.Redact = &level
+	}
+	members.PowerLevels.Custom = func(pl *event.PowerLevelsEventContent) bool {
 		bot := login.Bridge.Bot.GetMXID()
 		meta := portalIdentityMetadata(portal)
-		grants := make(map[id.UserID]int64)
-		maps.Copy(grants, meta.DeleteGrants)
+		seen := make(map[int64]bool)
+		maps.Copy(seen, meta.DeleteAdmins)
 		changed := false
-		grant := func(mxid id.UserID, userID int64) {
-			if pl.GetUserLevel(mxid) < level {
-				changed = pl.EnsureUserLevelAs(bot, mxid, level) || changed
-			}
-			if pl.GetUserLevel(mxid) == level {
-				grants[mxid] = userID
-			}
-		}
-		for _, member := range members.MemberMap {
-			userID, err := parseInlineUserID(string(member.Sender))
-			if err != nil || !admins[userID] {
+		for userID, admin := range admins {
+			if admin {
+				seen[userID] = true
+			} else if !seen[userID] {
 				continue
 			}
-			if member.IsFromMe {
-				grant(login.UserMXID, userID)
-				if login.User.DoublePuppet(ctx) != nil {
-					continue
+			sender := makeUserID(strconv.FormatInt(userID, 10))
+			_, participant := members.MemberMap[sender]
+			ids := []id.UserID{login.Bridge.Matrix.GhostIntent(sender).GetMXID()}
+			if ic.IsThisUser(ctx, sender) {
+				if admin && participant && login.User.DoublePuppet(ctx) != nil {
+					ids = ids[:0]
+				}
+				ids = append(ids, login.UserMXID)
+			}
+			// Keep a demoted admin until a later read confirms the send succeeded.
+			heldLevel := false
+			for _, mxid := range ids {
+				current := pl.GetUserLevel(mxid)
+				if admin && participant && current < level {
+					changed = pl.EnsureUserLevelAs(bot, mxid, level) || changed
+				} else if !admin && current == level {
+					heldLevel = true
+					changed = pl.EnsureUserLevelAs(bot, mxid, pl.UsersDefault) || changed
 				}
 			}
-			grant(login.Bridge.Matrix.GhostIntent(member.Sender).GetMXID(), userID)
-		}
-		for mxid, userID := range grants {
-			if admin, known := admins[userID]; !known || admin {
-				continue
-			}
-			if pl.GetUserLevel(mxid) == level {
-				// Keep the grant until a later read confirms the send succeeded.
-				changed = pl.EnsureUserLevelAs(bot, mxid, pl.UsersDefault) || changed
-			} else {
-				delete(grants, mxid)
+			if !admin && !heldLevel {
+				delete(seen, userID)
 			}
 		}
-		meta.DeleteGrants = grants
+		meta.DeleteAdmins = seen
 		if err := portal.Save(ctx); err != nil {
 			ic.loginLog().Warn().Err(err).Msg("Couldn't save workspace delete grants")
 		}
 		return changed
-	}}
+	}
 }
 
 // workspaceAdminSet maps workspace members to whether they are an admin or
@@ -92,7 +95,7 @@ func (ic *InlineClient) workspaceAdminSet(ctx context.Context, spaceID int64) (m
 	limit := uint32(500)
 	cursor := ""
 	complete := false
-	for range 20 {
+	for range 1000 {
 		page, err := ic.Sidecar.SpaceMembers(ctx, sidecar.SpaceMembersRequest{SpaceID: spaceID, Limit: &limit, Cursor: cursor, Refresh: cursor == ""})
 		if err != nil {
 			return nil, err

@@ -100,7 +100,7 @@ type MessageMetadata struct {
 }
 
 type PortalMetadata struct {
-	DeleteGrants           map[id.UserID]int64       `json:"delete_grants,omitempty"`
+	DeleteAdmins           map[int64]bool            `json:"delete_admins,omitempty"`
 	HistoryCheckpoint      int64                     `json:"history_checkpoint,omitempty"`
 	ChildTopicOwned        bool                      `json:"child_topic_owned,omitempty"`
 	OwnedChildTopic        string                    `json:"owned_child_topic,omitempty"`

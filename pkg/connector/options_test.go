@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -140,7 +141,7 @@ func TestWorkspaceAdminDemotion(t *testing.T) {
 	for _, incomplete := range [][]sidecar.SpaceMemberRecord{nil, {{UserID: 2}}, {{UserID: 4, Role: stringPtr("owner")}}} {
 		roles = incomplete
 		ic.forgetWorkspaceAdmins(5)
-		if refresh().GetUserLevel(ghost) != 50 || portalIdentityMetadata(portal).DeleteGrants[ghost] != 2 {
+		if refresh().GetUserLevel(ghost) != 50 || !portalIdentityMetadata(portal).DeleteAdmins[2] {
 			t.Fatal("lost grant without confirmed demotion")
 		}
 	}
@@ -162,8 +163,12 @@ func TestWorkspaceAdminDemotion(t *testing.T) {
 	}
 	sends := m.sends
 	refresh()
-	if m.sends != sends || len(portalIdentityMetadata(portal).DeleteGrants) != 1 {
+	if m.sends != sends || len(portalIdentityMetadata(portal).DeleteAdmins) != 1 {
 		t.Fatal("repeat refresh resent levels or retained stale grants")
+	}
+	m.levels[portal.MXID].SetUserLevel(ghost, 50)
+	if refresh().GetUserLevel(ghost) != 50 {
+		t.Fatal("lost manually restored level after confirmed removal")
 	}
 }
 
@@ -193,7 +198,7 @@ func TestWorkspaceDeleteGrantAtCreation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if row.Metadata.(*PortalMetadata).DeleteGrants[login.UserMXID] != 42 {
+	if !row.Metadata.(*PortalMetadata).DeleteAdmins[42] {
 		t.Fatal("missing saved grant")
 	}
 }
@@ -201,8 +206,9 @@ func TestWorkspaceDeleteGrantAtCreation(t *testing.T) {
 func TestWorkspaceAdminPartialRoster(t *testing.T) {
 	ic, m, portal := workspaceLevelClient(t)
 	const ghost = "@g2:example.org"
-	portalIdentityMetadata(portal).DeleteGrants = map[id.UserID]int64{ghost: 2}
+	portalIdentityMetadata(portal).DeleteAdmins = map[int64]bool{2: true}
 	m.levels[portal.MXID].SetUserLevel(ghost, 50)
+	pages := 2
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req sidecar.SpaceMembersRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -212,11 +218,15 @@ func TestWorkspaceAdminPartialRoster(t *testing.T) {
 			t.Errorf("refresh = %v for cursor %q", req.Refresh, req.Cursor)
 		}
 		page := sidecar.SpaceMembersPage{Members: []sidecar.SpaceMemberRecord{{UserID: 2, Role: stringPtr("member")}}}
-		if req.Cursor == "" {
-			page.NextCursor = "2"
-		} else {
+		number := 1
+		if req.Cursor != "" {
+			number, _ = strconv.Atoi(req.Cursor)
 			page.Members = []sidecar.SpaceMemberRecord{{UserID: 4, Role: stringPtr("admin")}}
 		}
+		if number < pages {
+			page.NextCursor = strconv.Itoa(number + 1)
+		}
+		page.Complete = number == 21
 		writeConnectorSidecarResult(t, w, "space_members", page)
 	}))
 	defer server.Close()
@@ -228,6 +238,13 @@ func TestWorkspaceAdminPartialRoster(t *testing.T) {
 	members.PowerLevels.Apply("", pl)
 	if pl.GetUserLevel(ghost) != 50 || pl.GetUserLevel("@g4:example.org") != 50 {
 		t.Fatalf("partial roster levels = %v", pl.Users)
+	}
+	pages = 21
+	ic.forgetWorkspaceAdmins(5)
+	ic.applyWorkspaceDeleteRule(ctx, 5, 8, members)
+	members.PowerLevels.Apply("", pl)
+	if pl.GetUserLevel(ghost) != pl.UsersDefault {
+		t.Fatal("page 21 did not confirm demotion")
 	}
 }
 
@@ -279,6 +296,7 @@ func TestWorkspacePublicThreadCreation(t *testing.T) {
 func TestWorkspaceDeleteResync(t *testing.T) {
 	ctx := t.Context()
 	ic, m, hidden := workspaceLevelClient(t)
+	role := "admin"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/rpc/state/account/refresh":
@@ -286,7 +304,7 @@ func TestWorkspaceDeleteResync(t *testing.T) {
 		case "/rpc/chat/participants":
 			writeConnectorSidecarResult(t, w, "chat_participants", sidecar.ChatParticipantsPage{})
 		case "/rpc/spaces/members":
-			writeConnectorSidecarResult(t, w, "space_members", sidecar.SpaceMembersPage{Complete: true, Members: []sidecar.SpaceMemberRecord{{UserID: 2, Role: stringPtr("member")}}})
+			writeConnectorSidecarResult(t, w, "space_members", sidecar.SpaceMembersPage{Complete: true, Members: []sidecar.SpaceMemberRecord{{UserID: 2, Role: stringPtr(role)}}})
 		default:
 			t.Errorf("unexpected request %s", r.URL.Path)
 			http.NotFound(w, r)
@@ -311,24 +329,30 @@ func TestWorkspaceDeleteResync(t *testing.T) {
 		t.Fatal(err)
 	}
 	const ghost = "@g2:example.org"
+	threshold := 80
 	for _, p := range []*bridgev2.Portal{hidden, room} {
-		portalIdentityMetadata(p).DeleteGrants = map[id.UserID]int64{ghost: 2}
 		m.levels[p.MXID] = m.levels[hidden.MXID].Clone()
+		m.levels[p.MXID].RedactPtr = &threshold
 		m.levels[p.MXID].SetUserLevel(ghost, 50)
 	}
-	threshold := 80
-	m.levels[hidden.MXID].RedactPtr = &threshold
+
 	change := &sidecar.EventEnvelope{Event: sidecar.ClientEvent{Type: "SpaceMemberChanged", SpaceMemberChanged: &sidecar.SpaceMemberChangedEvent{SpaceID: 5}}}
-	if err := ic.handleSidecarEvent(ctx, change); err != nil {
-		t.Fatal(err)
+	refresh := func() {
+		t.Helper()
+		if err := ic.handleSidecarEvent(ctx, change); err != nil {
+			t.Fatal(err)
+		}
+		if err := ic.syncDialogDetails(ctx, reply); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := ic.syncDialogDetails(ctx, reply); err != nil {
-		t.Fatal(err)
-	}
-	if got := m.levels[hidden.MXID].Redact(); got != 80 {
-		t.Errorf("hidden redact threshold = %d, want 80", got)
-	}
+	refresh()
+	role = "member"
+	refresh()
 	for room, pl := range m.levels {
+		if pl.Redact() != 80 {
+			t.Errorf("%s redact threshold = %d, want 80", room, pl.Redact())
+		}
 		if pl.GetUserLevel(ghost) != 5 {
 			t.Errorf("%s retained grant", room)
 		}
@@ -336,6 +360,9 @@ func TestWorkspaceDeleteResync(t *testing.T) {
 	if p, err := br.GetExistingPortalByKey(ctx, ic.portalKeyForChat(10)); err != nil || p != nil {
 		t.Fatalf("hidden portal = %v, err = %v", p, err)
 	}
+	role = "admin"
+	refresh()
+	role = "member"
 	ic.dmOnly = true
 	m.levels[room.MXID].SetUserLevel(ghost, 50)
 	if err := ic.handleSidecarEvent(ctx, change); err != nil {
