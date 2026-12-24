@@ -22,6 +22,9 @@ conversation that isn't a [reply thread](#reply-threads) keeps a separate room
 and its own history and audience. Its topic
 can show parent context and a backlink when the parent is accessible and already
 mapped for that login. Private child details are never written into the parent.
+If Inline refuses access to the parent, a later refresh removes the parent line;
+a failed check keeps it. Hidden children (by default) and non-DM children under
+`dm_only` aren't refreshed.
 Hidden dialogs remain excluded by default.
 
 User-authored Matrix topics are preserved. Pending child context and workspace
