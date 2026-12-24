@@ -709,9 +709,11 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 	}{
 		{"uncached", "", "🚀 Renamed", "🚀 Renamed", "Renamed", "", false},
 		{"lookup failure", "", "🚀 Renamed", "", "", "fetch Inline chat 7 state", true},
+		{"whitespace with lookup failure", "", " \t ", "", "", "cannot be empty", true},
 		{"cached", "🚀", " 🚀 Renamed ", "🚀 Renamed", "Renamed", "", false},
 		{"no prefix", "🚀", " Renamed ", "Renamed", "Renamed", "", false},
 		{"no space", "🚀", "🚀Renamed", "🚀Renamed", "Renamed", "", false},
+		{"caret after emoji", "🚀", "🚀^Renamed", "🚀^Renamed", "^Renamed", "", false},
 		{"skin tone", "👍", "👍🏽 Renamed", "👍🏽 Renamed", "👍🏽 Renamed", "", false},
 		{"joined emoji", "👨", "👨‍💻 Renamed", "👨‍💻 Renamed", "👨‍💻 Renamed", "", false},
 		{"emoji only", "🚀", "🚀", "", "", "cannot be empty", false},
