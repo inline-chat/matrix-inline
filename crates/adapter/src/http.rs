@@ -32,6 +32,7 @@ use inline_client::{
     ReplyThreadAnchorRequest, SearchUsersRequest, SendTextRequest, SpaceMembersRequest,
     TypingRequest, UploadRequest, UsersRequest,
 };
+use inline_protocol::proto;
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpListener,
@@ -41,9 +42,9 @@ use tokio::{
 
 use crate::event_store::{AdapterEventStore, AdapterEventStoreError};
 use crate::protocol::{
-    ChatStateRequest, PROTOCOL_VERSION, ProtocolInfo, SidecarCommand, SidecarError,
-    SidecarEventEnvelope, SidecarHealth, SidecarRequest, SidecarRequestId, SidecarResponse,
-    SidecarResult, SidecarStatus,
+    ChatStateRequest, ClearHistoryRequest, PROTOCOL_VERSION, ProtocolInfo, SidecarCommand,
+    SidecarError, SidecarEventEnvelope, SidecarHealth, SidecarRequest, SidecarRequestId,
+    SidecarResponse, SidecarResult, SidecarStatus,
 };
 
 const SIDECAR_UPLOAD_BODY_LIMIT_BYTES: usize = 101 * 1024 * 1024;
@@ -437,6 +438,7 @@ pub fn sidecar_router_with_state(state: AdapterHttpState) -> Router {
             post(rpc_remove_chat_participant),
         )
         .route("/rpc/chat/info", post(rpc_update_chat_info))
+        .route("/rpc/chat/clear-history", post(rpc_clear_history))
         .route("/rpc/chat/delete", post(rpc_delete_chat))
         .route("/rpc/chat/create-dm", post(rpc_create_dm))
         .route("/rpc/chat/create-thread", post(rpc_create_thread))
@@ -762,6 +764,14 @@ async fn rpc_update_chat_info(
     Json(request): Json<inline_client::UpdateChatInfoRequest>,
 ) -> Response {
     dispatch_command(state, client, SidecarCommand::UpdateChatInfo(request)).await
+}
+
+async fn rpc_clear_history(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<ClearHistoryRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::ClearHistory(request)).await
 }
 
 async fn rpc_delete_chat(
@@ -1097,6 +1107,32 @@ async fn handle_command(
         }
         SidecarCommand::UpdateChatInfo(request) => {
             client.update_chat_info(request).await?;
+            Ok(SidecarResult::Empty)
+        }
+        SidecarCommand::ClearHistory(request) => {
+            // Inline echoes the peer in the update. DM updates are tracked by user ID.
+            let state = client.chat_state(request.chat_id).await?;
+            let peer = match state.dialog.and_then(|dialog| dialog.peer_user_id) {
+                Some(user) => proto::input_peer::Type::User(proto::InputPeerUser {
+                    user_id: user.get(),
+                }),
+                None => proto::input_peer::Type::Chat(proto::InputPeerChat {
+                    chat_id: request.chat_id.get(),
+                }),
+            };
+            let input = proto::ClearChatHistoryInput {
+                target: Some(proto::clear_chat_history_input::Target::PeerId(
+                    proto::InputPeer { r#type: Some(peer) },
+                )),
+                keep_last_days: request.keep_last_days,
+                delete_reply_threads: request.delete_reply_threads,
+            };
+            client
+                .invoke_rpc(
+                    proto::Method::ClearChatHistory,
+                    proto::rpc_call::Input::ClearChatHistory(input),
+                )
+                .await?;
             Ok(SidecarResult::Empty)
         }
         SidecarCommand::DeleteChat(request) => {
@@ -2388,6 +2424,73 @@ mod tests {
             }
             other => panic!("unexpected response: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn clear_history_uses_the_dialog_peer_and_propagates_refusals() {
+        use proto::input_peer::Type;
+        let backend = InMemoryBackend::new();
+        let mut dm = inline_client::DialogRecord::new(InlineId::new(7));
+        dm.peer_user_id = Some(InlineId::new(42));
+        backend.upsert_dialog(dm);
+        backend.upsert_dialog(inline_client::DialogRecord::new(InlineId::new(8)));
+        backend.handle_rpc(|method, input| {
+            Box::pin(async move {
+                assert_eq!(method, proto::Method::ClearChatHistory);
+                let proto::rpc_call::Input::ClearChatHistory(input) = input else {
+                    panic!("unexpected RPC")
+                };
+                let Some(proto::clear_chat_history_input::Target::PeerId(peer)) = input.target
+                else {
+                    panic!("missing peer")
+                };
+                if input.keep_last_days == 7 {
+                    assert!(input.delete_reply_threads);
+                    assert_eq!(
+                        peer.r#type,
+                        Some(Type::User(proto::InputPeerUser { user_id: 42 }))
+                    );
+                    Ok(proto::rpc_result::Result::ClearChatHistory(
+                        Default::default(),
+                    ))
+                } else {
+                    assert_eq!(input.keep_last_days, 0);
+                    assert!(!input.delete_reply_threads);
+                    assert_eq!(
+                        peer.r#type,
+                        Some(Type::Chat(proto::InputPeerChat { chat_id: 8 }))
+                    );
+                    Err(inline_client::BackendError::new(
+                        ClientErrorCategory::PermissionDenied,
+                        "denied",
+                    ))
+                }
+            })
+        });
+        let client = InlineClient::builder().backend(backend).build().spawn();
+        client
+            .connect(ConnectRequest::new(AuthCredential::AccessToken {
+                token: AuthToken::try_new("token").unwrap(),
+            }))
+            .await
+            .unwrap();
+        let clear = |id, days, threads| {
+            SidecarCommand::ClearHistory(ClearHistoryRequest {
+                chat_id: InlineId::new(id),
+                keep_last_days: days,
+                delete_reply_threads: threads,
+            })
+        };
+        assert!(matches!(
+            handle_command(&client, clear(7, 7, true)).await,
+            Ok(SidecarResult::Empty)
+        ));
+        let err = handle_command(&client, clear(8, 0, false))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientRequestError::Backend(e) if e.category == ClientErrorCategory::PermissionDenied)
+        );
     }
 
     #[tokio::test]

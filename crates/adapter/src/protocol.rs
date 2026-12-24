@@ -18,7 +18,7 @@ use inline_client::{
 use serde::{Deserialize, Serialize};
 
 /// Current bridge adapter command/event protocol version.
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 
 /// Version metadata returned by health/status endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +223,8 @@ pub enum SidecarCommand {
     UpdateChatInfo(UpdateChatInfoRequest),
     /// Delete a chat when the authenticated user is allowed to.
     DeleteChat(DeleteChatRequest),
+    /// Clear chat history for everyone.
+    ClearHistory(ClearHistoryRequest),
     /// Create or open a direct message chat.
     CreateDm(CreateDmRequest),
     /// Create a regular Inline thread chat.
@@ -279,6 +281,7 @@ impl SidecarCommand {
             Self::AddChatParticipant(_) => "add_chat_participant",
             Self::RemoveChatParticipant(_) => "remove_chat_participant",
             Self::UpdateChatInfo(_) => "update_chat_info",
+            Self::ClearHistory(_) => "clear_history",
             Self::DeleteChat(_) => "delete_chat",
             Self::CreateDm(_) => "create_dm",
             Self::CreateThread(_) => "create_thread",
@@ -304,6 +307,17 @@ impl SidecarCommand {
 pub struct ChatStateRequest {
     /// Inline chat ID to inspect.
     pub chat_id: InlineId,
+}
+
+/// Clear history for one Inline chat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearHistoryRequest {
+    /// Inline chat ID.
+    pub chat_id: InlineId,
+    /// Days to retain, or zero for all history to be deleted.
+    pub keep_last_days: i32,
+    /// Delete reply threads anchored to removed messages.
+    pub delete_reply_threads: bool,
 }
 
 /// Adapter auth verify result.

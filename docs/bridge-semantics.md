@@ -3,8 +3,8 @@
 ## Upgrading
 
 Upgrade the Go bridge and Rust adapter together: this source uses adapter
-protocol **5**. Bare `/rpc/*` requests require the
-`X-Inline-Protocol-Version: 7` header; `/rpc` validates its versioned envelope.
+protocol **8**. Bare `/rpc/*` requests require the
+`X-Inline-Protocol-Version: 8` header; `/rpc` validates its versioned envelope.
 `/health` and `/status` remain usable for diagnostics. Build the native client revision pinned in the CI workflows.
 Back up both databases before upgrading. Native client structure and directory
 state use additive SQLite changes; preserve the backup if rolling back binaries.
@@ -104,6 +104,33 @@ Native child creation and true group-DM creation are not advertised.
 Deleting a thread or channel room from Matrix deletes it in Inline for every
 participant, so rooms offer only "delete for everyone". A "delete for me"
 request fails without changing Inline.
+
+## Clearing a chat's history
+
+Send this in the bridged room to delete its chat's messages in Inline for
+everyone:
+
+```text
+!inline inline-clear-history <days|all> [--threads]
+```
+
+A bridged room requires the prefix (`!inline` by default, set by
+`command_prefix`). Without it, the command is sent to the chat as a message.
+
+`<days>` keeps the last 1 to 36500 days; `all` keeps nothing. Either person can
+clear a DM. A thread or channel can be cleared by its creator or, in a
+workspace, by an admin or owner. Anyone else gets a reply saying who can.
+
+- `--threads` also deletes the reply threads on the deleted messages, including
+  any recent replies in them and all threads nested under them, even those with
+  their own rooms. Without it, those threads and their replies stay
+  in Inline, and replies already in Matrix stay where they are. A thread the
+  account has opened then gets a room of its own, as in
+  [Reply threads](#reply-threads).
+- Sent inside a Matrix thread, the command still clears the room's whole chat,
+  not just that thread.
+- The bridge replies once Inline accepts the clear. The room's copies disappear
+  when Inline's update arrives.
 
 ## Rich messages, edits and media
 

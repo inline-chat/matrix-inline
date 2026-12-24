@@ -178,6 +178,7 @@ inline-status
 inline-reconnect
 inline-settings
 inline-hidden-chats <exclude|include|default>
+inline-clear-history <days|all> [--threads]
 logout <login ID>
 ```
 
@@ -202,6 +203,12 @@ network:
 ```
 
 Changing the policy does not delete Matrix rooms that were already created.
+
+`!inline inline-clear-history <days|all> [--threads]`, sent in a bridged room,
+deletes that chat's history in Inline for everyone. The room requires the prefix
+(`!inline` by default, set by `command_prefix`). See
+[clearing a chat's history](docs/bridge-semantics.md#clearing-a-chats-history)
+for who may use it and what happens to reply threads.
 
 `dm_only`, `mute_channels_by_default`, `archive_to_low_priority` and name templates are described in
 [operations](docs/operations.md#dms-only-muted-channels-archive-tags-and-names).

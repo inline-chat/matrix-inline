@@ -224,6 +224,10 @@ func (c *Client) UpdateChatInfo(ctx context.Context, request UpdateChatInfoReque
 	return c.doRPC(ctx, http.MethodPost, "/rpc/chat/info", request, "empty", nil)
 }
 
+func (c *Client) ClearHistory(ctx context.Context, request ClearHistoryRequest) error {
+	return c.doRPC(ctx, http.MethodPost, "/rpc/chat/clear-history", request, "empty", nil)
+}
+
 func (c *Client) DeleteChat(ctx context.Context, request DeleteChatRequest) error {
 	return c.doRPC(ctx, http.MethodPost, "/rpc/chat/delete", request, "empty", nil)
 }

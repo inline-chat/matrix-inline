@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"maunium.net/go/mautrix/bridgev2"
@@ -13,6 +14,13 @@ import (
 )
 
 var (
+	commandInlineClearHistory = &commands.FullHandler{
+		Func:           fnInlineClearHistory,
+		Name:           "inline-clear-history",
+		RequiresLogin:  true,
+		RequiresPortal: true,
+		Help:           commands.HelpMeta{Section: commands.HelpSectionMisc, Description: "Clear this chat's history for everyone in Inline", Args: "<days|all> [--threads]"},
+	}
 	commandInlineStatus = &commands.FullHandler{
 		Func:          fnInlineStatus,
 		Name:          "inline-status",
@@ -62,7 +70,55 @@ func registerInlineCommands(bridge *bridgev2.Bridge) {
 		bridge.Log.Warn().Msg("Bridge command processor does not support custom Inline commands")
 		return
 	}
-	processor.AddHandlers(commandInlineStatus, commandInlineReconnect, commandInlineSettings, commandInlineHiddenChats, commandInlineRepairRoom)
+	processor.AddHandlers(commandInlineStatus, commandInlineReconnect, commandInlineSettings, commandInlineHiddenChats, commandInlineRepairRoom, commandInlineClearHistory)
+}
+
+func parseClearHistoryCommand(args []string) (sidecar.ClearHistoryRequest, bool) {
+	var request sidecar.ClearHistoryRequest
+	if len(args) < 1 || len(args) > 2 || (len(args) == 2 && args[1] != "--threads") {
+		return request, false
+	}
+	if args[0] != "all" {
+		days, err := strconv.ParseInt(args[0], 10, 32)
+		if err != nil || days < 1 || days > 36500 {
+			return request, false
+		}
+		request.KeepLastDays = int32(days)
+	}
+	request.DeleteReplyThreads = len(args) == 2
+	return request, true
+}
+
+func fnInlineClearHistory(ce *commands.Event) {
+	request, ok := parseClearHistoryCommand(ce.Args)
+	if !ok {
+		ce.Reply("Usage: `$cmdprefix inline-clear-history <days|all> [--threads]`\nThis deletes for everyone in Inline. `<days>` keeps the last 1 to 36500 days.")
+		return
+	}
+	request.ChatID = portalChatID(ce.Portal.PortalKey)
+	if request.ChatID == 0 {
+		ce.Reply("This room isn't an Inline chat.")
+		return
+	}
+	login, _, err := ce.Portal.FindPreferredLogin(ce.Ctx, ce.User, false)
+	if err != nil {
+		ce.Reply("You aren't logged in to Inline in this room.")
+		return
+	}
+	client, ok := login.Client.(*InlineClient)
+	if !ok {
+		ce.Reply("This room's login is not an Inline login.")
+		return
+	}
+	if err := client.Sidecar.ClearHistory(ce.Ctx, request); err != nil {
+		ce.Reply(inlineMutationError(actionClear, err).Message)
+		return
+	}
+	if request.KeepLastDays > 0 {
+		ce.Reply("Inline cleared this chat's older history for everyone (days kept: %d). Messages here disappear as the update arrives.", request.KeepLastDays)
+	} else {
+		ce.Reply("Inline cleared this chat's history for everyone. Messages here disappear as the update arrives.")
+	}
 }
 
 func fnInlineStatus(ce *commands.Event) {
