@@ -170,7 +170,21 @@ Use Beeper Desktop settings or the Matrix bridge bot to add an Inline account.
 The login flow asks for your Inline email address or phone number, then asks for
 the verification code sent by Inline.
 
-Bridge bot commands:
+In a bridged Matrix room, choose **Reply** on an Inline message and send
+`!inline inline-open-replies` to open its replies. The default command prefix
+is `!inline`. In a thread, typing the command without choosing **Reply** may
+target another message in the thread, depending on your app.
+
+The bridge deletes the command and replies to the selected message in its
+chat or thread, or in the main timeline if the thread's first message is no
+longer in Matrix. **Everyone in the Matrix room can see the answer**, including
+the link to the replies' own room if they have one. That room is invitation-only.
+
+If your app can copy a message link, you can instead send
+`inline-open-replies <message link>` in your
+[private management room](docs/operations.md#hidden-inline-dialogs).
+
+Bridge bot commands in the management room:
 
 ```text
 login
@@ -204,9 +218,6 @@ network:
 ```
 
 Changing the policy does not delete Matrix rooms that were already created.
-
-To open the replies to just one message, send `inline-open-replies` with its link
-in your [private management room](docs/operations.md#hidden-inline-dialogs).
 
 `dm_only`, `mute_channels_by_default`, `archive_to_low_priority` and name templates are described in
 [operations](docs/operations.md#dms-only-muted-channels-archive-tags-and-names).

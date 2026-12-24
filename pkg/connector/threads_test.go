@@ -55,6 +55,10 @@ type threadIntent struct {
 	invitedUser id.UserID
 }
 
+func (i *threadIntent) GetEvent(context.Context, id.RoomID, id.EventID) (*event.Event, error) {
+	return nil, errors.New("cannot decrypt event again after ratcheting keys")
+}
+
 func (i *threadIntent) SendMessage(_ context.Context, room id.RoomID, kind event.Type, content *event.Content, _ *bridgev2.MatrixSendExtra) (*mautrix.RespSendEvent, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()

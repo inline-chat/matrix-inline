@@ -14,14 +14,13 @@ import (
 
 var (
 	commandInlineOpenReplies = &commands.FullHandler{
-		Func:          fnInlineOpenReplies,
-		Name:          "inline-open-replies",
-		Aliases:       []string{"ireplies"},
-		RequiresLogin: true,
+		Func:    fnInlineOpenReplies,
+		Name:    "inline-open-replies",
+		Aliases: []string{"ireplies"},
 		Help: commands.HelpMeta{
 			Section:     commands.HelpSectionMisc,
-			Description: "Open replies to a message in your management room",
-			Args:        "<message link>",
+			Description: "Reply to a message in a bridged room or use a link in your private management room to open its replies",
+			Args:        "[<message link>]",
 		},
 	}
 	commandInlineStatus = &commands.FullHandler{

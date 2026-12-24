@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"maunium.net/go/mautrix/bridgev2/commands"
+	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
@@ -14,10 +15,10 @@ import (
 const noReplies = "There are no replies I can open for that message."
 
 func privateManagementRoom(ce *commands.Event) bool {
-	if ce.RoomID != ce.User.ManagementRoom {
+	if ce.OrigRoomID != ce.User.ManagementRoom {
 		return false
 	}
-	members, err := ce.Bridge.Matrix.GetMembers(ce.Ctx, ce.RoomID)
+	members, err := ce.Bridge.Matrix.GetMembers(ce.Ctx, ce.OrigRoomID)
 	if err != nil {
 		return false
 	}
@@ -34,52 +35,90 @@ func privateManagementRoom(ce *commands.Event) bool {
 }
 
 func fnInlineOpenReplies(ce *commands.Event) {
-	if !privateManagementRoom(ce) {
-		ce.Reply("Send this in your management room with the bridge bot.")
+	const retry = "Couldn't open the replies. Try again later."
+	unavailable := "That message isn't bridged to your Inline account."
+	portal, target := ce.Portal, ce.ReplyTo
+	if portal != nil {
+		ce.Redact()
+		unavailable += " Reply to a bridged message in a chat your Inline account can access."
+		if target == "" || len(ce.Args) != 0 || ce.OrigRoomID != portal.MXID {
+			ce.Reply("Reply to an Inline message with `$cmdprefix inline-open-replies`.")
+			return
+		}
+	} else {
+		if !privateManagementRoom(ce) {
+			ce.Reply("Send this in your management room with the bridge bot.")
+			return
+		}
+		const usage = "Usage: `$cmdprefix inline-open-replies <message link>`"
+		if len(ce.Args) != 1 {
+			ce.Reply(usage)
+			return
+		}
+		link, err := id.ParseMatrixURIOrMatrixToURL(ce.Args[0])
+		if err != nil || link.EventID() == "" || link.RoomID() == "" {
+			ce.Reply(usage)
+			return
+		}
+		target = link.EventID()
+		portal, err = ce.Bridge.GetPortalByMXID(ce.Ctx, link.RoomID())
+		if err != nil {
+			ce.Log.Err(err).Msg("Failed to look up inline-open-replies portal")
+			ce.Reply(retry)
+			return
+		}
+		if portal == nil {
+			ce.Reply(unavailable)
+			return
+		}
+	}
+	login := ce.Bridge.GetCachedUserLoginByID(portal.Receiver)
+	if login == nil || login.UserMXID != ce.User.MXID {
+		ce.Reply(unavailable)
 		return
 	}
-	const usage = "Usage: `$cmdprefix inline-open-replies <message link>`"
-	if len(ce.Args) != 1 {
-		ce.Reply(usage)
+	ic, ok := login.Client.(*InlineClient)
+	if !ok {
+		ce.Reply(unavailable)
 		return
 	}
-	link, err := id.ParseMatrixURIOrMatrixToURL(ce.Args[0])
-	if err != nil || link.EventID() == "" || link.RoomID() == "" {
-		ce.Reply(usage)
+	row, err := ce.Bridge.DB.Message.GetPartByMXID(ce.Ctx, target)
+	if err != nil {
+		ce.Log.Err(err).Msg("Failed to look up inline-open-replies target")
+		ce.Reply(retry)
 		return
 	}
-	answer, err := openReplies(ce, link)
+	parent, messageID, err := ic.validatedTarget(portal, row)
+	if err != nil || row.HasFakeMXID() {
+		ce.Reply(unavailable)
+		return
+	}
+	answer, err := ic.openReplies(ce.Ctx, portal.MXID, row, parent, messageID)
 	if isFinalInlineError(err) {
-		ce.Reply(noReplies)
+		answer = noReplies
 	} else if err != nil {
 		ce.Log.Err(err).Msg("Failed to open Inline replies")
-		ce.Reply("Couldn't open the replies. Try again later.")
-	} else {
+		answer = retry
+	}
+	if ce.Portal == nil {
 		ce.Reply("%s", answer)
+		return
+	}
+	rel := (&event.RelatesTo{}).SetReplyTo(target)
+	if row.ThreadRoot != "" {
+		if scope, err := ic.threadReadScope(ce.Ctx, row.Room, parent, row.ThreadRoot); err == nil {
+			rel.SetThread(scope.threadRoot, "")
+		}
+	}
+	content := &event.MessageEventContent{MsgType: event.MsgNotice, Body: answer, RelatesTo: rel}
+	if _, err := ce.Bot.SendMessage(ce.Ctx, ce.OrigRoomID, event.EventMessage, &event.Content{Parsed: content}, nil); err != nil {
+		ce.Log.Err(err).Msg("Failed to reply to inline-open-replies")
 	}
 }
 
-func openReplies(ce *commands.Event, link *id.MatrixURI) (string, error) {
-	ctx := ce.Ctx
-	row, err := ce.Bridge.DB.Message.GetPartByMXID(ctx, link.EventID())
-	if err != nil || row == nil || row.HasFakeMXID() {
-		return noReplies, err
-	}
-	login := ce.Bridge.GetCachedUserLoginByID(row.Room.Receiver)
-	if login == nil || login.UserMXID != ce.User.MXID {
-		return noReplies, nil
-	}
-	ic, ok := login.Client.(*InlineClient)
-	if !ok || !ic.IsLoggedIn() {
+func (ic *InlineClient) openReplies(ctx context.Context, room id.RoomID, row *database.Message, parent, messageID int64) (string, error) {
+	if !ic.IsLoggedIn() {
 		return "", errors.New("source account is not logged in to Inline")
-	}
-	portal, err := ce.Bridge.GetExistingPortalByKey(ctx, row.Room)
-	if err != nil || portal == nil || portal.MXID != link.RoomID() {
-		return noReplies, err
-	}
-	parent, messageID, err := parseMessageID(row.ID)
-	if err != nil {
-		return noReplies, nil
 	}
 	msg, err := ic.inlineMessage(ctx, parent, messageID)
 	if err != nil || msg == nil || msg.Metadata.ReplyThread == nil {
@@ -108,7 +147,7 @@ func openReplies(ce *commands.Event, link *id.MatrixURI) (string, error) {
 		}
 		if place.threaded() {
 			_, err := ic.Sidecar.ChatParticipants(ctx, sidecar.ChatParticipantsRequest{ChatID: child})
-			return "Replies to that message belong in its thread: " + portal.MXID.EventURI(row.MXID).MatrixToURL(), err
+			return "Replies to that message belong in its thread: " + room.EventURI(row.MXID).MatrixToURL(), err
 		}
 	}
 	if ic.dmOnly {

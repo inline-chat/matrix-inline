@@ -73,7 +73,7 @@ and reading a thread the account never opened changes nothing in Inline.
 - A thread inside a thread, a subthread that isn't about one message, and a
   followed thread whose original message or parent chat isn't available keep a
   room of their own. A thread the account never opened gets no room, unless
-  `inline-open-replies` opens it from a link to its original message.
+  `inline-open-replies` opens it.
 - After an upgrade, a thread that was already quiet appears on its next reply,
   with up to 20 of its latest messages. Backfill of a new room brings up to 50
   per thread, set by `backfill.threads.max_initial_messages`.
@@ -89,6 +89,25 @@ and reading a thread the account never opened changes nothing in Inline.
 
 Inline doesn't tell Matrix clients which threads the account follows. Each
 client decides which threads notify.
+
+### Opening replies
+
+In a bridged Matrix room, choose **Reply** on the message and send
+`!inline inline-open-replies`. The bridge deletes the command and replies to
+the selected message in the same chat or thread, or in the main timeline if
+the thread's first message is no longer in Matrix.
+If you type the command in a thread without choosing **Reply**, your app may
+supply another message in the thread as a fallback reply target. The bridge
+uses that target.
+
+Everyone in the Matrix room can see the answer, including the link to the
+replies' own room. That room is invitation-only. If your app can copy message
+links, you can instead send `inline-open-replies <message link>` in your
+private bridge management room.
+
+Both forms link to the original message if the replies belong in a Matrix
+thread. Otherwise the bridge opens only the selected reply chat. A missing
+chat and a chat your Inline account can't access give the same answer.
 
 ## People and chat creation
 
@@ -209,15 +228,16 @@ per type. Malformed events still stall the stream.
 
 Source read intents are stored durably per login and account namespace. With the
 supported double-puppet transport, the bridge sends private read/fully-read
-markers only for a verified prefix of the Matrix timeline. An unread or unmapped
-event is a barrier, including unknown message types. Inspection is limited to
+markers only for a verified prefix of the Matrix timeline. An unread message or an
+unknown message type normally stops the marker. Inspection is limited to
 20 pages of 500 events and a five-second deadline; unproven work remains pending
 and retries during dialog scans. Large or partially mapped timelines can delay
 read projection.
 
-Verified plaintext edits by the original sender can be traversed. Encrypted or
-unverifiable edits, and redacted events whose durable mapping has been removed,
-remain barriers.
+In both directions, read sync skips unmapped events that are redacted or
+sent by the bridge bot, even in encrypted rooms. Other unmapped messages
+stop read sync unless they are verified plaintext edits by the original
+sender. Encrypted or unverifiable edits still stop it.
 
 In the other direction, an explicit public Matrix receipt needs a real mapped
 event, completed source history coverage through that message, and verified

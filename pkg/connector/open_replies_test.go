@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 	"maunium.net/go/mautrix"
@@ -55,7 +56,13 @@ func (b *threadBridge) openReplies(room id.RoomID, event id.EventID) []sentEvent
 
 func (b *threadBridge) openAs(user *bridgev2.User, room id.RoomID, eventID id.EventID) []sentEvent {
 	b.t.Helper()
+	return b.runOpenCommand(user, room, "inline-open-replies "+b.room.MXID.EventURI(eventID).MatrixToURL(), "")
+}
+
+func (b *threadBridge) runOpenCommand(user *bridgev2.User, room id.RoomID, command string, target id.EventID) []sentEvent {
+	b.t.Helper()
 	br := b.UserLogin.Bridge
+	br.Config.CommandPrefix = defaultCommandPrefix
 	b.matrix.members = map[id.UserID]*event.MemberEventContent{
 		user.MXID:            {Membership: event.MembershipJoin},
 		br.Bot.GetMXID():     {Membership: event.MembershipJoin},
@@ -63,13 +70,29 @@ func (b *threadBridge) openAs(user *bridgev2.User, room id.RoomID, eventID id.Ev
 	}
 	user.ManagementRoom = managementRoom
 	user.Permissions = bridgeconfig.PermissionLevelUser
+	user.Permissions.Admin = strings.HasPrefix(command, "doin ")
 	br.Commands = commands.NewProcessor(br)
 	registerInlineCommands(br)
-	br.Commands.Handle(b.t.Context(), room, "$cmd", user, "inline-open-replies "+b.room.MXID.EventURI(eventID).MatrixToURL(), "")
+	br.Commands.Handle(b.t.Context(), room, "$cmd", user, command, target)
 	if b.inline.creates != 0 {
 		b.t.Fatal("created a reply chat in Inline")
 	}
 	return b.matrix.out.take()
+}
+
+func (b *threadBridge) openByReply(target, root id.EventID, want string) []sentEvent {
+	b.t.Helper()
+	b.setLoggedIn(true)
+	sent := b.runOpenCommand(b.UserLogin.User, b.room.MXID, "inline-open-replies", target)
+	if len(sent) < 2 || sent[0].redacts != "$cmd" || sent[0].room != b.room.MXID {
+		b.t.Fatalf("expected command redaction first, got %+v", sent)
+	}
+	b.wantNotice(sent[len(sent)-1:], b.room.MXID, want)
+	rel := sent[len(sent)-1].message.RelatesTo
+	if rel == nil || rel.GetReplyTo() != target || rel.IsFallingBack || rel.EventID != root || (root != "" && rel.Type != event.RelThread) || (root == "" && rel.Type != "") {
+		b.t.Fatalf("unexpected reply relation: %+v", rel)
+	}
+	return sent[1 : len(sent)-1]
 }
 
 func nestedReplies(t *testing.T) *threadBridge {
@@ -90,7 +113,7 @@ func nestedReplies(t *testing.T) *threadBridge {
 
 func (b *threadBridge) wantNotice(sent []sentEvent, room id.RoomID, body string) {
 	b.t.Helper()
-	if len(sent) != 1 || sent[0].room != room || sent[0].message.Body != body {
+	if len(sent) != 1 || sent[0].room != room || sent[0].message == nil || sent[0].message.MsgType != event.MsgNotice || sent[0].message.Body != body {
 		b.t.Fatalf("want %q in %s, got %+v", body, room, sent)
 	}
 }
@@ -113,7 +136,7 @@ func TestOpenRepliesLoggedOut(t *testing.T) {
 }
 
 func TestOpenRepliesOnlySelectedChat(t *testing.T) {
-	for _, name := range []string{"hidden", "ID only"} {
+	for _, name := range []string{"hidden", "ID only", "by reply"} {
 		t.Run(name, func(t *testing.T) {
 			b := nestedReplies(t)
 			if name == "ID only" {
@@ -122,7 +145,16 @@ func TestOpenRepliesOnlySelectedChat(t *testing.T) {
 				}
 			}
 			b.inline.takeCalls()
-			sent := b.openReplies(managementRoom, "$sent1")
+			var sent []sentEvent
+			if name == "by reply" {
+				sent = b.openByReply("$sent1", "$root", "Replies to that message are in their own room: "+id.RoomID("!80:example.org").URI().MatrixToURL())
+			} else {
+				sent = b.openReplies(managementRoom, "$sent1")
+				if len(sent) != 2 || sent[1].room != managementRoom || !strings.Contains(sent[1].message.Body, sent[0].room.URI().MatrixToURL()) {
+					t.Fatalf("want one reply and a room link, got %+v", sent)
+				}
+				sent = sent[:1]
+			}
 			var participants int
 			for _, call := range b.inline.takeCalls() {
 				if call == "/rpc/chat/participants" {
@@ -132,16 +164,10 @@ func TestOpenRepliesOnlySelectedChat(t *testing.T) {
 			if participants > 2 {
 				t.Errorf("got %d participant requests, want at most two", participants)
 			}
-			if len(sent) != 2 {
-				for _, s := range sent {
-					t.Log(s.message.Body)
-				}
-				t.Fatalf("want one reply and a room link, got %d", len(sent))
-			}
-			room := sent[0].room
-			if room != "!80:example.org" || sent[0].message.Body != "80/1" || sent[1].room != managementRoom || !strings.Contains(sent[1].message.Body, room.URI().MatrixToURL()) {
+			if len(sent) != 1 || sent[0].room != "!80:example.org" || sent[0].message.Body != "80/1" {
 				t.Fatalf("unexpected events: %+v", sent)
 			}
+			room := sent[0].room
 			if exists, err := b.hasMatrixRoom(t.Context(), 81); err != nil || exists {
 				t.Fatalf("sibling room: %v, %v", exists, err)
 			}
@@ -241,6 +267,9 @@ func TestOpenRepliesOrdinaryThread(t *testing.T) {
 	b.inline.messages[7] = []sidecar.MessageRecord{b.original()}
 	b.wantNotice(b.openReplies(managementRoom, "$root"), managementRoom, "Replies to that message belong in its thread: "+b.room.MXID.EventURI("$root").MatrixToURL())
 	link := b.room.MXID.EventURI("$root").MatrixToURL()
+	if extra := b.openByReply("$root", "", "Replies to that message belong in its thread: "+link); len(extra) != 0 {
+		t.Fatalf("unexpected events: %+v", extra)
+	}
 	b.UserLogin.Bridge.Commands.Handle(t.Context(), managementRoom, "$cmd2", b.UserLogin.User, "inline-open-replies "+link+"?via=example.org", "")
 	b.wantNotice(b.matrix.out.take(), managementRoom, "Replies to that message belong in its thread: "+link)
 	b.inline.deleted[70] = true
@@ -266,7 +295,7 @@ func TestOpenRepliesExistingThreadWithHiddenParent(t *testing.T) {
 func TestOpenRepliesParticipantsRefused(t *testing.T) {
 	b := nestedReplies(t)
 	b.inline.refuseParticipants = 80
-	b.wantNotice(b.openReplies(managementRoom, "$sent1"), managementRoom, noReplies)
+	b.openByReply("$sent1", "$root", noReplies)
 	b.stored(textMessage(80, 2, 2200))
 	saved, err := b.UserLogin.Bridge.DB.Portal.GetByKey(t.Context(), b.portalKeyForChat(80))
 	mustNoError(t)(err)
@@ -279,7 +308,7 @@ func TestOpenRepliesRefused(t *testing.T) {
 	t.Run("room creation failed", func(t *testing.T) {
 		b := nestedReplies(t)
 		b.matrix.out.createErr = errors.New("unavailable")
-		b.wantNotice(b.openReplies(managementRoom, "$sent1"), managementRoom, "Couldn't open the replies. Try again later.")
+		b.openByReply("$sent1", "$root", "Couldn't open the replies. Try again later.")
 		saved, err := b.UserLogin.Bridge.DB.Portal.GetByKey(t.Context(), b.portalKeyForChat(80))
 		mustNoError(t)(err)
 		if saved != nil && saved.Metadata.(*PortalMetadata).Opened {
@@ -318,16 +347,36 @@ func TestOpenRepliesRefused(t *testing.T) {
 	mustNoError(t)(err)
 	b.inline.refuseChat = 0
 	b.inline.takeCalls()
-	b.wantNotice(b.openReplies(b.room.MXID, "$sent1"), b.room.MXID, "Send this in your management room with the bridge bot.")
+	const usage = "Reply to an Inline message with `!inline inline-open-replies`."
+	const unavailable = "That message isn't bridged to your Inline account."
+	const hint = " Reply to a bridged message in a chat your Inline account can access."
+	check := func(user *bridgev2.User, room id.RoomID, command string, target id.EventID, want string) {
+		t.Helper()
+		sent := b.runOpenCommand(user, room, command, target)
+		if len(sent) != 2 || sent[0].redacts != "$cmd" || sent[0].room != room {
+			t.Fatalf("expected redaction and notice, got %+v", sent)
+		}
+		b.wantNotice(sent[1:], room, want)
+	}
+	user := b.UserLogin.User
+	check(user, b.room.MXID, "inline-open-replies", "", usage)
+	check(user, b.room.MXID, "inline-open-replies extra", "$sent1", usage)
+	check(user, b.room.MXID, "inline-open-replies", "$unknown", unavailable+hint)
+	check(user, managementRoom, "doin "+string(b.room.MXID)+" inline-open-replies", "$sent1", usage)
+	link := b.room.MXID.EventURI("$sent1").MatrixToURL()
+	const elsewhere = "!elsewhere:example.org"
+	b.wantNotice(b.runOpenCommand(user, elsewhere, "doin "+string(managementRoom)+" inline-open-replies "+link, ""), elsewhere, "Send this in your management room with the bridge bot.")
 	br := b.UserLogin.Bridge
 	must := mustNoError(t)
-	must(br.DB.User.Insert(t.Context(), &database.User{MXID: "@other:example.org"}))
+	guest, err := br.GetUserByMXID(t.Context(), "@other:example.org")
+	must(err)
+	check(guest, b.room.MXID, "inline-open-replies", "$sent1", unavailable+hint)
 	must(br.DB.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "43", UserMXID: "@other:example.org", Metadata: &UserLoginMetadata{}}))
 	other, err := br.GetExistingUserLoginByID(t.Context(), "43")
 	must(err)
 	t.Cleanup(other.BridgeState.Destroy)
 	other.Client.(*InlineClient).setLoggedIn(true)
-	b.wantNotice(b.openAs(other.User, managementRoom, "$sent1"), managementRoom, missing)
+	b.wantNotice(b.openAs(other.User, managementRoom, "$sent1"), managementRoom, unavailable)
 	if calls := b.inline.takeCalls(); len(calls) > 0 {
 		t.Fatalf("unexpected Inline lookup: %v", calls)
 	}
@@ -352,5 +401,29 @@ func TestOpenRepliesIdentityRetry(t *testing.T) {
 	b.retryIdentityProjection(t.Context())
 	if b.identityRetryCursor != 80 {
 		t.Fatal("skipped opened hidden room")
+	}
+}
+
+func TestReadsAcrossOpenRepliesCommand(t *testing.T) {
+	b := newThreadBridge(t)
+	ctx := t.Context()
+	scope, _, err := b.readScopeForChat(ctx, 7)
+	mustNoError(t)(err)
+	messages := b.room.Bridge.DB.Message
+	mustNoError(t)(messages.Insert(ctx, &database.Message{ID: makeMessageID(7, 12), Room: scope.key, SenderID: "7", MXID: "$next", Timestamp: time.Unix(101, 0), Metadata: &MessageMetadata{}}))
+	bot := b.matrix.out.GetMXID()
+	timeline := []*event.Event{
+		{ID: "$root", Type: event.EventEncrypted},
+		{ID: "$command", Type: event.EventEncrypted, Sender: b.UserLogin.UserMXID, Unsigned: event.Unsigned{RedactedBecause: &event.Event{Type: event.EventRedaction, Sender: bot}}},
+		{ID: "$notice", Type: event.EventEncrypted, Sender: bot},
+		{ID: "$next", Type: event.EventEncrypted},
+	}
+	prefix, err := verifiedReadPrefix(ctx, timeline, scope, 12, messages.GetPartByMXID)
+	if err != nil || prefix != "$next" {
+		t.Errorf("read prefix = %s, %v; want $next", prefix, err)
+	}
+	readTo, safe, err := verifiedSourceReadReceipt(ctx, timeline, scope, "$next", 12, messages.GetPartByMXID)
+	if err != nil || !safe || readTo != 12 {
+		t.Errorf("source receipt = %d, %v, %v; want 12, true, nil", readTo, safe, err)
 	}
 }
