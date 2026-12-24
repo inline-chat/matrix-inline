@@ -47,6 +47,11 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 		}
 		return final(event.MessageStatusNoPermission, "You don't have permission to do that in this Inline chat.")
 	case "InvalidInput", "Unsupported":
+		if sidecarErr.Reason == sidecar.ReasonChildThreads {
+			const blocked = "This chat still has child threads. Nothing was deleted. Review them in Inline before deleting this chat."
+			status.InternalError = fmt.Errorf("%s (%w)", blocked, status.InternalError)
+			return final(event.MessageStatusUnsupported, blocked)
+		}
 		return final(event.MessageStatusUnsupported, map[inlineAction]string{
 			actionSend:   "Inline doesn't accept this message.",
 			actionEdit:   "Inline doesn't accept this edit.",
