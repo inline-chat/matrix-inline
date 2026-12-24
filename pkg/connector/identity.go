@@ -3,7 +3,6 @@ package connector
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
@@ -85,8 +84,6 @@ const (
 	autoDeleteClosing = ". Reply threads under a deleted message are deleted too, even if they have recent replies."
 )
 
-var autoDeletePattern = regexp.MustCompile(`(\n\n)?` + regexp.QuoteMeta(autoDeleteOpening) + `[^.\n]+` + regexp.QuoteMeta(autoDeleteClosing))
-
 func autoDeleteWarning(period int32) string {
 	if period > 0 {
 		days := exfmt.DurationCustom(time.Duration(period)*time.Second, nil, exfmt.Day)
@@ -95,9 +92,18 @@ func autoDeleteWarning(period int32) string {
 	return ""
 }
 
-func withoutAutoDeleteWarning(topic string) string {
-	text := autoDeletePattern.ReplaceAllString(topic, "")
-	if strings.HasPrefix(topic, autoDeleteOpening) && text != topic {
+func withoutAutoDeleteWarning(topic string, saved, incoming int32) string {
+	topic = removeTopicWarning(topic, autoDeleteWarning(saved))
+	return removeTopicWarning(topic, autoDeleteWarning(incoming))
+}
+
+func removeTopicWarning(topic, warning string) string {
+	if warning == "" {
+		return topic
+	}
+	text := strings.ReplaceAll(topic, "\n\n"+warning, "")
+	text = strings.ReplaceAll(text, warning, "")
+	if strings.HasPrefix(topic, warning) {
 		return strings.TrimLeft(text, " \n")
 	}
 	return text
@@ -154,7 +160,7 @@ func (ic *InlineClient) updateTopic(ctx context.Context, portal *bridgev2.Portal
 	}
 	topic := ""
 	if meta.UserTopic {
-		topic = withoutAutoDeleteWarning(portal.Topic)
+		topic = withoutAutoDeleteWarning(portal.Topic, meta.AutoDeletePeriod, period)
 	} else {
 		if dialog.Description != nil {
 			topic = strings.TrimSpace(*dialog.Description)
@@ -168,7 +174,7 @@ func (ic *InlineClient) updateTopic(ctx context.Context, portal *bridgev2.Portal
 					return changed
 				}
 				if meta.OwnedChildTopic != "" {
-					topic = withoutAutoDeleteWarning(meta.OwnedChildTopic)
+					topic = withoutAutoDeleteWarning(meta.OwnedChildTopic, meta.AutoDeletePeriod, period)
 				}
 			} else {
 				link := "https://matrix.to/#/" + string(parent.MXID)
