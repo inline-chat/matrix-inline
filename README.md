@@ -176,7 +176,8 @@ own ack. The default command prefix is `!inline`. In a thread, typing the
 command without choosing **Reply** may target another message in the thread,
 depending on your app.
 
-The bridge deletes the command. **Everyone in the Matrix room can see the
+The bridge deletes the command and replies to the selected message in its
+chat or thread. **Everyone in the Matrix room can see the
 answer**, including the names of people who acked and whether you did.
 If your app can copy a message link, you can instead send
 `inline-ack <message link> [set|clear]` in your bridge management room.

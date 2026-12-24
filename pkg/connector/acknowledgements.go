@@ -83,7 +83,20 @@ func fnInlineAck(ce *commands.Event) {
 	if err != nil {
 		reply = inlineMutationError(actionAck, err).Message
 	}
-	ce.ReplyAdvanced(fitPlainText(reply), false, false)
+	if ce.Portal == nil {
+		ce.ReplyAdvanced(fitPlainText(reply), false, false)
+		return
+	}
+	rel := (&event.RelatesTo{}).SetReplyTo(target)
+	if part.ThreadRoot != "" {
+		if scope, err := ic.threadReadScope(ce.Ctx, part.Room, chatID, part.ThreadRoot); err == nil {
+			rel.SetThread(scope.threadRoot, "")
+		}
+	}
+	content := &event.MessageEventContent{MsgType: event.MsgNotice, Body: fitPlainText(reply), RelatesTo: rel}
+	if _, err := ce.Bot.SendMessage(ce.Ctx, ce.OrigRoomID, event.EventMessage, &event.Content{Parsed: content}, nil); err != nil {
+		ce.Log.Err(err).Msg("Failed to reply to inline-ack")
+	}
 }
 
 func fitPlainText(text string) string {

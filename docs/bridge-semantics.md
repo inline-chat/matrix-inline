@@ -92,7 +92,8 @@ client decides which threads notify.
 ## Message acks
 
 In a bridged Matrix room, choose **Reply** on the message and send
-`!inline inline-ack`. The bridge deletes the command and answers in the room.
+`!inline inline-ack`. The bridge deletes the command and replies to the selected
+message in the same chat or thread.
 Everyone there can see who acked the message by name and whether you did.
 A reply to a thread message targets that message in its own Inline chat.
 If you type the command in a thread without choosing **Reply**, your app may

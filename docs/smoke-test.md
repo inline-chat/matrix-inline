@@ -73,6 +73,7 @@ Verify both directions:
 
 1. In an encrypted bridged room, choose **Reply** on a thread message someone
    else sent and send `!inline inline-ack`. Confirm the command disappears and
+   the bot replies to that message in the same thread. Check that
    everyone in the Matrix room can see the answer, including the names of
    people who acked and whether you did. Depending on the app, typing the
    command in a thread without choosing **Reply** may target another message

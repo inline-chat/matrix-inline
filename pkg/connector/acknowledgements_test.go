@@ -183,7 +183,7 @@ func TestInlineAckReplies(t *testing.T) {
 	br.Commands = commands.NewProcessor(br)
 	registerInlineCommands(br)
 	user := ce.User
-	run := func(command string, target id.EventID, notice string) {
+	run := func(command string, target id.EventID, notice string) *event.RelatesTo {
 		t.Helper()
 		br.Commands.Handle(t.Context(), b.room.MXID, "$command", user, command, target)
 		sent := b.matrix.out.take()
@@ -193,9 +193,16 @@ func TestInlineAckReplies(t *testing.T) {
 		if got := sent[1].message.Body; got != notice {
 			t.Fatalf("notice = %q, want %q", got, notice)
 		}
+		return sent[1].message.RelatesTo
 	}
-	run("inline-ack", "$root", "Nobody has acked this message.")
-	run("inline-ack set", "$sent1", "You acked this message.")
+	main := run("inline-ack", "$root", "Nobody has acked this message.")
+	if main == nil || main.GetReplyTo() != "$root" || main.Type != "" || main.IsFallingBack {
+		t.Fatalf("main chat reply = %+v", main)
+	}
+	rel := run("inline-ack set", "$sent1", "You acked this message.")
+	if rel == nil || rel.GetReplyTo() != "$sent1" || rel.Type != event.RelThread || rel.EventID != "$root" || rel.IsFallingBack {
+		t.Fatalf("thread reply = %+v", rel)
+	}
 	run("inline-ack clear", "$sent1", "Your ack is cleared.")
 	thread := sidecar.MessageAcksRequest{ChatID: 70, MessageID: 71}
 	want := []sidecar.AcknowledgeMessageRequest{
