@@ -3212,8 +3212,7 @@ func (ic *InlineClient) chatInfoForChat(ctx context.Context, chatID int64, name 
 	if dialog.SpaceID != nil {
 		// Without participants, workspace roles can still show that an admin was
 		// demoted. The empty list carries only power levels, not membership.
-		members := info.Members
-		if members == nil {
+		if info.Members == nil {
 			hasRoom, err := ic.hasMatrixRoom(ctx, chatID)
 			if err != nil {
 				return nil, err
@@ -3222,12 +3221,9 @@ func (ic *InlineClient) chatInfoForChat(ctx context.Context, chatID int64, name 
 				// Keep Members nil so bridgev2 invites the login at room creation.
 				return info, nil
 			}
-			members = &bridgev2.ChatMemberList{}
+			info.Members = &bridgev2.ChatMemberList{}
 		}
-		ic.applyWorkspaceDeleteRule(ctx, *dialog.SpaceID, chatID, members)
-		if members.PowerLevels != nil {
-			info.Members = members
-		}
+		ic.applyWorkspaceDeleteRule(ctx, *dialog.SpaceID, chatID, info.Members)
 	}
 	return info, nil
 }

@@ -101,14 +101,8 @@ func (ic *InlineClient) workspaceAdminSet(ctx context.Context, spaceID int64) (m
 			return nil, err
 		}
 		for _, member := range page.Members {
-			if member.Role == nil {
-				continue
-			}
-			switch *member.Role {
-			case "member":
-				admins[member.UserID] = false
-			case "admin", "owner":
-				admins[member.UserID] = true
+			if member.Role != nil {
+				admins[member.UserID] = *member.Role == "admin" || *member.Role == "owner"
 			}
 		}
 		complete = page.Complete
