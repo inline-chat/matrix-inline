@@ -436,9 +436,11 @@ func TestThreadHistoryBeyondTenPages(t *testing.T) {
 	mustNoError(t)(b.syncDialogs(t.Context(), false))
 	b.wantReplies(ids[:451]...)
 	b.wantCheckpoint(451)
+
+	b.stored(b.reply(453, 2000))
 	mustNoError(t)(b.syncDialogs(t.Context(), false))
-	b.wantReplies(ids[451:]...)
-	b.wantCheckpoint(452)
+	b.wantReplies(452, 453)
+	b.wantCheckpoint(453)
 }
 
 func TestListedThreadWaitsForRoot(t *testing.T) {
@@ -522,6 +524,33 @@ func TestRecreatedParentRoomRestoresThreadOnOriginalSync(t *testing.T) {
 	b.wantReplies(ids...)
 }
 
+// The new room lacks the original, so placing the opened thread restores it.
+func TestRecreatedParentRoomRestoresThreadOnDialogSync(t *testing.T) {
+	b, _ := loadedThread(t, 3)
+	ctx := t.Context()
+	must := mustNoError(t)
+	b.inline.messages[7] = []sidecar.MessageRecord{b.original()}
+	b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70, StructureKnown: true, ParentChatID: int64Ptr(7), ParentMessageID: int64Ptr(11), LastMessageID: int64Ptr(3)}
+	must(b.room.Delete(ctx))
+	b.createParentRoom("!recreated:example.org")
+	must(b.UserLogin.Bridge.DB.Message.DeleteAllParts(ctx, b.room.Receiver, makeMessageID(7, 11)))
+	for range 2 {
+		must(b.syncDialogs(ctx, true))
+		must(b.syncDialogs(ctx, false))
+	}
+	sent := b.matrix.out.take()
+	var got []string
+	for i, evt := range sent {
+		got = append(got, evt.message.Body)
+		if i > 0 && evt.message.RelatesTo.GetThreadParent() != sent[0].id {
+			t.Fatalf("sent %+v, want a reply under the restored original", evt.message)
+		}
+	}
+	if want := []string{"7/11", "70/1", "70/2", "70/3"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("posted %v, want %v", got, want)
+	}
+}
+
 func TestRecreatedParentRoomGetsAllThreadReplies(t *testing.T) {
 	b, ids := loadedThread(t, 120)
 	ctx := t.Context()
@@ -562,7 +591,6 @@ func TestLongThreadContinuesAfterBackfill(t *testing.T) {
 		}
 		return ""
 	}
-	must(b.syncDialogs(ctx, true))
 	if err := b.syncDialogs(ctx, false); !isRateLimitedError(err) {
 		t.Fatalf("expected rate limit, got %v", err)
 	}
@@ -570,8 +598,6 @@ func TestLongThreadContinuesAfterBackfill(t *testing.T) {
 	b.wantCheckpoint(51)
 	b.inline.historyError = nil
 	b.inline.historyCalls = nil
-	b.stored(b.reply(121, 2000))
-	b.wantReplies(121)
 
 	b.InlineClient = &InlineClient{UserLogin: b.UserLogin, AccountID: b.AccountID, Sidecar: b.Sidecar, dialogs: map[int64]sidecar.DialogRecord{7: b.inline.dialogs[7]}}
 	b.UserLogin.Client = b.InlineClient

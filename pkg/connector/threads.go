@@ -150,6 +150,9 @@ func (ic *InlineClient) bridgeThreadRoot(ctx context.Context, parentKey networki
 		if err := eventHandlingResultError("thread original", result); err != nil {
 			return nil, err
 		}
+		if err := ic.resetThreadCheckpoint(ctx, thread.ChatID); err != nil {
+			return nil, err
+		}
 		return ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, parentKey.Receiver, makeMessageID(message.ChatID, message.MessageID))
 	}
 	return nil, nil
@@ -403,6 +406,13 @@ func (ic *InlineClient) markThread(chatID int64, root networkid.MessageID) {
 		ic.behindThreads = make(map[int64]networkid.MessageID)
 	}
 	ic.behindThreads[chatID] = root
+}
+
+func (ic *InlineClient) threadBehind(chatID int64) bool {
+	ic.mu.RLock()
+	defer ic.mu.RUnlock()
+	_, behind := ic.behindThreads[chatID]
+	return behind
 }
 
 // A failed child must not hold up its siblings or the parent history page.
@@ -724,6 +734,7 @@ func (ic *InlineClient) prepareThreadBackfill(ctx context.Context, original side
 	if err := ic.rememberReplyThread(ctx, sidecar.ReplyThreadAnchor{ChatID: thread.ChatID, ParentChatID: original.ChatID, ParentMessageID: original.MessageID}); err != nil {
 		return false, err
 	}
+	ic.markThread(thread.ChatID, makeMessageID(original.ChatID, original.MessageID))
 	return true, ic.resetThreadCheckpoint(ctx, thread.ChatID)
 }
 

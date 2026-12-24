@@ -3453,7 +3453,7 @@ func (ic *InlineClient) queueInlineMessage(ctx context.Context, msg sidecar.Mess
 		// connects; on its own that would drop one old reply into every thread.
 		if replies, err := ic.bridgedReplies(ctx, place, msg.ChatID); err != nil {
 			return bridgev2.EventHandlingResultFailed.WithError(err)
-		} else if len(replies) == 0 {
+		} else if len(replies) == 0 || ic.threadBehind(msg.ChatID) {
 			return bridgev2.EventHandlingResultIgnored
 		}
 	}
