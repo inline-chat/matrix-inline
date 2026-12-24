@@ -86,7 +86,7 @@ func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2
 	meta := portalIdentityMetadata(portal)
 	changed := !int64PtrEqual(meta.InlineParentChatID, dialog.ParentChatID) || !int64PtrEqual(meta.InlineParentMessageID, dialog.ParentMessageID)
 	meta.InlineParentChatID, meta.InlineParentMessageID = dialog.ParentChatID, dialog.ParentMessageID
-	if meta.UserTopic || (portal.MXID == "" && portal.Topic != "" && (!meta.ChildTopicOwned || portal.Topic != meta.OwnedChildTopic)) {
+	if meta.UserTopic || (portal.Topic != "" && (!meta.ChildTopicOwned || portal.Topic != meta.OwnedChildTopic)) {
 		return changed
 	}
 	topic := ""
@@ -94,8 +94,7 @@ func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2
 		topic = strings.TrimSpace(*dialog.Description)
 	}
 	if dialog.ParentChatID != nil && *dialog.ParentChatID > 0 {
-		checkRevocation := portal.MXID != "" || meta.ChildTopicOwned
-		parent, err := ic.accessibleMappedParent(ctx, *dialog.ParentChatID, checkRevocation)
+		parent, err := ic.accessibleMappedParent(ctx, *dialog.ParentChatID, meta.ChildTopicOwned)
 		if err != nil {
 			// Only a refused parent can strip a bridge-owned link. A failed
 			// session or a missing local mapping says nothing about access.
@@ -146,14 +145,12 @@ func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2
 				portal.Topic, portal.TopicSet = topic, true
 				return true
 			}
-			// Matrix may have accepted a write before the portal was saved.
-			if !meta.ChildTopicOwned || meta.OwnedChildTopic != topic {
-				meta.ChildTopicOwned, meta.OwnedChildTopic = true, topic
-				changed = true
-			}
 			if topic != portal.Topic {
 				portal.Topic, portal.TopicSet = topic, true
 				changed = true
+				if topic != "" && (!meta.ChildTopicOwned || topic != meta.OwnedChildTopic) {
+					return changed
+				}
 			}
 		}
 	}
@@ -175,8 +172,7 @@ func (ic *InlineClient) accessibleMappedParent(ctx context.Context, chatID int64
 	if ic.UserLogin == nil || ic.UserLogin.Bridge == nil || ic.Sidecar == nil {
 		return nil, nil
 	}
-	// A new topic needs a mapped parent. An existing room may still have
-	// an unsaved link even after the parent mapping is gone.
+	// A bridge-owned topic may still link to a parent whose mapping is gone.
 	parent, err := ic.mappedParent(ctx, chatID)
 	if parent == nil && !checkRevocation {
 		return nil, err
