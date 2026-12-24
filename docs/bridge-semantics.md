@@ -105,6 +105,27 @@ Deleting a thread or channel room from Matrix deletes it in Inline for every
 participant, so rooms offer only "delete for everyone". A "delete for me"
 request fails without changing Inline.
 
+## Clearing a chat's history
+
+Send this in the bridged room to delete its chat's messages in Inline for
+everyone:
+
+```text
+inline-clear-history <days|all> [--threads]
+```
+
+`<days>` keeps the last 1 to 36500 days; `all` keeps nothing. Either person can
+clear a DM. A thread or channel can be cleared by its creator or, in a
+workspace, by an admin or owner. Anyone else gets a reply saying who can.
+
+- `--threads` also deletes the reply threads on the deleted messages, including
+  any recent replies in them. Without it, those threads and their replies stay
+  in Inline and Matrix, without their original message.
+- Sent inside a Matrix thread, the command still clears the room's whole chat,
+  not just that thread.
+- The bridge replies once Inline accepts the clear. The room's copies disappear
+  when Inline's update arrives.
+
 ## Rich messages, edits and media
 
 Supported formatting includes bold, italic, underline, strikethrough, code,
