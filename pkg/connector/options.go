@@ -170,14 +170,14 @@ func connectorForLogin(login *bridgev2.UserLogin) *InlineConnector {
 	return nil
 }
 
-// A new room starts muted when Inline already mutes the chat, or when it is a
-// workspace channel and mute_channels_by_default is on. Only room creation
-// applies it (see chatInfoForPortal), so a later unmute in Matrix stays.
+// mutedAtCreation checks the DM's own setting and the operator's channel
+// default. For non-DMs, inheritedMute reads the chat's own setting from
+// the stored record before checking its parents.
 func (ic *InlineClient) mutedAtCreation(dialog sidecar.DialogRecord) bool {
-	if dialog.NotificationMode != nil && *dialog.NotificationMode == string(sidecar.DialogNotificationNone) {
-		return true
+	if isDMDialog(dialog) {
+		return dialog.NotificationMode != nil && *dialog.NotificationMode == string(sidecar.DialogNotificationNone)
 	}
-	return ic.muteChannelsByDefault && !isDMDialog(dialog) && dialog.SpaceID != nil
+	return ic.muteChannelsByDefault && dialog.SpaceID != nil
 }
 
 // The creation mute comes back from Matrix as a mute event. Recording it lets

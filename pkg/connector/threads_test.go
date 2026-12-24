@@ -716,6 +716,8 @@ func TestBackfillBringsThreadsAlong(t *testing.T) {
 func TestThreadRoomInheritsTheParentsMute(t *testing.T) {
 	none, all, mentions := "none", "all", "mentions"
 	child := sidecar.DialogRecord{ChatID: 70, StructureKnown: true, ParentChatID: int64Ptr(7)}
+	muted := child
+	muted.NotificationMode = &none
 	loud := child
 	loud.NotificationMode = &all
 	channel := loud
@@ -731,6 +733,7 @@ func TestThreadRoomInheritsTheParentsMute(t *testing.T) {
 		// The fixture caches chat 7 without a setting, behind the adapter.
 		{"muted parent, subthread", child, sidecar.DialogRecord{NotificationMode: &none}, true},
 		{"stored all, cached without setting", child, sidecar.DialogRecord{NotificationMode: &none}, false},
+		{"stored all, cached none", muted, sidecar.DialogRecord{NotificationMode: &none}, false},
 		{"stored grandparent", nested, sidecar.DialogRecord{ParentChatID: int64Ptr(8)}, true},
 		{"nearer mentions", nested, sidecar.DialogRecord{ParentChatID: int64Ptr(8), NotificationMode: &mentions}, false},
 		{"unopened parent", nested, sidecar.DialogRecord{}, false},
@@ -762,7 +765,7 @@ func TestThreadRoomInheritsTheParentsMute(t *testing.T) {
 			b.rememberDialog(tc.dialog)
 			if tc.name == "cycle" {
 				b.inline.dialogs[70] = tc.dialog
-			} else if tc.name == "stored all, cached without setting" {
+			} else if tc.name == "stored all, cached without setting" || tc.name == "stored all, cached none" {
 				b.inline.dialogs[70] = loud
 			}
 			if !tc.dialog.StructureKnown {

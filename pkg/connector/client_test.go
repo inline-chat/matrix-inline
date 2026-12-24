@@ -968,7 +968,7 @@ func TestDialogVisibilityChangeTriggersResyncComparison(t *testing.T) {
 	}
 }
 
-func TestShouldProjectChatLoadsUnknownHiddenDialogVisibilityAndRefreshesMute(t *testing.T) {
+func TestShouldProjectChatLoadsUnknownHiddenDialogVisibility(t *testing.T) {
 	hidden := true
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/rpc/state/chat" {
@@ -976,7 +976,7 @@ func TestShouldProjectChatLoadsUnknownHiddenDialogVisibilityAndRefreshesMute(t *
 		}
 		writeConnectorSidecarResult(t, w, "chat_state", sidecar.ChatStateSnapshot{
 			ChatID: 7,
-			Dialog: &sidecar.DialogRecord{ChatID: 7, ChatListHidden: &hidden, NotificationMode: stringPtr("all")},
+			Dialog: &sidecar.DialogRecord{ChatID: 7, ChatListHidden: &hidden},
 		})
 	}))
 	defer server.Close()
@@ -994,14 +994,6 @@ func TestShouldProjectChatLoadsUnknownHiddenDialogVisibilityAndRefreshesMute(t *
 	}
 	if dialog, ok := client.cachedDialog(7); !ok || dialog.ChatListHidden == nil || !*dialog.ChatListHidden {
 		t.Fatalf("hidden dialog was not cached: %#v, %t", dialog, ok)
-	}
-
-	client.hiddenDialogsOverride = hiddenDialogsInclude
-	client.rememberDialog(sidecar.DialogRecord{ChatID: 7, NotificationMode: stringPtr("none")})
-	_, err = client.shouldProjectChat(t.Context(), 7, true)
-	mustNoError(t)(err)
-	if dialog, _ := client.cachedDialog(7); dialog.NotificationMode == nil || *dialog.NotificationMode != "all" {
-		t.Fatalf("mute was not refreshed: %#v", dialog)
 	}
 }
 
