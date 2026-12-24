@@ -24,7 +24,7 @@ For an installed bridge:
 ```sh
 curl -fsS http://127.0.0.1:29342/health | jq .
 curl -fsS http://127.0.0.1:29342/status | jq .
-curl -fsS -H "X-Inline-Protocol-Version: 7" -X POST http://127.0.0.1:29342/rpc/resume | jq .
+curl -fsS -H "X-Inline-Protocol-Version: 8" -X POST http://127.0.0.1:29342/rpc/resume | jq .
 ```
 
 Expected adapter states:
@@ -64,9 +64,14 @@ Verify both directions:
     receipt for a delivered message advances Inline only after history and
     Matrix timeline order are verified.
 11. Read in Inline and confirm a private Matrix marker stops before any unread
-    or unmapped event. A manually marked-unread Matrix room stays marked unread.
+    or unmapped event, but passes deleted messages and the bridge bot's own. A
+    manually marked-unread Matrix room stays marked unread.
 12. Send nested formatting with emoji, then make a formatting-only edit. Confirm
     formatting and verified user mentions survive in both directions.
+13. In a bridged room, reply to a message with `!inline inline-pin`, then with
+    `!inline inline-unpin`. Each time, the command message is deleted, the bot
+    replies `Pinned in Inline.` or `Unpinned in Inline.`, and the pin changes in
+    Inline, then in the room.
 
 ## Media
 

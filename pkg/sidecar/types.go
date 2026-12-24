@@ -8,7 +8,7 @@ import (
 const (
 	// ProtocolVersion is the sidecar command/event protocol version expected by
 	// this bridge.
-	ProtocolVersion = 7
+	ProtocolVersion = 8
 
 	// DefaultBaseURL is the loopback sidecar endpoint.
 	DefaultBaseURL = "http://127.0.0.1:29342"
@@ -576,6 +576,12 @@ type DeleteMessageRequest struct {
 	ChatID     int64       `json:"chat_id"`
 	MessageID  int64       `json:"message_id"`
 	ExternalID *ExternalID `json:"external_id,omitempty"`
+}
+
+type PinMessageRequest struct {
+	ChatID    int64 `json:"chat_id"`
+	MessageID int64 `json:"message_id"`
+	Unpin     bool  `json:"unpin"`
 }
 
 type ReactRequest struct {

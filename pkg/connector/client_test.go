@@ -1207,6 +1207,7 @@ func TestSyncDeferredDialogWorkStopsOnRateLimitedHistory(t *testing.T) {
 
 	last := int64(20)
 	ic := &InlineClient{Sidecar: sidecar.NewClient(server.URL)}
+	ic.pins = map[int64][]int64{7: nil}
 	err := ic.syncDeferredDialogWork(context.Background(), []sidecar.DialogRecord{{
 		ChatID:        7,
 		LastMessageID: &last,
@@ -1371,6 +1372,9 @@ func TestInlineMutationErrorsAreClassifiedWithFixedMessages(t *testing.T) {
 		"rate limited":   {actionSend, &sidecar.Error{Category: "RateLimited", Message: "raw", RetryAfterSeconds: &retryAfter}, event.MessageStatusRetriable, event.MessageStatusNetworkError, true, "Inline is limiting requests. Try again in 7 seconds."},
 		"timeout":        {actionSend, &sidecar.Error{Category: "Timeout", Message: "raw"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Couldn't reach Inline. Try again."},
 		"transport":      {actionDelete, errors.New("connection reset"), event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Couldn't reach Inline. Try again."},
+		"invalid pin":    {actionPin, &sidecar.Error{Category: "InvalidInput", Message: "raw"}, event.MessageStatusFail, event.MessageStatusUnsupported, true, "Inline can't pin or unpin this message."},
+		"pin gone":       {actionPin, &sidecar.Error{Category: "NotFound", Message: "raw"}, event.MessageStatusFail, event.MessageStatusGenericError, true, "This message or chat is no longer available to you in Inline."},
+		"pin uncertain":  {actionPin, &sidecar.Error{Category: "CommitOutcomeUnknown", Message: "raw"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Inline didn't confirm the change. Check the message's pin in Inline before trying again."},
 		"maybe received": {actionSend, &sidecar.Error{Category: "CommitOutcomeUnknown", Message: "raw"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, unconfirmedSendMessage},
 	} {
 		t.Run(name, func(t *testing.T) {

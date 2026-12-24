@@ -8,17 +8,17 @@ use inline_client::{
     ChatStateSnapshot, ClientErrorCategory, ClientEvent, ClientFailure, ClientStatus,
     ConnectRequest, CreateDmRequest, CreateReplyThreadRequest, CreateThreadRequest, CreatedChat,
     DeleteChatRequest, DeleteMessageRequest, DialogsPage, DialogsRequest, EditMessageRequest,
-    EventReliability, HistoryPage, HistoryRequest, InlineId, MessageMutation, ReactRequest,
-    ReadRequest, RemoveChatParticipantRequest, ReplyThreadAnchorRequest, ReplyThreadAnchorResult,
-    SearchUsersRequest, SendTextRequest, SetDialogArchivedRequest, SetDialogPinnedRequest,
-    SetMarkedUnreadRequest, SpaceMembersPage, SpaceMembersRequest, TypingRequest,
-    UpdateChatInfoRequest, UpdateDialogNotificationsRequest, UploadHandle, UploadRequest,
-    UsersPage, UsersRequest,
+    EventReliability, HistoryPage, HistoryRequest, InlineId, MessageMutation, PinMessageRequest,
+    ReactRequest, ReadRequest, RemoveChatParticipantRequest, ReplyThreadAnchorRequest,
+    ReplyThreadAnchorResult, SearchUsersRequest, SendTextRequest, SetDialogArchivedRequest,
+    SetDialogPinnedRequest, SetMarkedUnreadRequest, SpaceMembersPage, SpaceMembersRequest,
+    TypingRequest, UpdateChatInfoRequest, UpdateDialogNotificationsRequest, UploadHandle,
+    UploadRequest, UsersPage, UsersRequest,
 };
 use serde::{Deserialize, Serialize};
 
 /// Current bridge adapter command/event protocol version.
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 
 /// Version metadata returned by health/status endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +209,8 @@ pub enum SidecarCommand {
     SpaceMembers(SpaceMembersRequest),
     /// Fetch durable reconciliation state for one chat.
     ChatState(ChatStateRequest),
+    /// Fetch the current pins directly from Inline.
+    ChatPins(ChatStateRequest),
     /// Fetch history for a chat.
     History(HistoryRequest),
     /// Fetch only durable cached history for reconciliation.
@@ -237,6 +239,8 @@ pub enum SidecarCommand {
     EditMessage(EditMessageRequest),
     /// Delete or unsend a message.
     DeleteMessage(DeleteMessageRequest),
+    /// Pin or unpin a message for everyone.
+    PinMessage(PinMessageRequest),
     /// Add or remove a reaction.
     React(ReactRequest),
     /// Mark messages read.
@@ -273,6 +277,7 @@ impl SidecarCommand {
             Self::SearchUsers(_) => "search_users",
             Self::SpaceMembers(_) => "space_members",
             Self::ChatState(_) => "chat_state",
+            Self::ChatPins(_) => "chat_pins",
             Self::History(_) => "history",
             Self::CachedHistory(_) => "cached_history",
             Self::ChatParticipants(_) => "chat_participants",
@@ -287,6 +292,7 @@ impl SidecarCommand {
             Self::SendText(_) => "send_text",
             Self::EditMessage(_) => "edit_message",
             Self::DeleteMessage(_) => "delete_message",
+            Self::PinMessage(_) => "pin_message",
             Self::React(_) => "react",
             Self::Read(_) => "read",
             Self::SetMarkedUnread(_) => "set_marked_unread",
@@ -363,6 +369,8 @@ pub enum SidecarResult {
     SpaceMembers(SpaceMembersPage),
     /// Durable reconciliation state for one chat.
     ChatState(Box<ChatStateSnapshot>),
+    /// Pinned message IDs, latest pin first.
+    ChatPins(Vec<i64>),
     /// History page.
     History(HistoryPage),
     /// Chat participant snapshot.

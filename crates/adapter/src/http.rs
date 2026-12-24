@@ -28,10 +28,11 @@ use inline_client::{
     AuthStartRequest, AuthVerifyRequest, ChatParticipantsRequest, ClientCommandError,
     ClientErrorCategory, ClientRequestError, ClientStatus, ConnectRequest, CreateDmRequest,
     CreateReplyThreadRequest, CreateThreadRequest, DeleteMessageRequest, DialogsRequest,
-    EditMessageRequest, HistoryRequest, InlineClient, ReactRequest, ReadRequest,
+    EditMessageRequest, HistoryRequest, InlineClient, PinMessageRequest, ReactRequest, ReadRequest,
     ReplyThreadAnchorRequest, SearchUsersRequest, SendTextRequest, SpaceMembersRequest,
     TypingRequest, UploadRequest, UsersRequest,
 };
+use inline_protocol::proto;
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpListener,
@@ -427,6 +428,7 @@ pub fn sidecar_router_with_state(state: AdapterHttpState) -> Router {
         .route("/rpc/users", post(rpc_users))
         .route("/rpc/users/search", post(rpc_search_users))
         .route("/rpc/spaces/members", post(rpc_space_members))
+        .route("/rpc/chat/pins", post(rpc_chat_pins))
         .route("/rpc/state/chat", post(rpc_chat_state))
         .route("/rpc/state/chat/history", post(rpc_cached_history))
         .route("/rpc/history", post(rpc_history))
@@ -452,6 +454,7 @@ pub fn sidecar_router_with_state(state: AdapterHttpState) -> Router {
         .route("/rpc/send_text", post(rpc_send_text))
         .route("/rpc/edit", post(rpc_edit_message))
         .route("/rpc/delete", post(rpc_delete_message))
+        .route("/rpc/pin", post(rpc_pin))
         .route("/rpc/react", post(rpc_react))
         .route("/rpc/read", post(rpc_read))
         .route("/rpc/marked-unread", post(rpc_set_marked_unread))
@@ -711,6 +714,14 @@ async fn rpc_chat_state(
     dispatch_command(state, client, SidecarCommand::ChatState(request)).await
 }
 
+async fn rpc_chat_pins(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<ChatStateRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::ChatPins(request)).await
+}
+
 async fn rpc_history(
     AdapterRequestClient(client): AdapterRequestClient,
     State(state): State<AdapterHttpState>,
@@ -826,6 +837,14 @@ async fn rpc_delete_message(
     Json(request): Json<DeleteMessageRequest>,
 ) -> Response {
     dispatch_command(state, client, SidecarCommand::DeleteMessage(request)).await
+}
+
+async fn rpc_pin(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<PinMessageRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::PinMessage(request)).await
 }
 
 async fn rpc_react(
@@ -1071,6 +1090,33 @@ async fn handle_command(
             .space_members(request)
             .await
             .map(SidecarResult::SpaceMembers),
+        SidecarCommand::ChatPins(request) => {
+            let input = proto::GetChatInput {
+                peer_id: Some(proto::InputPeer {
+                    r#type: Some(proto::input_peer::Type::Chat(proto::InputPeerChat {
+                        chat_id: request.chat_id.get(),
+                    })),
+                }),
+                include_recent_messages: false,
+            };
+            match client
+                .invoke_rpc(
+                    proto::Method::GetChat,
+                    proto::rpc_call::Input::GetChat(input),
+                )
+                .await?
+            {
+                proto::rpc_result::Result::GetChat(chat) => {
+                    Ok(SidecarResult::ChatPins(chat.pinned_message_ids))
+                }
+                _ => Err(ClientRequestError::Backend(
+                    inline_client::BackendError::new(
+                        ClientErrorCategory::ProtocolMismatch,
+                        "unexpected GetChat result",
+                    ),
+                )),
+            }
+        }
         SidecarCommand::ChatState(request) => client
             .chat_state(request.chat_id)
             .await
@@ -1126,6 +1172,10 @@ async fn handle_command(
         }
         SidecarCommand::DeleteMessage(delete) => {
             client.delete_message(delete).await?;
+            Ok(SidecarResult::Empty)
+        }
+        SidecarCommand::PinMessage(pin) => {
+            client.pin_message(pin).await?;
             Ok(SidecarResult::Empty)
         }
         SidecarCommand::React(react) => {
@@ -2333,6 +2383,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_pins_preserves_order_and_rejects_wrong_result() {
+        let backend = InMemoryBackend::new();
+        backend.handle_rpc(|method, input| {
+            Box::pin(async move {
+                assert_eq!(method, proto::Method::GetChat);
+                let proto::rpc_call::Input::GetChat(input) = input else {
+                    panic!("expected GetChat")
+                };
+                assert!(!input.include_recent_messages);
+                let Some(proto::input_peer::Type::Chat(peer)) = input.peer_id.unwrap().r#type
+                else {
+                    panic!("expected chat peer")
+                };
+                match peer.chat_id {
+                    7 => Ok(proto::rpc_result::Result::GetChat(proto::GetChatResult {
+                        pinned_message_ids: vec![12, 11],
+                        ..Default::default()
+                    })),
+                    8 => Ok(proto::rpc_result::Result::SendMessage(Default::default())),
+                    _ => panic!("unexpected chat"),
+                }
+            })
+        });
+        let client = InlineClient::builder().backend(backend).build().spawn();
+        client
+            .connect(ConnectRequest::new(AuthCredential::AccessToken {
+                token: AuthToken::try_new("token").unwrap(),
+            }))
+            .await
+            .unwrap();
+        let pins = |id| {
+            handle_command(
+                &client,
+                SidecarCommand::ChatPins(ChatStateRequest {
+                    chat_id: InlineId::new(id),
+                }),
+            )
+        };
+        assert!(matches!(pins(7).await.unwrap(), SidecarResult::ChatPins(ids) if ids == [12, 11]));
+        assert!(matches!(pins(8).await, Err(ClientRequestError::Backend(_))));
+    }
+
+    #[tokio::test]
     async fn chat_participants_route_dispatches_to_native_client() {
         let backend = InMemoryBackend::new();
         backend.set_chat_participants(
@@ -2415,6 +2508,15 @@ mod tests {
             .unwrap();
 
         let requests = [
+            (
+                "/rpc/pin",
+                serde_json::to_vec(&PinMessageRequest {
+                    chat_id: InlineId::new(7),
+                    message_id: InlineId::new(11),
+                    unpin: false,
+                })
+                .unwrap(),
+            ),
             (
                 "/rpc/chat/participants/add",
                 serde_json::to_vec(&inline_client::AddChatParticipantRequest {

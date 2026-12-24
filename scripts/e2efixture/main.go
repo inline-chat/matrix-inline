@@ -162,6 +162,12 @@ func (srv *fixtureServer) register(mux *http.ServeMux) {
 	mux.HandleFunc("/rpc/chat/delete", srv.handleEmpty)
 	mux.HandleFunc("/rpc/send", srv.handleSend)
 	mux.HandleFunc("/rpc/chat/create-reply-thread", srv.handleCreateReplyThread)
+	mux.HandleFunc("/rpc/chat/pins", func(w http.ResponseWriter, r *http.Request) {
+		var req sidecar.ChatStateRequest
+		if decodeRequest(w, r, &req) && srv.requireLogin(w) {
+			srv.writeResult(w, "chat_pins", []int64{})
+		}
+	})
 	mux.HandleFunc("/rpc/chat/reply-thread-anchor", srv.handleReplyThreadAnchor)
 	mux.HandleFunc("/rpc/read", srv.handleRead)
 	mux.HandleFunc("/rpc/marked-unread", srv.handleEmpty)

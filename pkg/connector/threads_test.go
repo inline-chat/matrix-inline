@@ -44,9 +44,11 @@ type sentEvent struct {
 
 type threadIntent struct {
 	redactingIntent
-	mu   sync.Mutex
-	next int
-	sent []sentEvent
+	mu    sync.Mutex
+	next  int
+	sent  []sentEvent
+	t     *testing.T
+	state identityMatrixAPI
 }
 
 func (i *threadIntent) SendMessage(_ context.Context, room id.RoomID, kind event.Type, content *event.Content, _ *bridgev2.MatrixSendExtra) (*mautrix.RespSendEvent, error) {
@@ -74,12 +76,16 @@ func (i *threadIntent) take() []sentEvent {
 
 // fakeInline is an adapter with a few chats in it.
 type fakeInline struct {
-	t        *testing.T
-	mu       sync.Mutex
-	dialogs  map[int64]sidecar.DialogRecord
-	messages map[int64][]sidecar.MessageRecord
-	anchors  map[int64]sidecar.ReplyThreadAnchor
-	deleted  map[int64]bool
+	t            *testing.T
+	mu           sync.Mutex
+	pinRequests  []sidecar.PinMessageRequest
+	pins         map[int64][]int64
+	historyError string
+	pinError     string
+	dialogs      map[int64]sidecar.DialogRecord
+	messages     map[int64][]sidecar.MessageRecord
+	anchors      map[int64]sidecar.ReplyThreadAnchor
+	deleted      map[int64]bool
 	// sendState answers sends. Completed sends get the next message ID.
 	sendState sidecar.TransactionState
 	calls     []string
@@ -98,6 +104,23 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	switch r.URL.Path {
+	case "/rpc/pin":
+		var request sidecar.PinMessageRequest
+		decode(&request)
+		f.pinRequests = append(f.pinRequests, request)
+		if f.pinError != "" {
+			writeConnectorSidecarError(f.t, w, f.pinError, "pin refused")
+			return
+		}
+		writeConnectorSidecarResult(f.t, w, "empty", struct{}{})
+	case "/rpc/chat/pins":
+		var request sidecar.ChatStateRequest
+		decode(&request)
+		if f.pinError != "" {
+			writeConnectorSidecarError(f.t, w, f.pinError, "pins unavailable")
+			return
+		}
+		writeConnectorSidecarResult(f.t, w, "chat_pins", append([]int64{}, f.pins[request.ChatID]...))
 	case "/rpc/state/chat":
 		var request sidecar.ChatStateRequest
 		decode(&request)
@@ -113,6 +136,10 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeConnectorSidecarResult(f.t, w, "dialogs", page)
 	case "/rpc/history", "/rpc/state/chat/history":
+		if f.historyError != "" {
+			writeConnectorSidecarError(f.t, w, f.historyError, "history unavailable")
+			return
+		}
 		var request sidecar.HistoryRequest
 		decode(&request)
 		writeConnectorSidecarResult(f.t, w, "history", f.history(request))
@@ -189,8 +216,8 @@ type threadBridge struct {
 func newThreadBridge(t *testing.T) *threadBridge {
 	t.Helper()
 	db := testBridgeDatabase(t)
-	matrix := &threadMatrix{}
-	br := bridgev2.NewBridge(db.BridgeID, db.Database, zerolog.Nop(), &bridgeconfig.BridgeConfig{SplitPortals: true}, matrix, &deliveryTestNetwork{}, func(*bridgev2.Bridge) bridgev2.CommandProcessor { return nil })
+	matrix := &threadMatrix{out: threadIntent{t: t}}
+	br := bridgev2.NewBridge(db.BridgeID, db.Database, zerolog.Nop(), &bridgeconfig.BridgeConfig{SplitPortals: true}, matrix, &deliveryTestNetwork{NetworkConnector: &InlineConnector{}}, func(*bridgev2.Bridge) bridgev2.CommandProcessor { return nil })
 	br.BackgroundCtx = t.Context()
 	inline := &fakeInline{
 		t:         t,
