@@ -192,7 +192,9 @@ The bridge waits for completed framework handling and verifies durable message
 mappings. A queued/backgrounded response cannot acknowledge lossless source
 work. History coverage is separate from live arrivals; a newer live message does
 not skip an older history page. Failed backfill conversion returns an error so
-its cursor does not silently advance. Backfill itself does not mark the room read.
+its cursor does not silently advance. Older history and reply threads are
+matched against Matrix by message ID, not by time, so a message isn't left out
+because its sender's clock is off. Backfill itself does not mark the room read.
 
 A send that Inline hasn't confirmed when the request returns stays pending
 until Inline's copy of the message arrives or the transaction fails, for at most
