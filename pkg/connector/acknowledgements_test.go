@@ -76,6 +76,8 @@ func TestInlineAckThreadTargets(t *testing.T) {
 	b.checkAck(ce, "Ack by **Ana** Diaz and you.", ackLink+"$first")
 	b.checkAck(ce, "Your ack is cleared.", ackLink+"$first", "clear")
 	b.checkAck(ce, "You haven't acked this message.", ackLink+"$first", "clear")
+	b.inline.acks[first].Users[0] = sidecar.UserRecord{UserID: 91, FirstName: stringPtr(" YoU ")}
+	b.checkAck(ce, "Ack by 91.", ackLink+"$first")
 	b.checkAck(ce, "Ack by you.", "matrix:roomid/room:example.org/e/earlier")
 	b.checkAck(ce, "Ack by 92 and you.", ackLink+"$second")
 	b.checkAck(ce, "You acked this message.", ackLink+"$first", "set")

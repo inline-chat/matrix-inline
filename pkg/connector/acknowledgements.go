@@ -131,7 +131,9 @@ func (ic *InlineClient) ackNames(snapshot *sidecar.MessageAcksResult) string {
 			continue
 		}
 		if profile, ok := profiles[ack.UserID]; ok {
-			name = ic.names.userName(profile)
+			if rendered := ic.names.userName(profile); !strings.EqualFold(strings.TrimSpace(rendered), "you") {
+				name = rendered
+			}
 		}
 		names = append(names, name)
 	}
