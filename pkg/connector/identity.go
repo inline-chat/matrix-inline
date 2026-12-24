@@ -89,38 +89,7 @@ func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2
 	if meta.UserTopic || (portal.Topic != "" && (!meta.ChildTopicOwned || portal.Topic != meta.OwnedChildTopic)) {
 		return changed
 	}
-	if portal.MXID != "" {
-		// Offline edits (including an intentionally empty topic) may precede
-		// this bridge version or its local state. Inspect Matrix ownership before
-		// replacing a topic; a failed read leaves the pending context intact.
-		if portal.Bridge == nil || portal.Bridge.Bot == nil {
-			return changed
-		}
-		reader, ok := portal.Bridge.Matrix.(bridgev2.MatrixConnectorWithArbitraryRoomState)
-		if !ok {
-			return changed
-		}
-		current, err := reader.GetStateEvent(ctx, portal.MXID, event.StateTopic, "")
-		if err != nil {
-			return changed
-		}
-		if current != nil {
-			_ = current.Content.ParseRaw(event.StateTopic)
-			topic := current.Content.AsTopic().Topic
-			if current.Sender != "" && current.Sender != portal.Bridge.Bot.GetMXID() {
-				meta.UserTopic, meta.ChildTopicOwned, meta.OwnedChildTopic = true, false, ""
-				portal.Topic, portal.TopicSet = topic, true
-				return true
-			}
-			if topic != portal.Topic {
-				portal.Topic, portal.TopicSet = topic, true
-				changed = true
-				if topic != "" && (!meta.ChildTopicOwned || topic != meta.OwnedChildTopic) {
-					return changed
-				}
-			}
-		}
-	}
+	parentRefused := false
 	topic := ""
 	if dialog.Description != nil {
 		topic = strings.TrimSpace(*dialog.Description)
@@ -131,9 +100,10 @@ func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2
 			// Only a refused parent can strip a bridge-owned link. A failed
 			// session or a missing local mapping says nothing about access.
 			var sourceErr *sidecar.Error
-			if !meta.ChildTopicOwned || !errors.As(err, &sourceErr) || (sourceErr.Category != "NotFound" && sourceErr.Category != "InvalidInput") {
+			if !errors.As(err, &sourceErr) || (sourceErr.Category != "NotFound" && sourceErr.Category != "InvalidInput") {
 				return changed
 			}
+			parentRefused = true
 		} else if parent == nil {
 			return changed
 		} else {
@@ -154,13 +124,53 @@ func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2
 			topic += "Parent conversation: " + name + " — " + link
 		}
 	}
+	if portal.MXID != "" {
+		// Offline edits (including an intentionally empty topic) may precede
+		// this bridge version or its local state. Inspect Matrix ownership before
+		// replacing a topic; a failed read leaves the pending context intact.
+		if portal.Bridge == nil || portal.Bridge.Bot == nil {
+			return changed
+		}
+		reader, ok := portal.Bridge.Matrix.(bridgev2.MatrixConnectorWithArbitraryRoomState)
+		if !ok {
+			return changed
+		}
+		current, err := reader.GetStateEvent(ctx, portal.MXID, event.StateTopic, "")
+		if err != nil {
+			return changed
+		}
+		if current != nil {
+			_ = current.Content.ParseRaw(event.StateTopic)
+			topic := current.Content.AsTopic().Topic
+			switch current.Sender {
+			case "":
+			case portal.Bridge.Bot.GetMXID():
+				// Matrix may have accepted a write before the portal was saved.
+				if !meta.ChildTopicOwned || meta.OwnedChildTopic != topic {
+					meta.ChildTopicOwned, meta.OwnedChildTopic = true, topic
+					changed = true
+				}
+			default:
+				meta.UserTopic, meta.ChildTopicOwned, meta.OwnedChildTopic = true, false, ""
+				portal.Topic, portal.TopicSet = topic, true
+				return true
+			}
+			if topic != portal.Topic {
+				portal.Topic, portal.TopicSet = topic, true
+				changed = true
+				if topic != "" && (!meta.ChildTopicOwned || topic != meta.OwnedChildTopic) {
+					return changed
+				}
+			}
+		}
+	}
+	if parentRefused && !meta.ChildTopicOwned {
+		return changed
+	}
 	if topic == portal.Topic && meta.ChildTopicOwned && meta.OwnedChildTopic == topic {
 		return changed
 	}
 	if portal.MXID != "" {
-		if portal.Bridge == nil || portal.Bridge.Bot == nil {
-			return changed
-		}
 		_, err := portal.Bridge.Bot.SendState(ctx, portal.MXID, event.StateTopic, "", &event.Content{Parsed: &event.TopicEventContent{Topic: topic}, Raw: map[string]any{"com.beeper.exclude_from_timeline": true}}, time.Now())
 		if err != nil {
 			return changed

@@ -112,7 +112,7 @@ func (matrix *identityMatrixConnector) GetCapabilities() *bridgev2.MatrixCapabil
 }
 func (matrix *identityMatrixConnector) GetStateEvent(_ context.Context, _ id.RoomID, typ event.Type, _ string) (*event.Event, error) {
 	sender := matrix.topicSender
-	if sender == "" {
+	if sender == "" && matrix.topic != "" {
 		sender = matrix.api.GetMXID()
 	}
 	return &event.Event{Type: typ, Sender: sender, Content: event.Content{Parsed: &event.TopicEventContent{Topic: matrix.topic}}}, nil
@@ -208,11 +208,12 @@ func TestChildTopicPreservesUserChoiceAndAuthoritativeDetach(t *testing.T) {
 }
 
 type childContextFixture struct {
-	client   *InlineClient
-	child    *bridgev2.Portal
-	dialog   sidecar.DialogRecord
-	matrix   *identityMatrixConnector
-	category string
+	client         *InlineClient
+	child          *bridgev2.Portal
+	dialog         sidecar.DialogRecord
+	matrix         *identityMatrixConnector
+	category       string
+	onParticipants func()
 }
 
 func newChildContextFixture(t *testing.T, db *database.Database) *childContextFixture {
@@ -239,6 +240,9 @@ func newChildContextFixture(t *testing.T, db *database.Database) *childContextFi
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/rpc/chat/participants" {
 			t.Fatalf("unexpected %s", r.URL.Path)
+		}
+		if f.onParticipants != nil {
+			f.onParticipants()
 		}
 		if f.category != "" {
 			writeConnectorSidecarError(t, w, f.category, "parent unavailable")
@@ -273,12 +277,6 @@ func (f *childContextFixture) writeLink(t *testing.T) {
 func TestChildContextOnlyWritesAccessibleChildAndKeepsIndependentIDs(t *testing.T) {
 	f := newChildContextFixture(t, testBridgeDatabase(t))
 	f.writeLink(t)
-	f.category = "NotFound"
-	f.client.updateChildContext(t.Context(), f.child, f.dialog)
-	if f.child.Topic != "Child" {
-		t.Fatalf("topic after parent refusal = %q", f.child.Topic)
-	}
-	f.category = ""
 	client := f.client
 	// Another account's cached portal is insufficient without that login's mapping.
 	client.UserLogin.ID = "2"
@@ -336,15 +334,22 @@ func TestChildContextParentAccess(t *testing.T) {
 }
 
 func TestChildContextRefusalPreservesUnownedTopics(t *testing.T) {
-	for _, name := range []string{"never owned", "edited", "cleared"} {
+	for _, name := range []string{"never owned", "edited", "cleared", "edited during lookup"} {
 		t.Run(name, func(t *testing.T) {
 			f := newChildContextFixture(t, testBridgeDatabase(t))
 			if name != "never owned" {
 				f.writeLink(t)
-				f.matrix.topicSender = "@owner:example.org"
-				f.matrix.topic = ""
-				if name == "edited" {
-					f.matrix.topic = "My topic"
+				if name == "edited during lookup" {
+					f.onParticipants = func() {
+						f.matrix.topicSender = "@owner:example.org"
+						f.matrix.topic = "New topic"
+					}
+				} else {
+					f.matrix.topicSender = "@owner:example.org"
+					f.matrix.topic = ""
+					if name == "edited" {
+						f.matrix.topic = "My topic"
+					}
 				}
 			}
 			f.category = "NotFound"
@@ -357,49 +362,66 @@ func TestChildContextRefusalPreservesUnownedTopics(t *testing.T) {
 }
 
 func TestChildContextRetriesRevocationAfterRestart(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "bridge.db")
-	db := openTestBridgeDatabase(t, path)
-	f := newChildContextFixture(t, db)
-	f.writeLink(t)
-	if err := f.child.Save(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	f.category = "NotFound"
-	f.matrix.api.failure = errors.New("temporary Matrix outage")
-	f.client.updateChildContext(t.Context(), f.child, f.dialog)
-	if f.child.Topic != f.matrix.topic || portalIdentityMetadata(f.child).OwnedChildTopic != f.matrix.topic {
-		t.Fatal("failed write lost owned topic")
-	}
-	db.RawDB.Close()
-	db = openTestBridgeDatabase(t, path)
-	bridge, api := identityTestBridge(t, db)
-	login, err := bridge.GetExistingUserLoginByID(t.Context(), "1")
-	if err != nil || login == nil {
-		t.Fatalf("reload login: %v", err)
-	}
-	t.Cleanup(login.BridgeState.Destroy)
-	f.client.UserLogin = login
-	f.client.dialogs[8] = f.dialog
-	matrix := bridge.Matrix.(*identityMatrixConnector)
-	matrix.topic = f.matrix.topic
-	checkRetry := func(want string) {
-		t.Helper()
-		api.states = nil
-		f.client.retryIdentityProjection(t.Context())
-		var topics []string
-		for _, state := range api.states {
-			if state.typ == event.StateTopic && state.room == f.child.MXID {
-				topics = append(topics, state.content.AsTopic().Topic)
+	for _, name := range []string{"failed write", "unsaved link", "unsaved removal"} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "bridge.db")
+			db := openTestBridgeDatabase(t, path)
+			f := newChildContextFixture(t, db)
+			f.writeLink(t)
+			link := f.child.Topic
+			if name != "unsaved link" {
+				if err := f.child.Save(t.Context()); err != nil {
+					t.Fatal(err)
+				}
 			}
-		}
-		if len(topics) != 1 || topics[0] != want {
-			t.Fatalf("retry wrote topics %q, want %q", topics, want)
-		}
-		matrix.topic = want
+			f.category = "NotFound"
+			if name == "failed write" {
+				f.matrix.api.failure = errors.New("temporary Matrix outage")
+				f.client.updateChildContext(t.Context(), f.child, f.dialog)
+				if f.child.Topic != f.matrix.topic || portalIdentityMetadata(f.child).OwnedChildTopic != f.matrix.topic {
+					t.Fatal("failed write lost owned topic")
+				}
+			} else if name == "unsaved removal" {
+				f.client.updateChildContext(t.Context(), f.child, f.dialog)
+				if f.child.Topic != "Child" {
+					t.Fatal("expected link removal before restart")
+				}
+				f.matrix.topic = f.child.Topic
+			}
+			db.RawDB.Close()
+			db = openTestBridgeDatabase(t, path)
+			bridge, api := identityTestBridge(t, db)
+			login, err := bridge.GetExistingUserLoginByID(t.Context(), "1")
+			if err != nil || login == nil {
+				t.Fatalf("reload login: %v", err)
+			}
+			t.Cleanup(login.BridgeState.Destroy)
+			client := &InlineClient{UserLogin: login, AccountID: "1", Sidecar: f.client.Sidecar, dialogs: map[int64]sidecar.DialogRecord{8: f.dialog}}
+			matrix := bridge.Matrix.(*identityMatrixConnector)
+			matrix.topic = f.matrix.topic
+			checkRetry := func(want string) {
+				t.Helper()
+				api.states = nil
+				client.retryIdentityProjection(t.Context())
+				var topics []string
+				for _, state := range api.states {
+					if state.typ == event.StateTopic && state.room == f.child.MXID {
+						topics = append(topics, state.content.AsTopic().Topic)
+					}
+				}
+				if len(topics) != 1 || topics[0] != want {
+					t.Fatalf("retry wrote topics %q, want %q", topics, want)
+				}
+				matrix.topic = want
+			}
+			if name != "unsaved removal" {
+				checkRetry("Child")
+			}
+			f.category = ""
+			client.dialogs[7] = sidecar.DialogRecord{ChatID: 7, Kind: sidecar.ConversationChat}
+			checkRetry(link)
+		})
 	}
-	checkRetry("Child")
-	f.category = ""
-	checkRetry(f.matrix.topic)
 }
 
 func TestWorkspaceRevocationSurvivesReopenAndRetainsIndependentRoom(t *testing.T) {

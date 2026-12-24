@@ -22,7 +22,9 @@ conversation that isn't a [reply thread](#reply-threads) keeps a separate room
 and its own history and audience. Its topic
 can show parent context and a backlink when the parent is accessible and already
 mapped for that login. If Inline confirms loss of access, the bridge removes
-the parent line and keeps the child description. A failed check leaves the
+the parent line and keeps the child description. Removal can lag until the
+next refresh, and the bridge skips hidden children by default and non-DM
+children under `dm_only`. A failed check leaves the
 topic unchanged. The bridge respects topics you edit or clear.
 Private child details are never written into the parent.
 Hidden dialogs remain excluded by default.
