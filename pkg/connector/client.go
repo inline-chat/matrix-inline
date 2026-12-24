@@ -2994,15 +2994,14 @@ func (ic *InlineClient) queueSpaceDialogResync(ctx context.Context, spaceID int6
 	if err := ic.refreshWorkspaceNavigation(ctx); err != nil {
 		return err
 	}
-	ic.mu.RLock()
-	dialogs := make([]sidecar.DialogRecord, 0)
-	for _, dialog := range ic.dialogs {
-		if dialog.SpaceID != nil && *dialog.SpaceID == spaceID {
-			dialogs = append(dialogs, dialog)
-		}
+	dialogs, err := ic.fetchAllDialogsForReconciliation(ctx, 0)
+	if err != nil {
+		return err
 	}
-	ic.mu.RUnlock()
 	for _, dialog := range dialogs {
+		if dialog.SpaceID == nil || *dialog.SpaceID != spaceID {
+			continue
+		}
 		if !ic.shouldProjectDialog(dialog) {
 			// A chat that isn't bridged now may still have a room from before.
 			// Update only its delete levels, so demoted admins lose theirs.

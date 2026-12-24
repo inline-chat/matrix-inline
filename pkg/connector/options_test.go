@@ -295,8 +295,11 @@ func TestWorkspaceDeleteResync(t *testing.T) {
 	ctx := t.Context()
 	ic, m, hidden := workspaceLevelClient(t)
 	role := "admin"
+	var dialogs sidecar.DialogsPage
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/rpc/dialogs":
+			writeConnectorSidecarResult(t, w, "dialogs", dialogs)
 		case "/rpc/state/account/refresh":
 			writeConnectorSidecarResult(t, w, "account_state", sidecar.AccountStateSnapshot{})
 		case "/rpc/chat/participants":
@@ -317,6 +320,7 @@ func TestWorkspaceDeleteResync(t *testing.T) {
 	ic.dialogs[10] = d
 	reply := sidecar.DialogRecord{ChatID: 9, Kind: sidecar.ConversationChat, SpaceID: d.SpaceID, ParentChatID: int64Ptr(7), ParentMessageID: int64Ptr(11), StructureKnown: true}
 	ic.dialogs[9] = reply
+	dialogs.Dialogs = []sidecar.DialogRecord{ic.dialogs[8], reply, d}
 	info, err := ic.chatInfoForChat(ctx, 9, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -354,6 +358,8 @@ func TestWorkspaceDeleteResync(t *testing.T) {
 	}
 	refresh()
 	role = "member"
+	// The replayed event can arrive before the first dialog sync loads chat 8.
+	delete(ic.dialogs, 8)
 	refresh()
 	for _, roomID := range m.invites {
 		if roomID == hidden.MXID {
