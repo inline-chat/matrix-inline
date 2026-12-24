@@ -49,8 +49,8 @@ func preserveExistingRoomClassification(portal *bridgev2.Portal, info *bridgev2.
 }
 
 func (ic *InlineClient) guardedChatInfo(info *bridgev2.ChatInfo) func(context.Context, *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
-	return func(_ context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
-		return ic.chatInfoForPortal(portal, info), nil
+	return func(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+		return ic.chatInfoForPortal(ctx, portal, info)
 	}
 }
 

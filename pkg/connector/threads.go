@@ -164,6 +164,10 @@ func (ic *InlineClient) dialogState(ctx context.Context, chatID int64) (sidecar.
 	if dialog, ok := ic.cachedDialog(chatID); ok {
 		return dialog, true, nil
 	}
+	return ic.storedDialog(ctx, chatID)
+}
+
+func (ic *InlineClient) storedDialog(ctx context.Context, chatID int64) (sidecar.DialogRecord, bool, error) {
 	if ic.Sidecar == nil {
 		return sidecar.DialogRecord{ChatID: chatID}, false, nil
 	}

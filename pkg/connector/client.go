@@ -342,17 +342,17 @@ func (ic *InlineClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal
 			name = optionalString(displayName)
 		}
 		if isDMDialog(dialog) {
-			return ic.chatInfoForPortal(portal, ic.chatInfoForDialog(ctx, dialog, name)), nil
+			return ic.chatInfoForPortal(ctx, portal, ic.chatInfoForDialog(ctx, dialog, name))
 		}
 	}
 	info, err := ic.chatInfoForChat(ctx, chatID, name)
 	if err != nil {
 		if dialog, ok := ic.cachedDialog(chatID); ok {
-			return ic.chatInfoForPortal(portal, ic.chatInfoForDialog(ctx, dialog, name)), nil
+			return ic.chatInfoForPortal(ctx, portal, ic.chatInfoForDialog(ctx, dialog, name))
 		}
 		return nil, err
 	}
-	return ic.chatInfoForPortal(portal, info), nil
+	return ic.chatInfoForPortal(ctx, portal, info)
 }
 
 func (ic *InlineClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) (*bridgev2.UserInfo, error) {

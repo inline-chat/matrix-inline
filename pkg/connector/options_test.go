@@ -165,14 +165,18 @@ func TestChannelsStartMutedOnlyWhenTheRoomIsMade(t *testing.T) {
 	}
 
 	info := ic.chatInfoForDialog(context.Background(), channel, nil)
-	if existing := ic.chatInfoForPortal(optionsTestPortal("8", "!room:example.org"), info); existing.UserLocal != nil {
+	existing, err := ic.chatInfoForPortal(t.Context(), optionsTestPortal("8", "!room:example.org"), info)
+	mustNoError(t)(err)
+	if existing.UserLocal != nil {
 		t.Fatal("existing room got the creation mute again")
 	}
 	if info.UserLocal == nil {
 		t.Fatal("stripping the mute changed the shared chat info")
 	}
 	newPortal := optionsTestPortal("8", "")
-	if created := ic.chatInfoForPortal(newPortal, info); created.UserLocal == nil {
+	created, err := ic.chatInfoForPortal(t.Context(), newPortal, info)
+	mustNoError(t)(err)
+	if created.UserLocal == nil {
 		t.Fatal("new room lost its creation mute")
 	}
 
@@ -255,7 +259,9 @@ func TestMuteAfterUnmuteOfSeededRoomReachesInline(t *testing.T) {
 	portal := optionsTestPortal("8", "")
 	spaceID := int64(3)
 	info := ic.chatInfoForDialog(t.Context(), sidecar.DialogRecord{ChatID: 8, SpaceID: &spaceID}, nil)
-	if created := ic.chatInfoForPortal(portal, info); created.UserLocal == nil || created.UserLocal.MutedUntil == nil {
+	created, err := ic.chatInfoForPortal(t.Context(), portal, info)
+	mustNoError(t)(err)
+	if created.UserLocal == nil || created.UserLocal.MutedUntil == nil {
 		t.Fatal("room did not start muted")
 	}
 	for _, until := range []int64{0, -1} {
