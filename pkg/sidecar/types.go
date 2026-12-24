@@ -99,10 +99,15 @@ type Failure struct {
 	Message  string `json:"message"`
 }
 
+type ErrorReason string
+
+const ReasonChildThreads ErrorReason = "ChildThreads"
+
 type Error struct {
-	Category          string  `json:"category"`
-	Message           string  `json:"message"`
-	RetryAfterSeconds *uint64 `json:"retry_after_seconds,omitempty"`
+	Reason            ErrorReason `json:"reason,omitempty"`
+	Category          string      `json:"category"`
+	Message           string      `json:"message"`
+	RetryAfterSeconds *uint64     `json:"retry_after_seconds,omitempty"`
 }
 
 func (err *Error) Error() string {

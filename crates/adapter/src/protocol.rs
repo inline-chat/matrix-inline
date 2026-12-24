@@ -377,6 +377,13 @@ pub enum SidecarResult {
     Upload(UploadHandle),
 }
 
+/// Specific reasons Inline may refuse a request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ErrorReason {
+    /// Inline requires deleting child threads first.
+    ChildThreads,
+}
+
 /// Redacted adapter error payload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidecarError {
@@ -384,6 +391,9 @@ pub struct SidecarError {
     pub category: ClientErrorCategory,
     /// Redacted message suitable for status output.
     pub message: String,
+    /// Optional reason within the error category.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ErrorReason>,
     /// Optional retry delay in seconds.
     pub retry_after_seconds: Option<u64>,
 }
@@ -394,6 +404,7 @@ impl SidecarError {
         Self {
             category,
             message: message.into(),
+            reason: None,
             retry_after_seconds: None,
         }
     }
@@ -408,6 +419,12 @@ impl From<ClientFailure> for SidecarError {
 impl From<BackendError> for SidecarError {
     fn from(error: BackendError) -> Self {
         Self {
+            reason: match error.server_message.as_deref() {
+                Some("Delete child threads before deleting this thread") => {
+                    Some(ErrorReason::ChildThreads)
+                }
+                _ => None,
+            },
             category: error.category,
             message: error.message,
             retry_after_seconds: error.retry_after_seconds,
@@ -587,6 +604,23 @@ mod tests {
                 assert_eq!(error.message, "relogin required");
             }
             SidecarOutcome::Ok(_) => panic!("expected error outcome"),
+        }
+    }
+
+    #[test]
+    fn backend_error_identifies_only_the_child_thread_refusal() {
+        for (message, expected) in [
+            (
+                "Delete child threads before deleting this thread",
+                Some("ChildThreads"),
+            ),
+            ("Thread placement changed; try again", None),
+            ("Other bad request", None),
+        ] {
+            let error = BackendError::new(ClientErrorCategory::InvalidInput, "redacted")
+                .with_server_message(message);
+            let payload = serde_json::to_value(SidecarError::from(error)).unwrap();
+            assert_eq!(payload["reason"].as_str(), expected);
         }
     }
 

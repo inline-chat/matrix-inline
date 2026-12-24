@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1353,6 +1354,28 @@ func TestMatrixSendResponseRejectsTerminalOrUnknownTransactionState(t *testing.T
 	}
 }
 
+func TestDeleteChatForEveryoneRefused(t *testing.T) {
+	// Inline sends this refusal whether the child is hidden, visible, or has children of its own.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"protocol_version":%d,"id":"test-1","outcome":{"status":"error","data":{
+			"category":"InvalidInput","message":"Bad request","reason":"ChildThreads","retry_after_seconds":null
+		}}}`, sidecar.ProtocolVersion)
+	}))
+	defer server.Close()
+	ic := &InlineClient{Sidecar: sidecar.NewClient(server.URL)}
+	err := ic.HandleMatrixDeleteChat(context.Background(), &bridgev2.MatrixDeleteChat{
+		Portal: testPortal("7"), Content: &event.BeeperChatDeleteEventContent{DeleteForEveryone: true},
+	})
+	var status bridgev2.MessageStatus
+	if !errors.As(err, &status) || status.Status != event.MessageStatusFail || !strings.Contains(status.Message, "child threads") {
+		t.Fatalf("unexpected delete status: %+v", err)
+	}
+	if !strings.Contains(err.Error(), status.Message) {
+		t.Errorf("delete-chat command error %q should contain %q", err, status.Message)
+	}
+}
+
 func TestInlineMutationErrorsAreClassifiedWithFixedMessages(t *testing.T) {
 	retryAfter := uint64(7)
 	for name, tc := range map[string]struct {
@@ -1365,6 +1388,7 @@ func TestInlineMutationErrorsAreClassifiedWithFixedMessages(t *testing.T) {
 	}{
 		"permission":     {actionSend, &sidecar.Error{Category: "PermissionDenied", Message: "raw"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You don't have permission to do that in this Inline chat."},
 		"admin delete":   {actionDelete, &sidecar.Error{Category: "PermissionDenied", Message: "SpaceAdminRequired"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You can't delete this message in Inline. In workspaces, only admins can delete other people's messages."},
+		"child threads":  {actionChat, &sidecar.Error{Category: "InvalidInput", Reason: "ChildThreads", Message: "raw"}, event.MessageStatusFail, event.MessageStatusUnsupported, true, "This chat still has child threads. Nothing was deleted. Review them in Inline before deleting this chat."},
 		"invalid":        {actionReact, &sidecar.Error{Category: "InvalidInput", Message: "raw"}, event.MessageStatusFail, event.MessageStatusUnsupported, true, "Inline doesn't accept this reaction."},
 		"gone":           {actionEdit, &sidecar.Error{Category: "NotFound", Message: "raw"}, event.MessageStatusFail, event.MessageStatusGenericError, true, "That message no longer exists in Inline."},
 		"session":        {actionSend, &sidecar.Error{Category: "AuthExpired", Message: "raw"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "Your Inline session expired. Log in to the bridge again."},
