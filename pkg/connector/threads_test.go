@@ -34,6 +34,35 @@ func (m *threadMatrix) BotIntent() bridgev2.MatrixAPI { return &m.out }
 
 func (m *threadMatrix) GhostIntent(networkid.UserID) bridgev2.MatrixAPI { return &m.out }
 
+func (i *threadIntent) CreateRoom(context.Context, *mautrix.ReqCreateRoom) (id.RoomID, error) {
+	return "!own:example.org", nil
+}
+func (*threadIntent) EnsureJoined(context.Context, id.RoomID, ...bridgev2.EnsureJoinedParams) error {
+	return nil
+}
+func (*threadIntent) SendState(context.Context, id.RoomID, event.Type, string, *event.Content, time.Time) (*mautrix.RespSendEvent, error) {
+	return &mautrix.RespSendEvent{EventID: "$state"}, nil
+}
+func (*threadMatrix) GenerateDeterministicRoomID(networkid.PortalKey) id.RoomID { return "" }
+func (*threadMatrix) ServerName() string                                        { return "example.org" }
+func (*threadMatrix) GetPowerLevels(context.Context, id.RoomID) (*event.PowerLevelsEventContent, error) {
+	return &event.PowerLevelsEventContent{}, nil
+}
+func (*threadMatrix) GetMembers(context.Context, id.RoomID) (map[id.UserID]*event.MemberEventContent, error) {
+	return map[id.UserID]*event.MemberEventContent{}, nil
+}
+
+func (*deliveryTestNetwork) GetName() bridgev2.BridgeName {
+	return (&InlineConnector{}).GetName()
+}
+func (*threadIntent) GetDisplayName() string                                           { return "" }
+func (*threadIntent) MarkRead(context.Context, id.RoomID, id.EventID, time.Time) error { return nil }
+func (*threadIntent) TagRoom(context.Context, id.RoomID, event.RoomTag, bool) error    { return nil }
+func (*threadIntent) MuteRoom(context.Context, id.RoomID, time.Time) error             { return nil }
+func (*threadIntent) MarkAsDM(context.Context, id.RoomID, id.UserID) error             { return nil }
+func (*threadIntent) DeleteRoom(context.Context, id.RoomID, bool) error                { return nil }
+func (*threadIntent) MarkUnread(context.Context, id.RoomID, bool) error                { return nil }
+
 type sentEvent struct {
 	id      id.EventID
 	room    id.RoomID
@@ -569,6 +598,165 @@ func TestThreadChangesReachOnlyTheThread(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeletingChatDoesNotRedactItsOwnMessages(t *testing.T) {
+	b := newThreadBridge(t)
+	b.handle(sidecar.ClientEvent{Type: "ChatDeleted", ChatDeleted: &sidecar.ChatIDEvent{ChatID: 7}})
+	if got := b.matrix.out.take(); len(got) != 0 {
+		t.Fatalf("deleting the room sent %+v", got)
+	}
+}
+
+func (b *threadBridge) restart() {
+	// Restart with the same database and no cached dialogs or thread routes.
+	b.InlineClient = &InlineClient{UserLogin: b.UserLogin, AccountID: b.AccountID, Sidecar: b.Sidecar}
+	b.UserLogin.Client = b.InlineClient
+	b.setLoggedIn(true)
+}
+
+func TestDetachedThreadKeepsOneCopyOfEachReply(t *testing.T) {
+	for name, test := range map[string]struct {
+		event sidecar.ClientEvent
+		all   bool
+	}{
+		"cutoff":        {sidecar.ClientEvent{Type: "ChatHistoryCleared", ChatHistoryCleared: &sidecar.ChatHistoryClearedEvent{ChatID: 70, BeforeDate: int64Ptr(2001)}}, false},
+		"cleared":       {sidecar.ClientEvent{Type: "ChatHistoryCleared", ChatHistoryCleared: &sidecar.ChatHistoryClearedEvent{ChatID: 70}}, true},
+		"deleted":       {sidecar.ClientEvent{Type: "ChatDeleted", ChatDeleted: &sidecar.ChatIDEvent{ChatID: 70}}, true},
+		"reply deleted": {sidecar.ClientEvent{Type: "MessageDeleted", MessageDeleted: &sidecar.MessageIDEvent{ChatID: 70, MessageID: 71}}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newThreadBridge(t)
+			b.UserLogin.Bridge.Config.Backfill.Enabled = true
+			b.UserLogin.Bridge.Config.Backfill.MaxInitialMessages = 50
+			b.setLoggedIn(true)
+			opened := sidecar.DialogRecord{ChatID: 70, Kind: "chat", StructureKnown: true, ParentChatID: int64Ptr(7), ParentMessageID: int64Ptr(11), LastMessageID: int64Ptr(72)}
+			b.inline.dialogs[70] = opened
+			b.rememberDialog(opened)
+			b.reply(71, 2000)
+			b.reply(72, 2001)
+			b.stored(b.original())
+			b.wantReplies(71, 72)
+			b.enableMatrixEvents(t)
+			mustNoError(t)(b.UserLogin.Bridge.DB.Message.Insert(t.Context(), &database.Message{
+				ID: makeMessageID(700, 71), Room: b.room.PortalKey, SenderID: "7", MXID: "$neighbor", Timestamp: time.Unix(2000, 0),
+			}))
+			b.handle(sidecar.ClientEvent{Type: "ChatHistoryCleared", ChatHistoryCleared: &sidecar.ChatHistoryClearedEvent{ChatID: 7, BeforeDate: int64Ptr(1000)}})
+			if got := b.matrix.out.take(); len(got) != 1 || got[0].redacts != "$root" {
+				t.Fatalf("parent clear sent %+v, want only root redaction", got)
+			}
+			delete(b.inline.anchors, 70)
+			opened.ParentMessageID = nil
+			opened.Title = stringPtr("Launch plan")
+			if name == "cleared" {
+				opened.ParentChatID = nil
+			}
+			b.inline.dialogs[70] = opened
+			b.handle(sidecar.ClientEvent{Type: "ChatUpserted", ChatUpserted: &sidecar.ChatIDEvent{ChatID: 70}})
+			checkReply := func(eventID id.EventID, relation *event.RelatesTo) {
+				t.Helper()
+				before := len(b.matrix.recordedStatuses())
+				result := b.queueMatrixMessage(t, eventID, "late", relation)
+				statuses := b.matrix.recordedStatuses()
+				if result.Success || len(b.inline.sends) != 0 || b.inline.creates != 0 || len(statuses) <= before || !strings.Contains(statuses[len(statuses)-1].Message, "Launch plan") {
+					t.Errorf("reply %s: %+v, sends %+v, creates %d, new statuses %+v, want Launch plan", eventID, result, b.inline.sends, b.inline.creates, statuses[before:])
+				}
+			}
+			checkReply("$before", (&event.RelatesTo{}).SetReplyTo("$sent1"))
+			checkReply("$lateBefore", (&event.RelatesTo{}).SetThread("$root", "$sent2"))
+			b.restart()
+			b.stored(b.reply(73, 2002))
+			got := b.matrix.out.take()
+			if len(got) != 1 || got[0].room != "!own:example.org" || got[0].message == nil || got[0].message.Body != "70/73" {
+				t.Fatalf("after detach sent %+v, want only the new reply in its own room", got)
+			}
+			checkReply("$after", (&event.RelatesTo{}).SetReplyTo("$sent1"))
+			checkReply("$late", (&event.RelatesTo{}).SetThread("$root", "$sent2"))
+			want := map[id.EventID]id.RoomID{"$sent1": "!room:example.org"}
+			if test.all {
+				want["$sent2"] = "!room:example.org"
+				if test.event.ChatHistoryCleared != nil {
+					want[got[0].id] = "!own:example.org"
+				}
+			}
+			b.handle(test.event)
+			for _, sent := range b.matrix.out.take() {
+				if sent.kind != event.EventRedaction || want[sent.redacts] != sent.room {
+					t.Fatalf("unexpected event %+v, remaining redactions %v", sent, want)
+				}
+				delete(want, sent.redacts)
+			}
+			if len(want) > 0 {
+				t.Fatalf("missing redactions %v", want)
+			}
+		})
+	}
+}
+
+func TestDetachedThreadBackfillSkipsBridgedMedia(t *testing.T) {
+	b := newThreadBridge(t)
+	b.reply(71, 2000)
+	b.reply(72, 2001)
+	b.stored(b.original())
+	b.wantReplies(71, 72)
+	room, err := b.UserLogin.Bridge.GetPortalByKey(t.Context(), b.portalKeyForChat(70))
+	mustNoError(t)(err)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("downloaded already bridged media")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	b.inline.messages[70][1].Content = sidecar.MessageContent{Type: "media", URL: server.URL}
+	params := bridgev2.FetchMessagesParams{Portal: room, Count: 1}
+	page, err := b.FetchMessages(t.Context(), params)
+	if err != nil || len(page.Messages) != 0 || !page.HasMore || page.Cursor != "70/72" {
+		t.Fatalf("fully bridged page = %+v, %v", page, err)
+	}
+	b.reply(73, 2002)
+	params.Count = 2
+	page, err = b.FetchMessages(t.Context(), params)
+	if err != nil || len(page.Messages) != 1 || page.Messages[0].ID != "70/73" || page.Cursor != "70/72" {
+		t.Fatalf("partially bridged page = %+v, %v", page, err)
+	}
+}
+
+func TestDetachedThreadHiddenBeforeRoomCreation(t *testing.T) {
+	b := newThreadBridge(t)
+	b.reply(71, 2000)
+	b.stored(b.original())
+	b.wantReplies(71)
+	b.enableMatrixEvents(t)
+	b.handle(sidecar.ClientEvent{Type: "ChatHistoryCleared", ChatHistoryCleared: &sidecar.ChatHistoryClearedEvent{ChatID: 7, BeforeDate: int64Ptr(1000)}})
+	if got := b.matrix.out.take(); len(got) != 1 || got[0].redacts != "$root" {
+		t.Fatalf("parent clear sent %+v, want only root redaction", got)
+	}
+	hidden := true
+	b.rememberDialog(sidecar.DialogRecord{ChatID: 70, StructureKnown: true, ChatListHidden: &hidden})
+	checkReply := func(eventID id.EventID, relation *event.RelatesTo) {
+		t.Helper()
+		i := len(b.inline.sends)
+		result := b.queueMatrixMessage(t, eventID, "late", relation)
+		if !result.Success || len(b.inline.sends) != i+1 || b.inline.creates != 0 || string(mustConnectorJSON(t, b.inline.sends[i].Peer)) != string(mustConnectorJSON(t, sidecar.ChatPeer(70))) {
+			t.Fatalf("reply %s to old copy: %+v, sends %+v, creates %d, want chat 70", eventID, result, b.inline.sends, b.inline.creates)
+		}
+	}
+	checkReply("$before", (&event.RelatesTo{}).SetReplyTo("$sent1"))
+	checkReply("$lateBefore", (&event.RelatesTo{}).SetThread("$root", "$sent1"))
+	b.restart()
+	checkReply("$after", (&event.RelatesTo{}).SetReplyTo("$sent1"))
+	checkReply("$late", (&event.RelatesTo{}).SetThread("$root", "$sent1"))
+	b.handle(sidecar.ClientEvent{Type: "ChatHistoryCleared", ChatHistoryCleared: &sidecar.ChatHistoryClearedEvent{ChatID: 70}})
+	want := map[id.EventID]bool{"$sent1": true, "$before": true, "$lateBefore": true, "$after": true, "$late": true}
+	for _, sent := range b.matrix.out.take() {
+		if sent.kind != event.EventRedaction || sent.room != "!room:example.org" || !want[sent.redacts] {
+			t.Fatalf("unexpected event %+v, remaining redactions %v", sent, want)
+		}
+		delete(want, sent.redacts)
+	}
+	if len(want) > 0 {
+		t.Fatalf("missing redactions %v", want)
+	}
+	b.wantNoThreadRoom()
 }
 
 func TestMatrixReplyAfterTheThreadIsDeletedStartsANewOne(t *testing.T) {

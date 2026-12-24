@@ -19,14 +19,7 @@ func (m *threadMatrix) GetMemberInfo(context.Context, id.RoomID, id.UserID) (*ev
 // how it finds the thread a message belongs to.
 func TestMatrixEventsReachTheRightInlineChat(t *testing.T) {
 	b := newThreadBridge(t)
-	b.setLoggedIn(true)
-	b.UserLogin.Bridge.Config.CommandPrefix = "!inline"
-	b.UserLogin.Bridge.Config.Permissions = bridgeconfig.PermissionConfig{"*": &bridgeconfig.PermissionLevelUser}
-	user, err := b.UserLogin.Bridge.GetUserByMXID(t.Context(), "@test:example.org")
-	if err != nil {
-		t.Fatal(err)
-	}
-	user.Permissions = bridgeconfig.PermissionLevelUser
+	b.enableMatrixEvents(t)
 	b.reply(71, 2000)
 	b.stored(b.original())
 	b.wantReplies(71) // $sent1
@@ -49,10 +42,7 @@ func TestMatrixEventsReachTheRightInlineChat(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			before := len(b.inline.sends)
 			eventID := id.EventID("$" + test.name)
-			result := b.UserLogin.Bridge.QueueMatrixEvent(t.Context(), &event.Event{
-				ID: eventID, Type: event.EventMessage, Sender: "@test:example.org", RoomID: "!room:example.org",
-				Content: event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgText, Body: test.name, RelatesTo: test.relate}},
-			})
+			result := b.queueMatrixMessage(t, eventID, test.name, test.relate)
 			if !result.Success || result.Error != nil {
 				t.Fatalf("handling failed: %+v (%+v)", result, b.matrix.recordedStatuses())
 			}
@@ -82,3 +72,22 @@ func TestMatrixEventsReachTheRightInlineChat(t *testing.T) {
 }
 
 var _ bridgev2.MatrixConnector = (*threadMatrix)(nil)
+
+func (b *threadBridge) enableMatrixEvents(t *testing.T) {
+	t.Helper()
+	b.setLoggedIn(true)
+	b.UserLogin.Bridge.Config.CommandPrefix = "!inline"
+	b.UserLogin.Bridge.Config.Permissions = bridgeconfig.PermissionConfig{"*": &bridgeconfig.PermissionLevelUser}
+	user, err := b.UserLogin.Bridge.GetUserByMXID(t.Context(), "@test:example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user.Permissions = bridgeconfig.PermissionLevelUser
+}
+
+func (b *threadBridge) queueMatrixMessage(t *testing.T, eventID id.EventID, body string, relate *event.RelatesTo) bridgev2.EventHandlingResult {
+	return b.UserLogin.Bridge.QueueMatrixEvent(t.Context(), &event.Event{
+		ID: eventID, Type: event.EventMessage, Sender: "@test:example.org", RoomID: "!room:example.org",
+		Content: event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgText, Body: body, RelatesTo: relate}},
+	})
+}

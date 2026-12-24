@@ -73,11 +73,16 @@ and reading a thread the account never opened changes nothing in Inline.
 - A thread inside a thread, a subthread that isn't about one message, and a
   followed thread whose original message or parent chat isn't available keep a
   room of their own. A thread the account never opened gets no room.
+- If a deletion or Inline history clear removes the original message but keeps
+  the thread, new replies go to a room of its own, unless it's hidden or was
+  never opened and hidden chats are excluded. Replies already in Matrix stay put
+  and aren't posted again. Clearing or deleting the thread later removes them
+  there too.
 - After an upgrade, a thread that was already quiet appears on its next reply,
   with up to 20 of its latest messages. Backfill of a new room brings up to 50
   per thread, set by `backfill.threads.max_initial_messages`.
 - A quote from outside the thread fails with a status. So does a thread reply
-  whose original message isn't bridged.
+  if neither its original message nor the thread message it follows is bridged.
 - Matrix can't show who is typing in one thread, so typing there isn't bridged
   from Inline.
 - Inline keeps separate reads for a chat and its threads. Reading the chat in
