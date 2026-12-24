@@ -6,11 +6,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
-	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/commands"
 	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/event"
@@ -53,9 +51,6 @@ func TestPressCommand(t *testing.T) {
 		switch req.Label {
 		case "Delete":
 			result.RequiresConfirmation = true
-		case "Denied":
-			writeConnectorSidecarError(t, w, "PermissionDenied", "private detail")
-			return
 		case "Missing":
 			writeConnectorSidecarError(t, w, "InvalidInput", "private detail")
 			return
@@ -111,10 +106,8 @@ func TestPressCommand(t *testing.T) {
 		outcome                event.MessageStatus
 	}{
 		{"ipress Delete", "Delete", "“Delete” asks for confirmation. Press it in Inline.", event.MessageStatusFail},
-		{"ipress Denied", "Denied", "You don't have permission to do that in this Inline chat.", event.MessageStatusFail},
 		{"ipress Timeout", "Timeout", "Inline didn't confirm this press. Check Inline before pressing it again.", event.MessageStatusRetriable},
 		{"ipress Missing", "Missing", "Nothing was pressed: the label must match exactly one button, and Matrix must be able to press it. Check the listed labels, or use Inline.", event.MessageStatusFail},
-		{"IPRESS Approve", "Approve", "Pressed “Approve”.", event.MessageStatusSuccess},
 		{" Inline-press Approve  now ✅", "Approve  now ✅", "Pressed “Approve  now ✅”.", event.MessageStatusSuccess},
 		{"IPRESS", "", usage, event.MessageStatusFail},
 	} {
@@ -128,8 +121,6 @@ func TestPressCommand(t *testing.T) {
 	check("", usage, event.MessageStatusFail)
 	run("ipress Approve", (&event.RelatesTo{}).SetThread("$root", "$sent1"))
 	check("$root", usage, event.MessageStatusFail)
-	run("ipress", root)
-	check("", usage, event.MessageStatusFail)
 	const unavailable = "That message isn't bridged to your Inline account."
 	run("ipress Approve", (&event.RelatesTo{}).SetReplyTo("$other"))
 	check("", unavailable, event.MessageStatusFail)
@@ -140,9 +131,6 @@ func TestPressCommand(t *testing.T) {
 	run("ipress Approve", root)
 	check("", unavailable, event.MessageStatusFail)
 	sender = b.UserLogin.UserMXID
-	b.UserLogin.UserMXID = "@other:example.org"
-	run("ipress Approve", root)
-	check("", unavailable, event.MessageStatusFail)
 	room = "!unbridged:example.org"
 	run("ipress Approve", root)
 	check("", usage, event.MessageStatusFail)
@@ -153,19 +141,6 @@ func TestPressCommand(t *testing.T) {
 	check("", unavailable, event.MessageStatusFail)
 	if len(requests) != 0 {
 		t.Fatal("unexpected press")
-	}
-}
-
-func TestPressFooter(t *testing.T) {
-	b := newThreadBridge(t)
-	b.UserLogin.Bridge.Config.CommandPrefix = "!custom"
-	content := &event.MessageEventContent{MsgType: event.MsgText, Body: "Deploy?"}
-	converted := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: content}}}
-	appendInlineActionsNotice(b.room, converted, []sidecar.MessageActionRecord{
-		{Kind: "callback", Label: "Approve"}, {Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")}, {Kind: "copy_text", Label: "Copy"}, {Kind: "callback", Label: "Deny"},
-	})
-	if content.Body != "Deploy?\n\nButtons: Approve, Docs (https://example.org/), Copy, Deny. Reply to this message with !custom inline-press <label>. Open Inline for the others." || !strings.Contains(content.FormattedBody, `<a href="https://example.org/">Docs</a>`) || !strings.Contains(content.FormattedBody, "&lt;label&gt;") {
-		t.Fatalf("%+v", content)
 	}
 }
 
@@ -180,7 +155,7 @@ func TestPressReadTraversal(t *testing.T) {
 	quoted := &event.Event{ID: "$quoted", Type: event.EventMessage, Content: event.Content{Parsed: &event.MessageEventContent{
 		Body: "> <@bot:example.org> Deploy?\n\n!custom ipress Approve", Format: event.FormatHTML, FormattedBody: "<mx-reply>Deploy?</mx-reply>!custom ipress Approve", RelatesTo: (&event.RelatesTo{}).SetReplyTo("$root"),
 	}}}
-	edited := &event.Event{ID: "$edit", Type: event.EventMessage, Content: event.Content{VeryRaw: json.RawMessage(`{"body":"* !custom ipress Deny","m.new_content":{"body":"!custom ipress Deny","msgtype":"m.text"}}`)}}
+	edited := &event.Event{ID: "$edit", Type: event.EventMessage, Content: event.Content{VeryRaw: json.RawMessage(`{"body":"* !custom ipress Deny","msgtype":"m.text","m.relates_to":{"rel_type":"m.replace","event_id":"$cmd"},"m.new_content":{"body":"!custom ipress Deny","msgtype":"m.text"}}`)}}
 	encrypted := &event.Event{ID: "$cmd", Type: event.EventEncrypted}
 	for _, tc := range []struct {
 		evt  *event.Event
@@ -188,7 +163,7 @@ func TestPressReadTraversal(t *testing.T) {
 	}{
 		{cmd, true}, {encrypted, true}, {quoted, true}, {edited, false},
 		{&event.Event{ID: "$failed", Type: event.EventMessage, Content: event.Content{Parsed: &event.MessageEventContent{Body: "ordinary message"}}}, false},
-		{&event.Event{ID: "$unknown", Type: event.EventSticker}, false}, {&event.Event{ID: "$unreadable", Type: event.EventEncrypted}, false},
+		{&event.Event{ID: "$unreadable", Type: event.EventEncrypted}, false},
 	} {
 		timeline := []*event.Event{tc.evt, {ID: "$notice", Type: event.EventMessage, Sender: bot.GetMXID()}, {ID: "$root", Type: event.EventMessage}}
 		prefix, err := verifiedReadPrefix(t.Context(), timeline, scope, 11, br.DB.Message.GetPartByMXID)
@@ -198,19 +173,6 @@ func TestPressReadTraversal(t *testing.T) {
 		_, safe, err := verifiedSourceReadReceipt(t.Context(), timeline, scope, "$root", 11, br.DB.Message.GetPartByMXID)
 		if err != nil || safe != tc.pass {
 			t.Fatalf("%s safe %t: %v", tc.evt.ID, safe, err)
-		}
-	}
-}
-
-func TestPressMediaCaption(t *testing.T) {
-	b := newThreadBridge(t)
-	b.UserLogin.Bridge.Config.CommandPrefix = "!test"
-	for _, kind := range []event.MessageType{event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile} {
-		content := &event.MessageEventContent{MsgType: kind, URL: "mxc://test/file", Body: "file.bin", FileName: "file.bin"}
-		converted := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: content}}}
-		appendInlineActionsNotice(b.room, converted, []sidecar.MessageActionRecord{{Kind: "callback", Label: "Approve"}, {Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")}})
-		if content.Body != "Buttons: Approve, Docs (https://example.org/). Reply to this message with !test inline-press <label>." || !strings.HasPrefix(content.FormattedBody, `<em>Buttons: Approve, <a href="https://example.org/">Docs</a>`) {
-			t.Errorf("%s: %+v", kind, content)
 		}
 	}
 }

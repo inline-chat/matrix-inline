@@ -81,4 +81,23 @@ func TestBotButtonsAreListed(t *testing.T) {
 	if converted.Parts[0].Content.Body != "Deploy?\n\nButtons: Approve, Deny. Reply to this message with !inline inline-press <label>." {
 		t.Fatalf("body = %q", converted.Parts[0].Content.Body)
 	}
+
+	b.UserLogin.Bridge.Config.CommandPrefix = "!custom"
+	content := &event.MessageEventContent{MsgType: event.MsgText, Body: "Deploy?"}
+	converted = &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: content}}}
+	appendInlineActionsNotice(b.room, converted, []sidecar.MessageActionRecord{
+		{Kind: "callback", Label: "Approve"}, {Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")}, {Kind: "copy_text", Label: "Copy"}, {Kind: "callback", Label: "Deny"},
+	})
+	if content.Body != "Deploy?\n\nButtons: Approve, Docs (https://example.org/), Copy, Deny. Reply to this message with !custom inline-press <label>. Open Inline for the others." || !strings.Contains(content.FormattedBody, `<a href="https://example.org/">Docs</a>`) || !strings.Contains(content.FormattedBody, "&lt;label&gt;") {
+		t.Fatalf("%+v", content)
+	}
+
+	for _, kind := range []event.MessageType{event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile} {
+		content := &event.MessageEventContent{MsgType: kind, URL: "mxc://test/file", Body: "file.bin", FileName: "file.bin"}
+		converted := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: content}}}
+		appendInlineActionsNotice(b.room, converted, []sidecar.MessageActionRecord{{Kind: "callback", Label: "Approve"}, {Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")}})
+		if content.Body != "Buttons: Approve, Docs (https://example.org/). Reply to this message with !custom inline-press <label>." || !strings.HasPrefix(content.FormattedBody, `<em>Buttons: Approve, <a href="https://example.org/">Docs</a>`) {
+			t.Errorf("%s: %+v", kind, content)
+		}
+	}
 }

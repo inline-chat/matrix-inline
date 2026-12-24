@@ -1628,6 +1628,10 @@ mod tests {
                                         action: Some(Action::CopyText(Default::default())),
                                         ..callback("copy", "Mixed")
                                     },
+                                    proto::MessageAction {
+                                        action: Some(Action::CopyText(Default::default())),
+                                        ..callback("copy-only", "Copy")
+                                    },
                                     callback("first", "Repeat"),
                                 ],
                             },
@@ -1681,7 +1685,7 @@ mod tests {
                 },
             )
         };
-        for label in ["Missing", "Repeat", "Mixed", "approve now ✅"] {
+        for label in ["Copy", "Repeat", "Mixed", "approve now ✅"] {
             assert!(
                 matches!(press(label).await, Err(ClientRequestError::Backend(e)) if e.category == Category::InvalidInput)
             );
