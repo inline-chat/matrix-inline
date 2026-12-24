@@ -2,11 +2,16 @@ package connector
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"maunium.net/go/mautrix"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -48,67 +53,340 @@ func TestSelfStaysLeftOnParticipantResync(t *testing.T) {
 	}
 }
 
-func TestWorkspaceAdminsGetTheDeleteLevel(t *testing.T) {
+type levelMatrix struct {
+	redactingMatrix
+	invites []id.RoomID
+	levels  map[id.RoomID]*event.PowerLevelsEventContent
+	sends   int
+	fail    bool
+}
+type levelIntent struct {
+	redactingIntent
+	mxid   id.UserID
+	matrix *levelMatrix
+}
+
+func (i *levelIntent) GetMXID() id.UserID { return i.mxid }
+func (i *levelIntent) EnsureInvited(_ context.Context, room id.RoomID, _ id.UserID) error {
+	i.matrix.invites = append(i.matrix.invites, room)
+	return nil
+}
+func (i *levelIntent) EnsureJoined(context.Context, id.RoomID, ...bridgev2.EnsureJoinedParams) error {
+	return nil
+}
+func (i *levelIntent) SendState(_ context.Context, room id.RoomID, typ event.Type, _ string, content *event.Content, _ time.Time) (*mautrix.RespSendEvent, error) {
+	if typ == event.StatePowerLevels {
+		i.matrix.sends++
+		if i.matrix.fail {
+			return nil, errors.New("send failed")
+		}
+		i.matrix.levels[room] = content.Parsed.(*event.PowerLevelsEventContent)
+	}
+	return &mautrix.RespSendEvent{EventID: "$sent"}, nil
+}
+func (m *levelMatrix) GhostIntent(user networkid.UserID) bridgev2.MatrixAPI {
+	return &levelIntent{mxid: id.UserID("@g" + string(user) + ":example.org"), matrix: m}
+}
+func (m *levelMatrix) GetPowerLevels(_ context.Context, room id.RoomID) (*event.PowerLevelsEventContent, error) {
+	return m.levels[room].Clone(), nil
+}
+func (m *levelMatrix) GetMembers(context.Context, id.RoomID) (map[id.UserID]*event.MemberEventContent, error) {
+	return map[id.UserID]*event.MemberEventContent{}, nil
+}
+func workspaceLevelClient(t *testing.T) (*InlineClient, *levelMatrix, *bridgev2.Portal) {
+	t.Helper()
+	ic, _ := hiddenChatClient(t)
+	br := ic.UserLogin.Bridge
+	br.Network = &InlineConnector{}
+	m := &levelMatrix{levels: make(map[id.RoomID]*event.PowerLevelsEventContent)}
+	br.Matrix, br.Bot = m, &levelIntent{mxid: br.Bot.GetMXID(), matrix: m}
+	portal, err := br.GetPortalByKey(t.Context(), ic.portalKeyForChat(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.levels[portal.MXID] = &event.PowerLevelsEventContent{Users: map[id.UserID]int{br.Bot.GetMXID(): 100, "@g3:example.org": 50}, UsersDefault: 5}
+	return ic, m, portal
+}
+
+func TestWorkspaceAdminDemotion(t *testing.T) {
+	ctx := t.Context()
+	ic, m, portal := workspaceLevelClient(t)
+	self := ic.UserLogin.UserMXID
+	const ghost = "@g2:example.org"
+	roles := []sidecar.SpaceMemberRecord{
+		{UserID: 42, Role: stringPtr("admin")}, {UserID: 2, Role: stringPtr("admin")},
+		{UserID: 3, Role: stringPtr("member")}, {UserID: 4, Role: stringPtr("owner")}, {UserID: 6, Role: stringPtr("admin")},
+	}
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/rpc/spaces/members" {
-			t.Fatalf("unexpected path %s", r.URL.Path)
-		}
 		requests++
-		writeConnectorSidecarResult(t, w, "space_members", sidecar.SpaceMembersPage{
-			Members: []sidecar.SpaceMemberRecord{
-				{SpaceID: 5, UserID: 2, Role: stringPtr("admin")},
-				{SpaceID: 5, UserID: 3, Role: stringPtr("member")},
-				{SpaceID: 5, UserID: 4, Role: stringPtr("owner")},
-			},
-			Complete: true,
-		})
+		if roles == nil {
+			http.Error(w, "down", 503)
+			return
+		}
+		writeConnectorSidecarResult(t, w, "space_members", sidecar.SpaceMembersPage{Members: roles, Complete: true})
 	}))
 	defer server.Close()
-	ic := optionsTestClient()
 	ic.Sidecar = sidecar.NewClient(server.URL)
-
-	newMembers := func() *bridgev2.ChatMemberList {
-		members := bridgev2.ChatMemberMap{}
-		for _, userID := range []string{"2", "3", "4"} {
-			members[makeUserID(userID)] = bridgev2.ChatMember{EventSender: bridgev2.EventSender{Sender: makeUserID(userID)}}
-		}
-		return &bridgev2.ChatMemberList{MemberMap: members}
+	refresh := func() *event.PowerLevelsEventContent {
+		members := ic.chatMemberListFromParticipants(ctx, &sidecar.ChatParticipantsPage{Participants: []sidecar.ChatParticipantRecord{{UserID: 42}, {UserID: 2}, {UserID: 3}, {UserID: 4}, {UserID: 6}}})
+		ic.applyWorkspaceDeleteRule(ctx, 5, 8, members)
+		portal.UpdateInfo(ctx, &bridgev2.ChatInfo{Members: members}, ic.UserLogin, nil, time.Time{})
+		return m.levels[portal.MXID]
 	}
-	members := newMembers()
-	ic.applyWorkspaceDeleteRule(context.Background(), 5, members)
-	if members.PowerLevels == nil || members.PowerLevels.Redact == nil || *members.PowerLevels.Redact != workspaceDeleteLevel {
-		t.Fatalf("PowerLevels = %#v, want redact at %d", members.PowerLevels, workspaceDeleteLevel)
+	threshold := 80
+	m.levels[portal.MXID].RedactPtr = &threshold
+	pl := refresh()
+	if pl.GetUserLevel(self) != 50 || pl.GetUserLevel(ghost) != 50 || pl.Redact() != 50 {
+		t.Fatalf("initial levels: %v, redact = %d", pl.Users, pl.Redact())
 	}
-	for userID, want := range map[string]bool{"2": true, "3": false, "4": true} {
-		level := members.MemberMap[makeUserID(userID)].PowerLevel
-		if got := level != nil && *level == workspaceDeleteLevel; got != want {
-			t.Fatalf("user %s has delete level = %v, want %v", userID, got, want)
-		}
-	}
-
-	ic.applyWorkspaceDeleteRule(context.Background(), 5, newMembers())
+	pl.SetUserLevel("@g6:example.org", 75)
+	refresh()
 	if requests != 1 {
-		t.Fatalf("requests = %d, want roles cached", requests)
+		t.Fatalf("requests = %d, want cached roles", requests)
 	}
+	for _, incomplete := range [][]sidecar.SpaceMemberRecord{nil, {{UserID: 2}}, {{UserID: 4, Role: stringPtr("owner")}}} {
+		roles = incomplete
+		ic.forgetWorkspaceAdmins(5)
+		if roles == nil {
+			members := &bridgev2.ChatMemberList{MemberMap: bridgev2.ChatMemberMap{}}
+			ic.applyWorkspaceDeleteRule(ctx, 5, 8, members)
+			if members.PowerLevels != nil {
+				t.Fatal("failed role lookup set power level overrides")
+			}
+			continue
+		}
+		if refresh().GetUserLevel(ghost) != 50 || !portalIdentityMetadata(portal).DeleteAdmins[2] {
+			t.Fatal("lost grant without confirmed demotion")
+		}
+	}
+	roles = []sidecar.SpaceMemberRecord{{UserID: 42, Role: stringPtr("member")}, {UserID: 2, Role: stringPtr("member")}, {UserID: 6, Role: stringPtr("member")}, {UserID: 4, Role: stringPtr("owner")}, {UserID: 3, Role: stringPtr("member")}}
 	ic.forgetWorkspaceAdmins(5)
-	ic.applyWorkspaceDeleteRule(context.Background(), 5, newMembers())
-	if requests != 2 {
-		t.Fatalf("requests = %d, want roles read again after a member change", requests)
+	m.fail = true
+	refresh()
+	m.fail = false
+	pl = refresh()
+	for user, want := range map[id.UserID]int{self: 5, ghost: 5, "@g42:example.org": 5, "@g3:example.org": 50, "@g4:example.org": 50, "@g6:example.org": 75} {
+		if got := pl.GetUserLevel(user); got != want {
+			t.Errorf("%s level = %d, want %d", user, got, want)
+		}
+	}
+	sends := m.sends
+	refresh()
+	if m.sends != sends || len(portalIdentityMetadata(portal).DeleteAdmins) != 1 {
+		t.Fatal("repeat refresh resent levels or retained stale grants")
+	}
+	m.levels[portal.MXID].SetUserLevel(ghost, 50)
+	if refresh().GetUserLevel(ghost) != 50 {
+		t.Fatal("lost manually restored level after confirmed removal")
 	}
 }
 
-func TestWorkspaceDeleteRuleLeavesLevelsWhenRolesFail(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "down", http.StatusServiceUnavailable)
+func (m *levelMatrix) NewUserIntent(_ context.Context, user id.UserID, token string) (bridgev2.MatrixAPI, string, error) {
+	if token == "" {
+		return nil, "", nil
+	}
+	return &levelIntent{mxid: user, matrix: m}, token, nil
+}
+
+func TestWorkspaceDeleteGrantAtCreation(t *testing.T) {
+	ctx := t.Context()
+	ic, m, _ := workspaceLevelClient(t)
+	login := ic.UserLogin
+	if err := login.User.LoginDoublePuppet(ctx, "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	ic.workspaceAdmins = map[int64]map[int64]bool{5: {42: true}}
+	members := ic.chatMemberListFromParticipants(ctx, &sidecar.ChatParticipantsPage{Participants: []sidecar.ChatParticipantRecord{{UserID: 42}}})
+	ic.applyWorkspaceDeleteRule(ctx, 5, 9, members)
+	pl := &event.PowerLevelsEventContent{Users: map[id.UserID]int{login.Bridge.Bot.GetMXID(): 9001}}
+	members.PowerLevels.Apply("", pl)
+	if pl.GetUserLevel(login.UserMXID) != 50 || pl.GetUserLevel(m.GhostIntent("42").GetMXID()) != 0 {
+		t.Fatalf("double puppet levels = %v", pl.Users)
+	}
+	row, err := login.Bridge.DB.Portal.GetByKey(ctx, ic.portalKeyForChat(9))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !row.Metadata.(*PortalMetadata).DeleteAdmins[42] {
+		t.Fatal("missing saved grant")
+	}
+}
+
+func TestWorkspaceRosterRead(t *testing.T) {
+	ic, m, portal := workspaceLevelClient(t)
+	const ghost = "@g2:example.org"
+	portalIdentityMetadata(portal).DeleteAdmins = map[int64]bool{2: true}
+	m.levels[portal.MXID].SetUserLevel(ghost, 50)
+	pages := 2
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req sidecar.SpaceMembersRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		if req.Cursor == "2" && ic.workspaceAdminsMu.TryLock() {
+			ic.workspaceAdminsMu.Unlock()
+			t.Error("invalidation can clear the cache before the roster fetch finishes")
+		}
+		if req.Refresh != (req.Cursor == "") {
+			t.Errorf("refresh = %v for cursor %q", req.Refresh, req.Cursor)
+		}
+		page := sidecar.SpaceMembersPage{Members: []sidecar.SpaceMemberRecord{{UserID: 2, Role: stringPtr("member")}}}
+		number := 1
+		if req.Cursor != "" {
+			number, _ = strconv.Atoi(req.Cursor)
+			page.Members = []sidecar.SpaceMemberRecord{{UserID: 4, Role: stringPtr("admin")}}
+		}
+		if number < pages {
+			page.NextCursor = strconv.Itoa(number + 1)
+		}
+		page.Complete = number == 21
+		writeConnectorSidecarResult(t, w, "space_members", page)
 	}))
 	defer server.Close()
-	ic := optionsTestClient()
 	ic.Sidecar = sidecar.NewClient(server.URL)
-	members := &bridgev2.ChatMemberList{MemberMap: bridgev2.ChatMemberMap{}}
-	ic.applyWorkspaceDeleteRule(context.Background(), 5, members)
-	if members.PowerLevels != nil {
-		t.Fatalf("PowerLevels = %#v, want unchanged", members.PowerLevels)
+	ctx := t.Context()
+	members := ic.chatMemberListFromParticipants(ctx, &sidecar.ChatParticipantsPage{Participants: []sidecar.ChatParticipantRecord{{UserID: 4}}})
+	ic.applyWorkspaceDeleteRule(ctx, 5, 8, members)
+	pl := m.levels[portal.MXID]
+	members.PowerLevels.Apply("", pl)
+	if pl.GetUserLevel(ghost) != 50 || pl.GetUserLevel("@g4:example.org") != 50 {
+		t.Fatalf("partial roster levels = %v", pl.Users)
+	}
+	pages = 21
+	ic.forgetWorkspaceAdmins(5)
+	ic.applyWorkspaceDeleteRule(ctx, 5, 8, members)
+	members.PowerLevels.Apply("", pl)
+	if pl.GetUserLevel(ghost) != pl.UsersDefault {
+		t.Fatal("page 21 did not confirm demotion")
+	}
+}
+
+func TestWorkspaceDeleteGrantSaveFailure(t *testing.T) {
+	ctx := t.Context()
+	ic, m, portal := workspaceLevelClient(t)
+	db := ic.UserLogin.Bridge.DB
+	if _, err := db.Exec(ctx, "CREATE TRIGGER fail_save BEFORE UPDATE ON portal BEGIN SELECT RAISE(FAIL, 'save failed'); END"); err != nil {
+		t.Fatal(err)
+	}
+	pl := m.levels[portal.MXID]
+	refresh := func(admin bool) {
+		ic.workspaceAdmins = map[int64]map[int64]bool{5: {2: admin}}
+		members := ic.chatMemberListFromParticipants(ctx, &sidecar.ChatParticipantsPage{Participants: []sidecar.ChatParticipantRecord{{UserID: 2}}})
+		ic.applyWorkspaceDeleteRule(ctx, 5, 8, members)
+		if !members.PowerLevels.Apply("", pl) {
+			t.Fatalf("no power level update for admin=%t", admin)
+		}
+	}
+	refresh(true)
+	if pl.GetUserLevel("@g2:example.org") != 50 {
+		t.Fatal("missing grant")
+	}
+	if _, err := db.Exec(ctx, "DROP TRIGGER fail_save"); err != nil {
+		t.Fatal(err)
+	}
+	refresh(false)
+	if pl.GetUserLevel("@g2:example.org") != pl.UsersDefault {
+		t.Fatal("failed save prevented demotion")
+	}
+}
+
+func TestWorkspaceDeleteResync(t *testing.T) {
+	ctx := t.Context()
+	ic, m, hidden := workspaceLevelClient(t)
+	role := "admin"
+	var dialogs sidecar.DialogsPage
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc/dialogs":
+			writeConnectorSidecarResult(t, w, "dialogs", dialogs)
+		case "/rpc/state/account/refresh":
+			writeConnectorSidecarResult(t, w, "account_state", sidecar.AccountStateSnapshot{})
+		case "/rpc/chat/participants":
+			writeConnectorSidecarResult(t, w, "chat_participants", sidecar.ChatParticipantsPage{})
+		case "/rpc/spaces/members":
+			writeConnectorSidecarResult(t, w, "space_members", sidecar.SpaceMembersPage{Complete: true, Members: []sidecar.SpaceMemberRecord{{UserID: 2, Role: stringPtr(role)}}})
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	ic.Sidecar = sidecar.NewClient(server.URL)
+	d := ic.dialogs[8]
+	d.SpaceID = int64Ptr(5)
+	ic.dialogs[8] = d
+	d.ChatID = 10
+	ic.dialogs[10] = d
+	reply := sidecar.DialogRecord{ChatID: 9, Kind: sidecar.ConversationChat, SpaceID: d.SpaceID, ParentChatID: int64Ptr(7), ParentMessageID: int64Ptr(11), StructureKnown: true}
+	ic.dialogs[9] = reply
+	dialogs.Dialogs = []sidecar.DialogRecord{ic.dialogs[8], reply, d}
+	info, err := ic.chatInfoForChat(ctx, 9, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Members != nil {
+		t.Fatal("empty member list suppresses the default user invite")
+	}
+
+	br := ic.UserLogin.Bridge
+	key := ic.portalKeyForChat(9)
+	if err := br.DB.Portal.Insert(ctx, &database.Portal{PortalKey: key, MXID: "!reply:example.org", Metadata: &PortalMetadata{}}); err != nil {
+		t.Fatal(err)
+	}
+	room, err := br.GetPortalByKey(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ghost = "@g2:example.org"
+	threshold := 80
+	for _, p := range []*bridgev2.Portal{hidden, room} {
+		m.levels[p.MXID] = m.levels[hidden.MXID].Clone()
+		m.levels[p.MXID].RedactPtr = &threshold
+		m.levels[p.MXID].SetUserLevel(ghost, 50)
+	}
+
+	change := &sidecar.EventEnvelope{Event: sidecar.ClientEvent{Type: "SpaceMemberChanged", SpaceMemberChanged: &sidecar.SpaceMemberChangedEvent{SpaceID: 5}}}
+	refresh := func() {
+		t.Helper()
+		if err := ic.handleSidecarEvent(ctx, change); err != nil {
+			t.Fatal(err)
+		}
+		if err := ic.syncDialogDetails(ctx, reply); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refresh()
+	role = "member"
+	// The replayed event can arrive before the first dialog sync loads chat 8.
+	delete(ic.dialogs, 8)
+	refresh()
+	for _, roomID := range m.invites {
+		if roomID == hidden.MXID {
+			t.Errorf("member refresh invited the user back to %s", roomID)
+		}
+	}
+	for room, pl := range m.levels {
+		if pl.Redact() != 80 {
+			t.Errorf("%s redact threshold = %d, want 80", room, pl.Redact())
+		}
+		if pl.GetUserLevel(ghost) != 5 {
+			t.Errorf("%s retained grant", room)
+		}
+	}
+	if p, err := br.GetExistingPortalByKey(ctx, ic.portalKeyForChat(10)); err != nil || p != nil {
+		t.Fatalf("hidden portal = %v, err = %v", p, err)
+	}
+	role = "admin"
+	refresh()
+	role = "member"
+	ic.dmOnly = true
+	m.levels[room.MXID].SetUserLevel(ghost, 50)
+	if err := ic.handleSidecarEvent(ctx, change); err != nil {
+		t.Fatal(err)
+	}
+	if m.levels[room.MXID].GetUserLevel(ghost) != 5 {
+		t.Fatal("DM-only retained grant")
 	}
 }
 

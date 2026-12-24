@@ -2994,16 +2994,32 @@ func (ic *InlineClient) queueSpaceDialogResync(ctx context.Context, spaceID int6
 	if err := ic.refreshWorkspaceNavigation(ctx); err != nil {
 		return err
 	}
-	ic.mu.RLock()
-	dialogs := make([]sidecar.DialogRecord, 0)
-	for _, dialog := range ic.dialogs {
-		if dialog.SpaceID != nil && *dialog.SpaceID == spaceID {
-			dialogs = append(dialogs, dialog)
-		}
+	dialogs, err := ic.fetchAllDialogsForReconciliation(ctx, 0)
+	if err != nil {
+		return err
 	}
-	ic.mu.RUnlock()
 	for _, dialog := range dialogs {
+		if dialog.SpaceID == nil || *dialog.SpaceID != spaceID {
+			continue
+		}
 		if !ic.shouldProjectDialog(dialog) {
+			// A chat that isn't bridged now may still have a room from before.
+			// Update only its delete levels, so demoted admins lose theirs.
+			portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(dialog.ChatID))
+			if err != nil {
+				return err
+			}
+			if portal == nil || portal.MXID == "" {
+				continue
+			}
+			members := &bridgev2.ChatMemberList{}
+			ic.applyWorkspaceDeleteRule(ctx, spaceID, dialog.ChatID, members)
+			if members.PowerLevels == nil {
+				continue
+			}
+			portal.ProcessChatInfoChange(ctx, bridgev2.EventSender{}, ic.UserLogin, &bridgev2.ChatInfoChange{
+				MemberChanges: members,
+			}, time.Time{})
 			continue
 		}
 		ic.markDialogDetailsStale(dialog.ChatID)
@@ -3192,8 +3208,21 @@ func (ic *InlineClient) chatInfoForChat(ctx context.Context, chatID int64, name 
 	}
 	info := ic.chatInfoForDialog(ctx, dialog, name)
 	info.Members = ic.chatMemberListFromParticipants(ctx, page)
-	if dialog.SpaceID != nil && info.Members != nil {
-		ic.applyWorkspaceDeleteRule(ctx, *dialog.SpaceID, info.Members)
+	if dialog.SpaceID != nil {
+		// Without participants, workspace roles can still show that an admin was
+		// demoted. The empty list carries only power levels, not membership.
+		if info.Members == nil {
+			hasRoom, err := ic.hasMatrixRoom(ctx, chatID)
+			if err != nil {
+				return nil, err
+			}
+			if !hasRoom {
+				// Keep Members nil so bridgev2 invites the login at room creation.
+				return info, nil
+			}
+			info.Members = &bridgev2.ChatMemberList{}
+		}
+		ic.applyWorkspaceDeleteRule(ctx, *dialog.SpaceID, chatID, info.Members)
 	}
 	return info, nil
 }
