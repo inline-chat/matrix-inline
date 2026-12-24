@@ -97,9 +97,7 @@ change your own ack. Each command reads the current acks from Inline and applies
 only to the linked message, including a reply in a thread.
 
 Acks are separate from reads, reactions and delivery status. To move yours to
-another message, clear it on the first and set it on the second. If Inline
-refuses, the command says that Inline can't ack the message or it isn't
-available to you, instead of reporting that nobody acked.
+another message, clear it on the first and set it on the second.
 
 ## People and chat creation
 
