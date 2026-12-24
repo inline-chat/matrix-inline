@@ -55,9 +55,10 @@ func TestSelfStaysLeftOnParticipantResync(t *testing.T) {
 
 type levelMatrix struct {
 	redactingMatrix
-	levels map[id.RoomID]*event.PowerLevelsEventContent
-	sends  int
-	fail   bool
+	invites []id.RoomID
+	levels  map[id.RoomID]*event.PowerLevelsEventContent
+	sends   int
+	fail    bool
 }
 type levelIntent struct {
 	redactingIntent
@@ -66,6 +67,10 @@ type levelIntent struct {
 }
 
 func (i *levelIntent) GetMXID() id.UserID { return i.mxid }
+func (i *levelIntent) EnsureInvited(_ context.Context, room id.RoomID, _ id.UserID) error {
+	i.matrix.invites = append(i.matrix.invites, room)
+	return nil
+}
 func (i *levelIntent) EnsureJoined(context.Context, id.RoomID, ...bridgev2.EnsureJoinedParams) error {
 	return nil
 }
@@ -214,6 +219,10 @@ func TestWorkspaceAdminPartialRoster(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Error(err)
 		}
+		if req.Cursor == "2" && ic.workspaceAdminsMu.TryLock() {
+			ic.workspaceAdminsMu.Unlock()
+			t.Error("invalidation can clear the cache before the roster fetch finishes")
+		}
 		if req.Refresh != (req.Cursor == "") {
 			t.Errorf("refresh = %v for cursor %q", req.Refresh, req.Cursor)
 		}
@@ -349,6 +358,11 @@ func TestWorkspaceDeleteResync(t *testing.T) {
 	refresh()
 	role = "member"
 	refresh()
+	for _, roomID := range m.invites {
+		if roomID == hidden.MXID {
+			t.Errorf("member refresh invited the user back to %s", roomID)
+		}
+	}
 	for room, pl := range m.levels {
 		if pl.Redact() != 80 {
 			t.Errorf("%s redact threshold = %d, want 80", room, pl.Redact())

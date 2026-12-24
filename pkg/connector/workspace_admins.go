@@ -86,8 +86,8 @@ func (ic *InlineClient) applyWorkspaceDeleteRule(ctx context.Context, spaceID, c
 // member of that workspace changes.
 func (ic *InlineClient) workspaceAdminSet(ctx context.Context, spaceID int64) (map[int64]bool, error) {
 	ic.workspaceAdminsMu.Lock()
+	defer ic.workspaceAdminsMu.Unlock()
 	cached, ok := ic.workspaceAdmins[spaceID]
-	ic.workspaceAdminsMu.Unlock()
 	if ok {
 		return cached, nil
 	}
@@ -121,12 +121,10 @@ func (ic *InlineClient) workspaceAdminSet(ctx context.Context, spaceID int64) (m
 		// A partial roster can grant delete rights but cannot confirm a demotion.
 		maps.DeleteFunc(admins, func(_ int64, admin bool) bool { return !admin })
 	}
-	ic.workspaceAdminsMu.Lock()
 	if ic.workspaceAdmins == nil {
 		ic.workspaceAdmins = make(map[int64]map[int64]bool)
 	}
 	ic.workspaceAdmins[spaceID] = admins
-	ic.workspaceAdminsMu.Unlock()
 	return admins, nil
 }
 
