@@ -27,7 +27,13 @@ import (
 // threadMatrix records every message event the bridge sends.
 type threadMatrix struct {
 	redactingMatrix
-	out threadIntent
+	out        threadIntent
+	members    map[id.UserID]*event.MemberEventContent
+	membersErr error
+}
+
+func (m *threadMatrix) GetMembers(context.Context, id.RoomID) (map[id.UserID]*event.MemberEventContent, error) {
+	return m.members, m.membersErr
 }
 
 func (m *threadMatrix) BotIntent() bridgev2.MatrixAPI { return &m.out }
