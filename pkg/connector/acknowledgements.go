@@ -23,9 +23,13 @@ func fnInlineAck(ce *commands.Event) {
 	unavailable := "That message isn't bridged to your Inline account."
 	portal, target, args := ce.Portal, ce.ReplyTo, ce.Args
 	usage := "Reply to an Inline message with `$cmdprefix inline-ack [set|clear]`."
+	if ce.User.GetDefaultLogin() == nil {
+		unavailable = "You aren't logged in to Inline. Log in through the bridge bot first."
+	} else if portal != nil {
+		unavailable += " Reply to a bridged message in a chat your Inline account can access."
+	}
 	if portal != nil {
 		ce.Redact()
-		unavailable += " Reply to a bridged message in a chat your Inline account can access."
 		if target == "" || ce.OrigRoomID != portal.MXID {
 			ce.Reply(usage)
 			return

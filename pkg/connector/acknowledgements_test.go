@@ -126,7 +126,7 @@ func TestInlineAckPrivateRoomAndLogin(t *testing.T) {
 	mustNoError(t)(err)
 	user.ManagementRoom = ce.RoomID
 	br.Commands.Handle(t.Context(), ce.RoomID, "$command", user, "inline-ack "+ackLink+"$root clear", "")
-	if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].room != ce.RoomID || sent[0].message == nil || sent[0].message.Body != unavailable {
+	if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].room != ce.RoomID || sent[0].message == nil || sent[0].message.Body != "You aren't logged in to Inline. Log in through the bridge bot first." {
 		t.Fatalf("unexpected link response: %+v", sent)
 	}
 	const retry = "Couldn't look up that message. Try again."
@@ -259,7 +259,7 @@ func TestInlineAckReplies(t *testing.T) {
 	other, err := br.GetUserByMXID(t.Context(), "@other:example.org")
 	mustNoError(t)(err)
 	user = other
-	run("inline-ack set", "$root", unavailable)
+	run("inline-ack set", "$root", "You aren't logged in to Inline. Log in through the bridge bot first.")
 	mustNoError(t)(br.DB.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "43", UserMXID: other.MXID, Metadata: &UserLoginMetadata{}}))
 	login, err := br.GetExistingUserLoginByID(t.Context(), "43")
 	mustNoError(t)(err)
