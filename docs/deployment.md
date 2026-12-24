@@ -214,6 +214,10 @@ the domain, have its `/.well-known/matrix/server` name an HTTPS address that
 forwards those paths. See [bridge semantics](bridge-semantics.md#direct-media)
 for the limits.
 
+Keep `server_key` and `server_name` unchanged, or old links stop working. Leave
+`media_id_prefix` empty or use only letters, digits, `-` and `_`, or the links
+don't open.
+
 ## Native Build
 
 Install system dependencies:
