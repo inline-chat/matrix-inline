@@ -192,7 +192,7 @@ ihidden
 ```
 
 To press a bot's button, reply to its message in the bridged room with
-`!inline inline-press <number>` (or `ipress`). The numbers are listed under the
+`!inline inline-press <label>` (or `ipress`). The labels are listed under the
 message. See [bot buttons](docs/bridge-semantics.md#bot-buttons) for the limits.
 
 Hidden Inline dialogs are excluded from Matrix by default. These are dialogs

@@ -272,10 +272,10 @@ ireconnect
 In a bridged room, as a reply to a bot's message:
 
 ```text
-!inline inline-press <number>
+!inline inline-press <label>
 ```
 
-The short alias is `ipress`. It presses the button with that number in the list
+The short alias is `ipress`. It presses the button with that label, as listed
 under the message; see [bot buttons](bridge-semantics.md#bot-buttons).
 
 ## Troubleshooting
@@ -315,10 +315,10 @@ down:
 
 ### Bot Buttons Do Not Press
 
-The bridge replies to the command with the reason.
+The bridge replies with the reason and marks the command failed. If it says
+"Pressed" but nothing happened, check Inline: the bot's answer only shows there.
 
-- A usage line means the command wasn't a reply to the bot's message, or the
-  number wasn't valid.
+- A usage line means the command wasn't a reply or had no label.
 - "That message isn't bridged to your Inline account." means the message has no
   Inline copy for the login of the person who sent the command.
 - "Couldn't read your command. Nothing was pressed." in an encrypted room can

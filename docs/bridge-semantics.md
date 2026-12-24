@@ -188,28 +188,26 @@ ghosts re-upload once.
 
 ## Bot buttons
 
-The list under a bot's message numbers the buttons that send the bot an answer.
-Reply to that message with `!inline inline-press <number>`, or `ipress` for
-short, to press one. If the bridge has another command prefix, the list shows it.
-Buttons that open a web page are links; other kinds only work in Inline.
+A bot's message, or the caption of its photo, video, audio or file, lists its
+buttons. To press one, reply to that message with `!inline inline-press <label>`,
+or `ipress` for short. If the bridge has another command prefix, the list shows
+it. Buttons that open a web page are links; other kinds only work in Inline.
 
 The bridge replies to the command with "Pressed “Approve”." or the reason it
-didn't work, then with the bot's short answer if it sends one. Buttons stay
-until the bot changes them, so they can be pressed again. If Inline didn't
-confirm a press, check Inline before pressing again.
+didn't work. If nothing was pressed, or Inline didn't confirm the press, the
+command is also marked failed. Without a confirmation, check Inline before
+pressing again. Buttons can be pressed again until the bot changes them.
 
+- The bot's own short answer isn't shown in Matrix, so a refusal it sends that
+  way is only visible in Inline.
 - The command must be a reply to the bot's message, inside a thread too. It
   presses as your own Inline account, and Inline decides whether you may.
-- A button that asks for confirmation has a number but can only be pressed in
-  Inline.
-- Numbers follow the buttons the message has in Inline at that moment. The
-  reply names the button that was pressed.
-- Only a bot's short text answers are shown, not alerts or links it opens. An
-  answer that arrives after a bridge restart is dropped.
-- Everyone in the Matrix room can see the command and the replies to it.
-- A bot's photo or file message doesn't list its buttons. Messages bridged
-  before this keep their unnumbered list until the bot edits them, but the
-  command works on them, counting only the buttons that send an answer.
+- Type the label exactly as listed, with any spaces and emoji. It must match one
+  current button in Inline; if none or several match, nothing is pressed.
+- A button that asks for confirmation can only be pressed in Inline.
+- Everyone in the Matrix room can see the command and the reply to it.
+- Messages bridged before this don't change until the bot edits them, but the
+  command works on them.
 
 ## Delivery and read state
 

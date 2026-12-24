@@ -68,10 +68,10 @@ Verify both directions:
 12. Send nested formatting with emoji, then make a formatting-only edit. Confirm
     formatting and verified user mentions survive in both directions.
 13. Have an Inline bot post a message with buttons. Reply to it in Matrix with
-    `!inline inline-press 1`. Confirm the bot gets one press, the bridge replies
-    with the button's name, and the bot's short answer follows if it sends one.
+    `!inline inline-press <label>`. Confirm the bot gets one press and the bridge
+    replies with the button's label.
 14. Send the same command without replying to a message. Confirm a usage line
-    appears and nothing is pressed.
+    appears, the command is marked failed and nothing is pressed.
 
 ## Media
 
