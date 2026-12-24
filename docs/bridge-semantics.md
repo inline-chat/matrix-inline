@@ -122,7 +122,8 @@ clear a DM. A thread or channel can be cleared by its creator or, in a
 workspace, by an admin or owner. Anyone else gets a reply saying who can.
 
 - `--threads` also deletes the reply threads on the deleted messages, including
-  any recent replies in them. Without it, those threads and their replies stay
+  any recent replies in them and all threads nested under them, even those with
+  their own rooms. Without it, those threads and their replies stay
   in Inline, and replies already in Matrix stay where they are. A thread the
   account has opened then gets a room of its own, as in
   [Reply threads](#reply-threads).
