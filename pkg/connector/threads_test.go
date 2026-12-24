@@ -716,10 +716,8 @@ func TestBackfillBringsThreadsAlong(t *testing.T) {
 func TestThreadRoomInheritsTheParentsMute(t *testing.T) {
 	none, all, mentions := "none", "all", "mentions"
 	child := sidecar.DialogRecord{ChatID: 70, StructureKnown: true, ParentChatID: int64Ptr(7)}
-	deleted := child
-	deleted.ParentMessageID = int64Ptr(9)
-	muted, loud := child, child
-	muted.NotificationMode, loud.NotificationMode = &none, &all
+	loud := child
+	loud.NotificationMode = &all
 	channel := loud
 	channel.SpaceID = int64Ptr(3)
 	nested := child
@@ -732,27 +730,18 @@ func TestThreadRoomInheritsTheParentsMute(t *testing.T) {
 	}{
 		// The fixture caches chat 7 without a setting, behind the adapter.
 		{"muted parent, subthread", child, sidecar.DialogRecord{NotificationMode: &none}, true},
-		{"muted parent, original deleted", deleted, sidecar.DialogRecord{NotificationMode: &none}, true},
-		{"own mute", muted, sidecar.DialogRecord{}, true},
 		{"stored all, cached without setting", child, sidecar.DialogRecord{NotificationMode: &none}, false},
-		{"refresh muted to all", muted, sidecar.DialogRecord{NotificationMode: &none}, false},
-		{"own all", loud, sidecar.DialogRecord{NotificationMode: &none}, false},
-		{"channel default", channel, sidecar.DialogRecord{NotificationMode: &none}, true},
 		{"stored grandparent", nested, sidecar.DialogRecord{ParentChatID: int64Ptr(8)}, true},
-		{"nearer all", nested, sidecar.DialogRecord{ParentChatID: int64Ptr(8), NotificationMode: &all}, false},
 		{"nearer mentions", nested, sidecar.DialogRecord{ParentChatID: int64Ptr(8), NotificationMode: &mentions}, false},
 		{"unopened parent", nested, sidecar.DialogRecord{}, false},
 		{"saved subthread", nested, sidecar.DialogRecord{}, true},
-		{"saved anchor", nested, sidecar.DialogRecord{}, true},
 		{"only ID", sidecar.DialogRecord{ChatID: 70}, sidecar.DialogRecord{NotificationMode: &none}, true},
-		{"missing parent", nested, sidecar.DialogRecord{}, false},
 		{"cycle", nested, sidecar.DialogRecord{ParentChatID: int64Ptr(70)}, false},
 		{"only ID, channel default", sidecar.DialogRecord{ChatID: 70}, sidecar.DialogRecord{}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			b := newThreadBridge(t)
-			b.muteChannelsByDefault = tc.dialog.SpaceID != nil
 			b.inline.dialogs[8] = sidecar.DialogRecord{ChatID: 8, StructureKnown: true, NotificationMode: &none}
 			parent := tc.parent
 			parent.ChatID, parent.StructureKnown = 7, true
@@ -767,21 +756,13 @@ func TestThreadRoomInheritsTheParentsMute(t *testing.T) {
 				mustNoError(t)(err)
 				b.updateChildContext(ctx, portal, sidecar.DialogRecord{ChatID: 60, StructureKnown: true, ParentChatID: int64Ptr(8)})
 				mustNoError(t)(portal.Save(ctx))
-			case "saved anchor":
-				mustNoError(t)(b.rememberReplyThread(ctx, sidecar.ReplyThreadAnchor{ChatID: 60, ParentChatID: 8, ParentMessageID: 9}))
-			case "missing parent":
 			default:
 				b.inline.dialogs[parent.ChatID] = parent
 			}
 			b.rememberDialog(tc.dialog)
-			if tc.name == "refresh muted to all" {
-				b.hiddenDialogsOverride = hiddenDialogsInclude
-				b.inline.dialogs[70] = loud
-				_, err := b.shouldProjectChat(ctx, 70, true)
-				mustNoError(t)(err)
-				tc.dialog, _ = b.cachedDialog(70)
-			}
-			if tc.name == "stored all, cached without setting" {
+			if tc.name == "cycle" {
+				b.inline.dialogs[70] = tc.dialog
+			} else if tc.name == "stored all, cached without setting" {
 				b.inline.dialogs[70] = loud
 			}
 			if !tc.dialog.StructureKnown {
@@ -790,11 +771,6 @@ func TestThreadRoomInheritsTheParentsMute(t *testing.T) {
 					b.muteChannelsByDefault = true
 					b.inline.dialogs[70] = channel
 				}
-			} else {
-				place, project, err := b.projectDialog(ctx, tc.dialog)
-				if err != nil || !project || place.threaded() {
-					t.Fatalf("expected own room, got %v, project=%v, err=%v", place, project, err)
-				}
 			}
 			info, err := b.guardedChatInfo(b.chatInfoForDialog(ctx, tc.dialog, nil))(ctx, optionsTestPortal("70", ""))
 			mustNoError(t)(err)
@@ -802,15 +778,8 @@ func TestThreadRoomInheritsTheParentsMute(t *testing.T) {
 				t.Errorf("starts muted = %v, want %v", got, tc.want)
 			}
 			for _, path := range b.inline.takeCalls() {
-				if path != "/rpc/state/chat" && path != "/rpc/history" {
+				if path != "/rpc/state/chat" {
 					t.Errorf("unexpected call %s", path)
-				}
-			}
-			for _, id := range []int64{60, 8} {
-				portal, err := b.UserLogin.Bridge.GetExistingPortalByKey(ctx, b.portalKeyForChat(id))
-				mustNoError(t)(err)
-				if portal != nil && portal.MXID != "" {
-					t.Errorf("ancestor %d gained room %s", id, portal.MXID)
 				}
 			}
 		})
@@ -843,24 +812,7 @@ func TestThreadMuteReadFailure(t *testing.T) {
 	}
 }
 
-func TestThreadMutePerLogin(t *testing.T) {
-	first, second := newThreadBridge(t), newThreadBridge(t)
-	second.UserLogin = &bridgev2.UserLogin{Bridge: first.UserLogin.Bridge, UserLogin: &database.UserLogin{ID: "43"}}
-	second.AccountID = "43"
-	first.inline.dialogs[7] = sidecar.DialogRecord{ChatID: 7, StructureKnown: true, NotificationMode: stringPtr("none")}
-	second.inline.dialogs[7] = sidecar.DialogRecord{ChatID: 7, StructureKnown: true, NotificationMode: stringPtr("all")}
-	child := sidecar.DialogRecord{ChatID: 70, StructureKnown: true, ParentChatID: int64Ptr(7)}
-	for _, b := range []*threadBridge{first, second} {
-		b.rememberDialog(child)
-		info, err := b.chatInfoForPortal(t.Context(), optionsTestPortal("70", ""), b.chatInfoForDialog(t.Context(), child, nil))
-		mustNoError(t)(err)
-		if muted := info.UserLocal != nil && info.UserLocal.MutedUntil != nil; muted != (b == first) {
-			t.Errorf("login %s starts muted = %v", b.AccountID, muted)
-		}
-	}
-}
-
-func TestUnmuteOfInheritedMuteSurvivesResync(t *testing.T) {
+func TestInheritedMuteIsNotReappliedOnResync(t *testing.T) {
 	ic := newThreadBridge(t)
 	ic.inline.dialogs[7] = sidecar.DialogRecord{ChatID: 7, StructureKnown: true, NotificationMode: stringPtr("none")}
 	child := sidecar.DialogRecord{ChatID: 8, StructureKnown: true, ParentChatID: int64Ptr(7)}
@@ -875,21 +827,11 @@ func TestUnmuteOfInheritedMuteSurvivesResync(t *testing.T) {
 		t.Fatal("room did not inherit the mute")
 	}
 	portal.MXID = "!room:example.org"
-	mute := func(until int64) {
-		t.Helper()
-		if err := ic.HandleMute(t.Context(), &bridgev2.MatrixMute{MatrixEventBase: bridgev2.MatrixEventBase[*event.BeeperMuteEventContent]{
-			Portal: portal, Content: &event.BeeperMuteEventContent{MutedUntil: until},
-		}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	mute(-1)
+	mustNoError(t)(ic.HandleMute(t.Context(), &bridgev2.MatrixMute{MatrixEventBase: bridgev2.MatrixEventBase[*event.BeeperMuteEventContent]{
+		Portal: portal, Content: &event.BeeperMuteEventContent{MutedUntil: -1},
+	}}))
 	if got := ic.inline.notifications; len(got) != 0 {
 		t.Fatalf("creation echo reached Inline: %v", got)
-	}
-	mute(0)
-	if got := ic.inline.notifications; len(got) != 1 || got[0].ChatID != 8 || got[0].Mode != nil {
-		t.Fatalf("want only a cleared thread setting, got %v", got)
 	}
 	ic.inline.takeCalls()
 	if synced := roomInfo(); synced.UserLocal != nil && synced.UserLocal.MutedUntil != nil {

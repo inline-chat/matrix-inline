@@ -274,4 +274,7 @@ func TestMuteAfterUnmuteOfSeededRoomReachesInline(t *testing.T) {
 	if got := paths(); len(got) != 2 {
 		t.Fatalf("adapter calls = %v (%v), want the unmute and the mute", got, bodies())
 	}
+	if got := bodies()[0]; got["chat_id"] != float64(8) || got["mode"] != nil {
+		t.Fatalf("unmute did not clear the dialog setting: %v", got)
+	}
 }
