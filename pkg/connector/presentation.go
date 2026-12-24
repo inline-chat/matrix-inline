@@ -8,6 +8,7 @@ import (
 	"html"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -15,6 +16,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 )
 
 // What Inline shows around a message besides its text: where it was
@@ -166,11 +168,18 @@ func forwardedFromName(portal *bridgev2.Portal, forward *sidecar.MessageForwardR
 }
 
 func forwardedFromLink(ctx context.Context, portal *bridgev2.Portal, forward *sidecar.MessageForwardRecord) string {
-	if portal == nil || portal.Bridge == nil || portal.Bridge.DB == nil || forward.FromChatID == nil || forward.FromMessageID == nil {
+	if forward.FromChatID == nil || forward.FromMessageID == nil {
 		return ""
 	}
-	original, err := portal.Bridge.DB.Message.GetFirstPartByID(ctx, portal.Receiver, makeMessageID(*forward.FromChatID, *forward.FromMessageID))
-	if err != nil || original == nil || original.MXID == "" {
+	return matrixEventLink(ctx, portal, *forward.FromChatID, *forward.FromMessageID, false)
+}
+
+func matrixEventLink(ctx context.Context, portal *bridgev2.Portal, chatID, messageID int64, sameRoom bool) string {
+	if portal == nil || portal.Bridge == nil || portal.Bridge.DB == nil {
+		return ""
+	}
+	original, err := portal.Bridge.DB.Message.GetFirstPartByID(ctx, portal.Receiver, makeMessageID(chatID, messageID))
+	if err != nil || original == nil || original.MXID == "" || original.HasFakeMXID() || (sameRoom && original.Room != portal.PortalKey) {
 		return ""
 	}
 	room, err := portal.Bridge.GetExistingPortalByKey(ctx, original.Room)
@@ -180,10 +189,68 @@ func forwardedFromLink(ctx context.Context, portal *bridgev2.Portal, forward *si
 	return room.MXID.EventURI(original.MXID).MatrixToURL()
 }
 
+// matrixLinkEventID splits the link before decoding it, because room version 3
+// event IDs can contain "/".
+func matrixLinkEventID(value string, room id.RoomID) id.EventID {
+	path, _, _ := strings.Cut(strings.TrimPrefix(value, "https://matrix.to/#/"), "?")
+	roomPart, eventPart, _ := strings.Cut(path, "/")
+	roomID, _ := url.PathUnescape(roomPart)
+	eventID, _ := url.PathUnescape(eventPart)
+	if id.RoomID(roomID) != room || !strings.HasPrefix(eventID, "$") {
+		return ""
+	}
+	return id.EventID(eventID)
+}
+
+func (ic *InlineClient) matrixMessageLinkResolver(ctx context.Context, portal *bridgev2.Portal) func(string) string {
+	return func(value string) string {
+		if matrixEventLinks.FindString(value) != value {
+			return ""
+		}
+		eventID := matrixLinkEventID(value, portal.MXID)
+		if eventID == "" {
+			return ""
+		}
+		target, err := portal.Bridge.DB.Message.GetPartByMXID(ctx, eventID)
+		if err != nil {
+			return ""
+		}
+		chatID, messageID, err := ic.validatedTarget(portal, target)
+		if err != nil {
+			return ""
+		}
+		return fmt.Sprintf("inline://chat/%d/message/%d", chatID, messageID)
+	}
+}
+
+var inlineMessagePath = regexp.MustCompile(`^(?:inline|in)://(?:chat|thread)/([1-9][0-9]*)/message/([1-9][0-9]*)$`)
+
+func inlineMessageLink(value string, chatLink func(int64, int64) string) string {
+	if chatLink == nil {
+		return ""
+	}
+	match := inlineMessagePath.FindStringSubmatch(value)
+	if match == nil {
+		return ""
+	}
+	chatID, err := strconv.ParseInt(match[1], 10, 64)
+	if err != nil {
+		return ""
+	}
+	messageID, err := strconv.ParseInt(match[2], 10, 64)
+	if err != nil {
+		return ""
+	}
+	return chatLink(chatID, messageID)
+}
+
 // chatLinkResolver turns an Inline chat link into a link to its room, when
 // that chat is bridged for this login.
-func chatLinkResolver(ctx context.Context, portal *bridgev2.Portal) func(int64) string {
-	return func(chatID int64) string {
+func chatLinkResolver(ctx context.Context, portal *bridgev2.Portal) func(int64, int64) string {
+	return func(chatID, messageID int64) string {
+		if messageID > 0 {
+			return matrixEventLink(ctx, portal, chatID, messageID, true)
+		}
 		if chatID <= 0 || portal == nil || portal.Bridge == nil {
 			return ""
 		}

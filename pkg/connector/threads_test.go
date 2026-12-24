@@ -84,6 +84,7 @@ type fakeInline struct {
 	sendState sidecar.TransactionState
 	calls     []string
 	sends     []sidecar.SendTextRequest
+	edits     []sidecar.EditMessageRequest
 	reads     []sidecar.ReadRequest
 	creates   int
 }
@@ -138,6 +139,11 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			mutation.MessageID = &messageID
 		}
 		writeConnectorSidecarResult(f.t, w, "message", mutation)
+	case "/rpc/edit":
+		var request sidecar.EditMessageRequest
+		decode(&request)
+		f.edits = append(f.edits, request)
+		writeConnectorSidecarResult(f.t, w, "empty", nil)
 	case "/rpc/read":
 		var request sidecar.ReadRequest
 		decode(&request)
@@ -691,5 +697,188 @@ func TestBackfillBringsThreadsAlong(t *testing.T) {
 		if message.ThreadRoot == nil || *message.ThreadRoot != makeMessageID(7, 11) {
 			t.Fatalf("reply %s has thread root %v", message.ID, message.ThreadRoot)
 		}
+	}
+}
+
+func TestMatrixMessageLink(t *testing.T) {
+	b := newThreadBridge(t)
+	msg := b.matrixReply("$link", nil)
+	msg.Content.Body = "https://matrix.to/#/!room:example.org/$root"
+	_, err := b.HandleMatrixMessage(t.Context(), msg)
+	mustNoError(t)(err)
+	if len(b.inline.sends) != 1 {
+		t.Fatalf("got %d sends, want 1", len(b.inline.sends))
+	}
+	send := b.inline.sends[0]
+	const want = "inline://chat/7/message/11"
+	if send.Text != want || len(send.Entities) != 1 || send.Entities[0].Kind != "TYPE_TEXT_URL" || send.Entities[0].Value == nil || *send.Entities[0].Value != want {
+		t.Fatalf("sent %q with %+v, want link to %s", send.Text, send.Entities, want)
+	}
+}
+
+func checkThreadLinkRanges(t *testing.T, text string, entities []sidecar.MessageEntityRecord, a, second string) {
+	t.Helper()
+	if text != "😀 first "+second+" "+a+"." || len(entities) != 3 {
+		t.Fatalf("got %q with %+v", text, entities)
+	}
+	for i, want := range []string{a, second, a} {
+		e := entities[i]
+		if e.Kind != "TYPE_TEXT_URL" || e.Value == nil || *e.Value != want {
+			t.Errorf("entity %d = %+v, want %s", i, e, want)
+		}
+	}
+	if entities[0].Offset != 3 || entities[0].Length != 5 || entities[2].Offset+entities[2].Length != int64(utf16Length(text)-1) {
+		t.Errorf("ranges = %+v", entities)
+	}
+}
+
+func TestThreadMessageLinks(t *testing.T) {
+	b := newThreadBridge(t)
+	ctx := t.Context()
+	must := mustNoError(t)
+	db := b.room.Bridge.DB
+	other := b.portalKeyForChat(9)
+	must(db.Portal.Insert(ctx, &database.Portal{PortalKey: other, MXID: "!other:example.org", Metadata: &PortalMetadata{}}))
+	for _, row := range []*database.Message{
+		{ID: "70/11", Room: b.room.PortalKey, ThreadRoot: "7/11", MXID: "$a"},
+		{ID: "80/11", Room: b.room.PortalKey, ThreadRoot: "7/12", MXID: "$b"},
+		{ID: "9/11", Room: other, MXID: "$other"},
+		{ID: "7/13", Room: b.room.PortalKey, MXID: "$c:beeper.local"},
+		{ID: "7/14", Room: b.room.PortalKey, MXID: "$ab/cd"},
+	} {
+		row.SenderID = "7"
+		row.Metadata = &MessageMetadata{}
+		must(db.Message.Insert(ctx, row))
+	}
+	const prefix = "https://matrix.to/#/!room:example.org/"
+	const a = "inline://chat/70/message/11"
+	const second = "inline://chat/80/message/11"
+	resolve := b.matrixMessageLinkResolver(ctx, b.room)
+	content := &event.MessageEventContent{Format: event.FormatHTML, FormattedBody: `😀 <a href="` + prefix + `$a">first</a> <a href="` + prefix + `$b">` + prefix + `$b</a> ` + prefix + "$a."}
+	text, entities, err := matrixTextToInline(content, false, nil, resolve)
+	must(err)
+	checkThreadLinkRanges(t, text, entities, a, second)
+	const lastLink = prefix + "$a"
+	atLimit := strings.Repeat("<b>word</b> ", 1000) + strings.Repeat(lastLink+" ", 24) + lastLink
+	const extra = prefix + "$root?via=example.org&x=1"
+	const embedded = "https://example.org/#" + prefix + "$a"
+	const label = prefix + "$a? see this"
+	for _, tc := range []struct{ body, want string }{
+		{embedded, embedded},
+		{atLimit,
+			strings.Repeat("word ", 1000) + strings.Repeat(a+" ", 24) + lastLink},
+		{prefix + "$a;extra", prefix + "$a;extra"},
+		{prefix + "$a。", a + "。"},
+		{b.room.MXID.EventURI("$a", "[2001:db8::1]").MatrixToURL(), a},
+		{prefix + "$root/extra", prefix + "$root/extra"},
+		{extra, extra},
+		{`<a href="` + extra + `">see</a>`, "see"},
+		{prefix + "$root#frag", prefix + "$root#frag"},
+		{b.room.MXID.EventURI("$ab/cd").MatrixToURL(), "inline://chat/7/message/14"},
+		{`<a href="` + prefix + `$a"><strong>` + prefix + `$a</strong></a>`, a},
+		{`<a href="` + prefix + `$a">` + prefix + `%24a</a>`, a},
+		{`<a href="` + prefix + `$a">` + prefix + `$a?via=example.org</a>`, a},
+		{prefix + "$c:beeper.local", "inline://chat/7/message/13"},
+		{prefix + "$c%3Abeeper.local", "inline://chat/7/message/13"},
+		{prefix + "$a.", a + "."},
+		{"“" + prefix + "$a”", "“" + a + "”"},
+		{"「" + prefix + "$a」", "「" + a + "」"},
+		{prefix + "$a?via=example.org.", a + "."},
+		{"(" + prefix + "$a?via=example.org),https://example.org/x", "(" + a + "),https://example.org/x"},
+		{prefix + "$a?", a + "?"},
+		{prefix + "$a?”", a + "?”"},
+		{prefix + "$a?via=example.org", a},
+		{`<a href="` + prefix + `$a">` + label + `</a>`, label},
+	} {
+		content.FormattedBody = tc.body
+		got, links, err := matrixTextToInline(content, false, nil, resolve)
+		must(err)
+		if tc.body == atLimit && len(links) != 1024 {
+			t.Errorf("got %d entities, want 1024", len(links))
+		}
+		if tc.want == "see" && (len(links) != 1 || links[0].Kind != "TYPE_TEXT_URL" || links[0].Value == nil || *links[0].Value != extra) {
+			t.Errorf("entities = %+v, want link to %s", links, extra)
+		}
+		if got != tc.want {
+			t.Errorf("%q became %q, want %q", tc.body, got, tc.want)
+		}
+	}
+	content.FormattedBody = "<code>" + prefix + "$a</code>"
+	text, entities, err = matrixTextToInline(content, false, nil, resolve)
+	must(err)
+	if text != prefix+"$a" || len(entities) != 1 || entities[0].Kind != "TYPE_CODE" {
+		t.Fatalf("code = %q with %+v", text, entities)
+	}
+	for _, link := range []string{prefix + "$missing", prefix + "$other", "https://matrix.to/#/!other:example.org/$a"} {
+		if got := resolve(link); got != "" {
+			t.Errorf("%s resolved to %s", link, got)
+		}
+	}
+	caption, links, err := matrixTextToInline(&event.MessageEventContent{FileName: "photo.jpg", Body: prefix + "$a"}, true, nil, resolve)
+	must(err)
+	if caption != a || len(links) != 1 || links[0].Kind != "TYPE_TEXT_URL" || links[0].Value == nil || *links[0].Value != a {
+		t.Errorf("caption = %q with %+v, want link to %s", caption, links, a)
+	}
+	edit := b.matrixReply("$edit", nil)
+	edit.Content.Body = prefix + "$b"
+	edit.ThreadRoot.Metadata = &MessageMetadata{MatrixContent: &event.MessageEventContent{MsgType: event.MsgText, Body: "old"}}
+	must(b.HandleMatrixEdit(ctx, &bridgev2.MatrixEdit{MatrixEventBase: edit.MatrixEventBase, EditTarget: edit.ThreadRoot}))
+	if len(b.inline.edits) != 1 || b.inline.edits[0].Text != second {
+		t.Fatalf("edits = %+v", b.inline.edits)
+	}
+
+	render := func(body string, entities ...sidecar.MessageEntityRecord) string {
+		c := &event.MessageEventContent{Body: body}
+		applyInlineEntities(c, body, entities, nil, chatLinkResolver(ctx, b.room))
+		return c.FormattedBody
+	}
+	urlEntity := func(link string) sidecar.MessageEntityRecord {
+		return sidecar.MessageEntityRecord{Kind: "TYPE_URL", Length: int64(len(link))}
+	}
+	for _, tc := range []struct {
+		body    string
+		eventID id.EventID
+		entity  sidecar.MessageEntityRecord
+	}{
+		{"first", "$a", sidecar.MessageEntityRecord{Kind: "TYPE_TEXT_URL", Length: 5, Value: fidelityString(a)}},
+		{second, "$b", urlEntity(second)},
+		{"in://thread/70/message/11", "$a", urlEntity("in://thread/70/message/11")},
+		{"inline://chat/7/message/11", "$root", urlEntity("inline://chat/7/message/11")},
+	} {
+		want := `<a href="` + b.room.MXID.EventURI(tc.eventID).MatrixToURL() + `">` + tc.body + `</a>`
+		if got := render(tc.body, tc.entity); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+	if got := render(a); got != "" {
+		t.Errorf("unmarked link = %q", got)
+	}
+	for _, link := range []string{
+		"inline://chat/9/message/11",
+		"inline://chat/70/message/99",
+		"inline://chat/7/message/0",
+		a + "?x", a + "#", a + "/more",
+		"inline://user@chat/70/message/11",
+		"inline://chat?id=70&message_id=11",
+		"inline://chat/70?message_id=11",
+	} {
+		if got := render(link, urlEntity(link)); got != "" {
+			t.Errorf("%s became %q", link, got)
+		}
+	}
+
+	must(db.UserLogin.Insert(ctx, &database.UserLogin{ID: "43", UserMXID: "@test:example.org", Metadata: &UserLoginMetadata{}}))
+	login, err := b.room.Bridge.GetExistingUserLoginByID(ctx, "43")
+	must(err)
+	t.Cleanup(login.BridgeState.Destroy)
+	client := &InlineClient{UserLogin: login, AccountID: "43", Sidecar: b.Sidecar}
+	login.Client = client
+	key := client.portalKeyForChat(7)
+	must(db.Portal.Insert(ctx, &database.Portal{PortalKey: key, MXID: "!second:example.org", Metadata: &PortalMetadata{}}))
+	room, err := b.room.Bridge.GetExistingPortalByKey(ctx, key)
+	must(err)
+	const link = "https://matrix.to/#/!second:example.org/$a"
+	if got := client.matrixMessageLinkResolver(ctx, room)(link); got != "" {
+		t.Errorf("second login resolved %s to %s", link, got)
 	}
 }

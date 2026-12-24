@@ -14,7 +14,7 @@ func TestMatrixListsHeadingsAndQuotesReachInline(t *testing.T) {
 	content := &event.MessageEventContent{MsgType: event.MsgText, Format: event.FormatHTML,
 		Body:          "fallback",
 		FormattedBody: `<h2>Plan</h2><ul><li>one</li><li>two<ol start="3"><li>three</li><li>four</li></ol></li></ul><blockquote>quoted</blockquote>`}
-	text, entities, err := matrixTextToInline(content, false, nil)
+	text, entities, err := matrixTextToInline(content, false, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

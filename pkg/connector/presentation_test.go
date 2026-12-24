@@ -141,7 +141,7 @@ func TestForwardedMessagesSayWhereTheyCameFrom(t *testing.T) {
 
 	// Editing it in Matrix doesn't send the notice back to Inline.
 	edited := &event.MessageEventContent{MsgType: event.MsgText, Body: "↷ Forwarded\nfixed", Format: event.FormatHTML, FormattedBody: "<p data-mx-forwarded-notice><em>↷ Forwarded</em></p>fixed"}
-	if got, _, err := matrixTextToInline(edited, false, nil); err != nil || got != "fixed" {
+	if got, _, err := matrixTextToInline(edited, false, nil, nil); err != nil || got != "fixed" {
 		t.Fatalf("edit text = %q, %v", got, err)
 	}
 }
@@ -233,8 +233,8 @@ func TestURLButtonsBecomeLinks(t *testing.T) {
 
 func TestChatLinksPointAtBridgedRooms(t *testing.T) {
 	content := &event.MessageEventContent{Body: "see Design"}
-	applyInlineEntities(content, content.Body, []sidecar.MessageEntityRecord{{Kind: "TYPE_THREAD", Offset: 4, Length: 6, ChatID: fidelityInt(5)}, {Kind: "TYPE_THREAD", Offset: 0, Length: 3, ChatID: fidelityInt(6)}}, nil, func(chatID int64) string {
-		if chatID == 5 {
+	applyInlineEntities(content, content.Body, []sidecar.MessageEntityRecord{{Kind: "TYPE_THREAD", Offset: 4, Length: 6, ChatID: fidelityInt(5)}, {Kind: "TYPE_THREAD", Offset: 0, Length: 3, ChatID: fidelityInt(6)}}, nil, func(chatID, messageID int64) string {
+		if chatID == 5 && messageID == 0 {
 			return "https://matrix.to/#/!design:test"
 		}
 		return ""
