@@ -114,6 +114,20 @@ var matrixEventLinks = regexp.MustCompile(`(?:^|[\s\p{Z}\p{Ps}\p{Pi}<"'])` +
 	`(https://matrix\.to/#/(?:!|%21)[^/?\s<>"]+/(?:\$|%24)(?:[A-Za-z0-9_+=-]|%2F)+(?:(?::|%3A)` + server + `)?` +
 	`(?:\?via=` + server + `(?:&via=` + server + `)*)?)`)
 
+// Text right after a match that carries the URL on, so the match isn't a whole link.
+var linkContinues = regexp.MustCompile(`^[?.:]*[A-Za-z0-9_+=/#&%~-]`)
+
+// Inline detects visible web URLs even over explicit link entities, so a label
+// that is itself a link to the same message is rewritten too.
+func rewriteLinkLabel(node *xhtml.Node, link string, messageLink func(string) string) {
+	for node.FirstChild != nil && node.FirstChild.NextSibling == nil {
+		node = node.FirstChild
+	}
+	if node.Type == xhtml.TextNode && matrixEventLinks.FindString(node.Data) == node.Data && messageLink(node.Data) == link {
+		node.Data = link
+	}
+}
+
 // matrixTextToInline walks the Matrix HTML tree directly. Markdown is not an
 // intermediate representation, so literal punctuation and nested entities survive.
 func matrixTextToInline(content *event.MessageEventContent, caption bool, resolve func(id.UserID) *int64, messageLink func(string) string) (string, []sidecar.MessageEntityRecord, error) {
@@ -163,7 +177,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			if !skipLinks && messageLink != nil {
 				for _, match := range matrixEventLinks.FindAllStringSubmatchIndex(node.Data, -1) {
 					start, end := match[2], match[3]
-					if href := messageLink(node.Data[start:end]); href != "" {
+					if href := messageLink(node.Data[start:end]); href != "" && !linkContinues.MatchString(node.Data[end:]) {
 						write(node.Data[last:start])
 						offset := units
 						write(href)
@@ -271,10 +285,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 				entity.Value = &href
 				if !skipLinks && messageLink != nil {
 					if link := messageLink(href); link != "" {
-						// Inline detects visible web URLs even over explicit link entities.
-						if child := node.FirstChild; child != nil && child.NextSibling == nil && child.Type == xhtml.TextNode && child.Data == attr("href") {
-							child.Data = link
-						}
+						rewriteLinkLabel(node, link, messageLink)
 						href = link
 					}
 				}

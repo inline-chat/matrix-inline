@@ -725,6 +725,7 @@ func TestThreadMessageLinks(t *testing.T) {
 		{ID: "80/11", Room: b.room.PortalKey, ThreadRoot: "7/12", MXID: "$b"},
 		{ID: "9/11", Room: other, MXID: "$other"},
 		{ID: "7/13", Room: b.room.PortalKey, MXID: "$c:beeper.local"},
+		{ID: "7/14", Room: b.room.PortalKey, MXID: "$ab/cd"},
 	} {
 		row.SenderID = "7"
 		row.Metadata = &MessageMetadata{}
@@ -753,6 +754,13 @@ func TestThreadMessageLinks(t *testing.T) {
 	const label = prefix + "$a? see this"
 	for _, tc := range []struct{ body, want string }{
 		{embedded, embedded},
+		{prefix + "$root/extra", prefix + "$root/extra"},
+		{prefix + "$root?via=example.org&x=1", prefix + "$root?via=example.org&x=1"},
+		{prefix + "$root#frag", prefix + "$root#frag"},
+		{b.room.MXID.EventURI("$ab/cd").MatrixToURL(), "inline://chat/7/message/14"},
+		{`<a href="` + prefix + `$a"><strong>` + prefix + `$a</strong></a>`, a},
+		{`<a href="` + prefix + `$a">` + prefix + `%24a</a>`, a},
+		{`<a href="` + prefix + `$a">` + prefix + `$a?via=example.org</a>`, a},
 		{b.room.MXID.EventURI("$a").MatrixToURL(), a},
 		{prefix + "$c:beeper.local", "inline://chat/7/message/13"},
 		{prefix + "$c%3Abeeper.local", "inline://chat/7/message/13"},
