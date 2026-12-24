@@ -82,7 +82,7 @@ and reading a thread the account never opened changes nothing in Inline.
   with up to 20 of its latest messages. Backfill of a new room brings up to 50
   per thread, set by `backfill.threads.max_initial_messages`.
 - A quote from outside the thread fails with a status. So does a thread reply
-  whose original message isn't bridged.
+  if neither its original message nor the thread message it follows is bridged.
 - Matrix can't show who is typing in one thread, so typing there isn't bridged
   from Inline.
 - Inline keeps separate reads for a chat and its threads. Reading the chat in
