@@ -117,8 +117,9 @@ rich messages, read projection and protocol-v5 upgrade details.
 The network config defaults `hidden_dialogs` to `exclude`. Dialogs whose Inline
 state has `showInChatList: false` remain in the durable Rust cache but do not
 create Matrix portals, fill history, or project inbound events. This reduces
-reply-thread and other hidden-dialog noise without putting bridge policy in the
-generic Inline client.
+hidden-dialog noise without putting bridge policy in the generic Inline client.
+[Reply threads](bridge-semantics.md#reply-threads) shown under their original
+message are the exception: they follow their parent chat's setting.
 
 Each login can override the operator default through the bridge bot:
 
