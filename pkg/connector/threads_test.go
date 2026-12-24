@@ -750,12 +750,14 @@ func TestThreadMessageLinks(t *testing.T) {
 	if entities[0].Offset != 3 || entities[0].Length != 5 || entities[2].Offset+entities[2].Length != int64(utf16Length(text)-1) {
 		t.Errorf("ranges = %+v", entities)
 	}
+	const extra = prefix + "$root?via=example.org&x=1"
 	const embedded = "https://example.org/#" + prefix + "$a"
 	const label = prefix + "$a? see this"
 	for _, tc := range []struct{ body, want string }{
 		{embedded, embedded},
 		{prefix + "$root/extra", prefix + "$root/extra"},
-		{prefix + "$root?via=example.org&x=1", prefix + "$root?via=example.org&x=1"},
+		{extra, extra},
+		{`<a href="` + extra + `">see</a>`, "see"},
 		{prefix + "$root#frag", prefix + "$root#frag"},
 		{b.room.MXID.EventURI("$ab/cd").MatrixToURL(), "inline://chat/7/message/14"},
 		{`<a href="` + prefix + `$a"><strong>` + prefix + `$a</strong></a>`, a},
@@ -775,8 +777,11 @@ func TestThreadMessageLinks(t *testing.T) {
 		{`<a href="` + prefix + `$a">` + label + `</a>`, label},
 	} {
 		content.FormattedBody = tc.body
-		got, _, err := matrixTextToInline(content, false, nil, resolve)
+		got, links, err := matrixTextToInline(content, false, nil, resolve)
 		must(err)
+		if tc.want == "see" && (len(links) != 1 || links[0].Kind != "TYPE_TEXT_URL" || links[0].Value == nil || *links[0].Value != extra) {
+			t.Errorf("entities = %+v, want link to %s", links, extra)
+		}
 		if got != tc.want {
 			t.Errorf("%q became %q, want %q", tc.body, got, tc.want)
 		}

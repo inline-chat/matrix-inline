@@ -123,7 +123,7 @@ func rewriteLinkLabel(node *xhtml.Node, link string, messageLink func(string) st
 	for node.FirstChild != nil && node.FirstChild.NextSibling == nil {
 		node = node.FirstChild
 	}
-	if node.Type == xhtml.TextNode && matrixEventLinks.FindString(node.Data) == node.Data && messageLink(node.Data) == link {
+	if node.Type == xhtml.TextNode && messageLink(node.Data) == link {
 		node.Data = link
 	}
 }

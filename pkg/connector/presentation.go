@@ -204,7 +204,7 @@ func matrixLinkEventID(value string, room id.RoomID) id.EventID {
 
 func (ic *InlineClient) matrixMessageLinkResolver(ctx context.Context, portal *bridgev2.Portal) func(string) string {
 	return func(value string) string {
-		if portal == nil || portal.MXID == "" || portal.Bridge == nil || portal.Bridge.DB == nil || !strings.HasPrefix(value, "https://matrix.to/#/") {
+		if portal == nil || portal.MXID == "" || portal.Bridge == nil || portal.Bridge.DB == nil || matrixEventLinks.FindString(value) != value {
 			return ""
 		}
 		eventID := matrixLinkEventID(value, portal.MXID)
