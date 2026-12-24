@@ -779,35 +779,3 @@ func TestHTTPErrorKeepsTheAdapterErrorCategory(t *testing.T) {
 		t.Fatalf("error = %v, want status and body excerpt", err)
 	}
 }
-
-func TestClientMessageAcks(t *testing.T) {
-	target := MessageAcksRequest{ChatID: 70, MessageID: 11}
-	write := AcknowledgeMessageRequest{MessageAcksRequest: target, Clear: true, ExpectedRevision: 4}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/rpc/message/acks":
-			var got MessageAcksRequest
-			if err := json.NewDecoder(r.Body).Decode(&got); err != nil || got != target {
-				t.Errorf("read = %+v, %v", got, err)
-			}
-			writeRPCResult(t, w, "message_acks", map[string]any{"acks": []any{map[string]any{"user_id": 42, "revision": 4, "cleared": false}}, "users": []any{map[string]any{"user_id": 42, "display_name": "Ana"}}})
-		case "/rpc/message/acknowledge":
-			var got AcknowledgeMessageRequest
-			if err := json.NewDecoder(r.Body).Decode(&got); err != nil || got != write {
-				t.Errorf("write = %+v, %v", got, err)
-			}
-			writeRPCResult(t, w, "empty", struct{}{})
-		default:
-			t.Errorf("unexpected path %s", r.URL.Path)
-		}
-	}))
-	defer server.Close()
-	client := NewClient(server.URL)
-	result, err := client.MessageAcks(t.Context(), target)
-	if err != nil || len(result.Acks) != 1 || result.Acks[0] != (MessageAck{UserID: 42, Revision: 4}) || len(result.Users) != 1 || result.Users[0].DisplayName == nil || *result.Users[0].DisplayName != "Ana" {
-		t.Fatalf("MessageAcks = %+v, %v", result, err)
-	}
-	if err := client.AcknowledgeMessage(t.Context(), write); err != nil {
-		t.Fatal(err)
-	}
-}

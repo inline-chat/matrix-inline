@@ -18,7 +18,7 @@ var commandInlineAck = &commands.FullHandler{
 }
 
 func fnInlineAck(ce *commands.Event) {
-	if ce.OrigRoomID == "" || ce.OrigRoomID != ce.User.ManagementRoom {
+	if ce.OrigRoomID != ce.User.ManagementRoom {
 		ce.Reply("Use this in your bridge management room.")
 		return
 	}
@@ -101,13 +101,6 @@ func (ic *InlineClient) messageAck(ctx context.Context, target sidecar.MessageAc
 	err = ic.Sidecar.AcknowledgeMessage(ctx, sidecar.AcknowledgeMessageRequest{MessageAcksRequest: target, Clear: clear, ExpectedRevision: own.Revision})
 	if err != nil {
 		return "", err
-	}
-	after, err := ic.Sidecar.MessageAcks(ctx, target)
-	if err != nil {
-		return "", err
-	}
-	if ic.ownAck(after).Cleared != clear {
-		return "", &sidecar.Error{Category: "Conflict"}
 	}
 	if clear {
 		return "Your ack is cleared.", nil

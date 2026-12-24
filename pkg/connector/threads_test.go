@@ -128,11 +128,13 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			snapshot.Acks = append(snapshot.Acks, sidecar.MessageAck{UserID: 42})
 		}
 		own := &snapshot.Acks[index]
-		if !f.staleAck && own.Revision == request.ExpectedRevision {
-			own.Revision++
-			own.Cleared = request.Clear
-			f.acks[request.MessageAcksRequest] = snapshot
+		if f.staleAck || own.Revision != request.ExpectedRevision {
+			writeConnectorSidecarError(f.t, w, "Conflict", "ack not confirmed")
+			return
 		}
+		own.Revision++
+		own.Cleared = request.Clear
+		f.acks[request.MessageAcksRequest] = snapshot
 		writeConnectorSidecarResult(f.t, w, "empty", nil)
 	case "/rpc/state/chat":
 		var request sidecar.ChatStateRequest

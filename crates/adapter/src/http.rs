@@ -1073,7 +1073,6 @@ async fn message_acks(
     let acks = snapshot
         .acks
         .into_iter()
-        .filter(|ack| ack.message_id == id)
         .map(|ack| MessageAck {
             user_id: inline_client::InlineId::new(ack.user_id),
             revision: ack.revision,
@@ -1083,27 +1082,14 @@ async fn message_acks(
     let users = snapshot
         .users
         .into_iter()
-        .map(|user| {
-            let name = [user.first_name.as_deref(), user.last_name.as_deref()]
-                .into_iter()
-                .flatten()
-                .map(str::trim)
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
-            inline_client::UserRecord {
-                user_id: inline_client::InlineId::new(user.id),
-                display_name: if name.is_empty() {
-                    user.username.clone()
-                } else {
-                    Some(name)
-                },
-                username: user.username,
-                first_name: user.first_name,
-                last_name: user.last_name,
-                avatar_url: None,
-                is_bot: user.bot,
-            }
+        .map(|user| inline_client::UserRecord {
+            user_id: inline_client::InlineId::new(user.id),
+            display_name: None,
+            username: user.username,
+            first_name: user.first_name,
+            last_name: user.last_name,
+            avatar_url: None,
+            is_bot: user.bot,
         })
         .collect();
     Ok(MessageAcksResult { acks, users })
@@ -1234,10 +1220,25 @@ async fn handle_command(
                     }),
                 )
                 .await?;
-            if !matches!(result, proto::rpc_result::Result::AcknowledgeMessages(_)) {
+            let proto::rpc_result::Result::AcknowledgeMessages(result) = result else {
                 return Err(ack_error(
                     ClientErrorCategory::Unsupported,
                     "unexpected acknowledgeMessages result",
+                ));
+            };
+            // Inline can ignore a stale revision and return the current state.
+            let confirmed = result.updates.iter().any(|update| {
+                let Some(proto::update::Update::Acknowledgement(cursor)) = &update.update else {
+                    return false;
+                };
+                cursor.message_ack.as_ref().is_some_and(|ack| {
+                    ack.message_id == request.message_id.get() && ack.cleared == request.clear
+                })
+            });
+            if !confirmed {
+                return Err(ack_error(
+                    ClientErrorCategory::Conflict,
+                    "ack not confirmed",
                 ));
             }
             Ok(SidecarResult::Empty)
@@ -1662,17 +1663,38 @@ mod tests {
                         }))
                     }
                     Method::AcknowledgeMessages => {
+                        let Input::AcknowledgeMessages(ref req) = input else {
+                            panic!()
+                        };
+                        let clear = req.clear;
+                        let id = req.message_id.unwrap();
                         assert_eq!(
                             input,
                             Input::AcknowledgeMessages(proto::AcknowledgeMessagesInput {
                                 peer_id,
-                                message_id: Some(11),
+                                message_id: Some(id),
                                 max_id: 0,
                                 expected_revision: 3,
-                                clear: false
+                                clear
                             })
                         );
-                        Ok(Output::AcknowledgeMessages(Default::default()))
+                        let mut result = proto::AcknowledgeMessagesResult::default();
+                        if id != 14 {
+                            let cursor = proto::ChatAcknowledgement {
+                                message_ack: Some(proto::MessageAck {
+                                    message_id: if id == 13 { 11 } else { id },
+                                    cleared: if id == 12 { !clear } else { clear },
+                                    user_id: 42,
+                                    revision: 4,
+                                }),
+                                ..Default::default()
+                            };
+                            result.updates.push(proto::Update {
+                                update: Some(proto::update::Update::Acknowledgement(cursor)),
+                                ..Default::default()
+                            });
+                        }
+                        Ok(Output::AcknowledgeMessages(result))
                     }
                     _ => panic!(),
                 }
@@ -1698,7 +1720,8 @@ mod tests {
                 cleared: true
             }]
         );
-        assert_eq!(snapshot.users[0].display_name.as_deref(), Some("Ana Diaz"));
+        assert_eq!(snapshot.users[0].first_name.as_deref(), Some("Ana"));
+        assert_eq!(snapshot.users[0].last_name.as_deref(), Some("Diaz"));
         for (id, category) in [
             (12, ClientErrorCategory::Unsupported),
             (13, ClientErrorCategory::NotFound),
@@ -1707,19 +1730,26 @@ mod tests {
                 matches!(handle_command(&client,read(id)).await,Err(ClientRequestError::Backend(err)) if err.category==category)
             );
         }
-        assert!(matches!(
-            handle_command(
-                &client,
-                SidecarCommand::AcknowledgeMessage(AcknowledgeMessageRequest {
-                    chat_id,
-                    message_id: InlineId::new(11),
-                    clear: false,
-                    expected_revision: 3
-                })
-            )
-            .await,
-            Ok(SidecarResult::Empty)
-        ));
+        let write = |id, clear| {
+            SidecarCommand::AcknowledgeMessage(AcknowledgeMessageRequest {
+                chat_id,
+                message_id: InlineId::new(id),
+                clear,
+                expected_revision: 3,
+            })
+        };
+        for clear in [false, true] {
+            assert!(matches!(
+                handle_command(&client, write(11, clear)).await,
+                Ok(SidecarResult::Empty)
+            ));
+            for id in [12, 13, 14] {
+                assert!(matches!(
+                    handle_command(&client, write(id, clear)).await,
+                    Err(ClientRequestError::Backend(err)) if err.category == ClientErrorCategory::Conflict
+                ));
+            }
+        }
     }
 
     #[tokio::test]

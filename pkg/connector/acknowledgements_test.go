@@ -52,7 +52,7 @@ func TestInlineAckThreadTargets(t *testing.T) {
 			Timestamp: time.Unix(200, 0), Metadata: &MessageMetadata{},
 		}))
 	}
-	b.inline.acks[first] = sidecar.MessageAcksResult{Acks: []sidecar.MessageAck{{UserID: 91, Revision: 18}}, Users: []sidecar.UserRecord{{UserID: 91, DisplayName: stringPtr("**Ana** Diaz")}}}
+	b.inline.acks[first] = sidecar.MessageAcksResult{Acks: []sidecar.MessageAck{{UserID: 91, Revision: 18}}, Users: []sidecar.UserRecord{{UserID: 91, FirstName: stringPtr("**Ana**"), LastName: stringPtr("Diaz")}}}
 	b.inline.acks[second] = sidecar.MessageAcksResult{Acks: []sidecar.MessageAck{{UserID: 92, Revision: 8}}}
 	b.checkAck(ce, "Ack by **Ana** Diaz.", ackLink+"$first")
 	b.checkAck(ce, "Ack by 92.", ackLink+"$second")
@@ -60,6 +60,9 @@ func TestInlineAckThreadTargets(t *testing.T) {
 		t.Fatalf("listing called %v", calls)
 	}
 	b.checkAck(ce, "You acked this message.", ackLink+"$first", "set")
+	if calls := b.inline.takeCalls(); !reflect.DeepEqual(calls, []string{"/rpc/message/acks", "/rpc/message/acknowledge"}) {
+		t.Fatalf("set called %v", calls)
+	}
 	b.checkAck(ce, "You already acked this message.", ackLink+"$first", "set")
 	b.checkAck(ce, "You acked this message.", ackLink+"$second", "set")
 	b.checkAck(ce, "Nobody has acked this message.", ackLink+"$earlier")
@@ -81,17 +84,20 @@ func TestInlineAckThreadTargets(t *testing.T) {
 	}
 }
 
-func TestInlineAckStaleClearAndLostAccess(t *testing.T) {
+func TestInlineAckStaleWritesAndLostAccess(t *testing.T) {
 	b := newThreadBridge(t)
 	ce := b.ackCommand()
 	target := sidecar.MessageAcksRequest{ChatID: 7, MessageID: 11}
-	b.inline.acks[target] = sidecar.MessageAcksResult{Acks: []sidecar.MessageAck{{UserID: 42, Revision: 6}}}
 	b.inline.staleAck = true
+	b.checkAck(ce, "This changed in Inline in the meantime. Try again.", ackLink+"$root", "set")
+	b.inline.mu.Lock()
+	b.inline.acks[target] = sidecar.MessageAcksResult{Acks: []sidecar.MessageAck{{UserID: 42, Revision: 6}}}
+	b.inline.mu.Unlock()
 	b.checkAck(ce, "This changed in Inline in the meantime. Try again.", ackLink+"$root", "clear")
 	b.inline.mu.Lock()
-	b.inline.ackError = "PermissionDenied"
+	b.inline.ackError = "NotFound"
 	b.inline.mu.Unlock()
-	b.checkAck(ce, "You don't have permission to do that in this Inline chat.", ackLink+"$root")
+	b.checkAck(ce, "That message isn't available to you in Inline.", ackLink+"$root")
 }
 
 func TestInlineAckPrivateRoomAndLogin(t *testing.T) {
