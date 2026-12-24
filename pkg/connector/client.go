@@ -38,7 +38,6 @@ const (
 	dialogLiveRefreshInterval = 15 * time.Minute
 	dialogRateLimitCooldown   = 2 * time.Minute
 	dialogRateLimitMaxDelay   = 15 * time.Minute
-	startupRPCThrottle        = 1200 * time.Millisecond
 	sidecarEventReconnectLag  = 3 * time.Second
 	reconciliationPageLimit   = 500
 	reconciliationMaxPages    = 10_000
@@ -50,6 +49,7 @@ const (
 
 // Variables rather than constants so tests can shorten them.
 var (
+	startupRPCThrottle          = 1200 * time.Millisecond
 	connectRetryInitialDelay    = 2 * time.Second
 	connectRetryMaxDelay        = 5 * time.Minute
 	sidecarEventReconnectMaxLag = time.Minute
@@ -1477,15 +1477,15 @@ func (ic *InlineClient) syncDialogs(ctx context.Context, refreshLive bool) error
 		ic.readProjectionMu.Unlock()
 	}
 	err := ic.syncDeferredDialogWork(ctx, deferredWork, remainingRPCs)
+	if err == nil {
+		err = ic.drainReplyThreads(ctx)
+	}
 	if err == nil && refreshLive && ic.bridgeReady() {
 		if listErr := ic.listReplyThreads(ctx); isRateLimitedError(listErr) {
 			err = listErr
 		} else if listErr != nil {
 			ic.loginLog().Warn().Err(listErr).Msg("Failed to list Inline reply threads")
 		}
-	}
-	if err == nil {
-		err = ic.drainReplyThreads(ctx)
 	}
 	if ic.UserLogin != nil && ic.UserLogin.Bridge != nil {
 		ic.UserLogin.Bridge.Log.Debug().

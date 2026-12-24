@@ -381,6 +381,11 @@ func (ic *InlineClient) syncReplyThread(ctx context.Context, original sidecar.Me
 		return err
 	}
 	if len(bridged) < int(thread.ReplyCount) {
+		if len(bridged) == 0 {
+			if err := ic.resetThreadCheckpoint(ctx, thread.ChatID); err != nil {
+				return err
+			}
+		}
 		budget := 2
 		return ic.catchUpThread(ctx, place, thread.ChatID, &budget)
 	}
@@ -509,6 +514,9 @@ func (ic *InlineClient) listReplyThreads(ctx context.Context) error {
 			return nil
 		}
 		req.AfterChatID = page.NextAfterChatID
+		if err := sleepWithContext(ctx, startupRPCThrottle); err != nil {
+			return err
+		}
 	}
 }
 
@@ -704,11 +712,12 @@ func (ic *InlineClient) fetchThreadMessages(ctx context.Context, params bridgev2
 
 // prepareThreadBackfill tells mautrix whether to backfill the thread under a
 // message it's about to backfill.
-func (ic *InlineClient) prepareThreadBackfill(ctx context.Context, original sidecar.MessageRecord) (bool, error) {
+func (ic *InlineClient) prepareThreadBackfill(ctx context.Context, original sidecar.MessageRecord) (backfill bool, err error) {
 	thread := original.Metadata.ReplyThread
 	if thread == nil || thread.ChatID <= 0 || thread.ChatID == original.ChatID || thread.ReplyCount == 0 || !ic.bridgeReady() {
 		return false, nil
 	}
+	defer func() { err = ic.threadFailure(thread.ChatID, err) }()
 	if hasRoom, err := ic.hasMatrixRoom(ctx, thread.ChatID); err != nil || hasRoom {
 		return false, err
 	}

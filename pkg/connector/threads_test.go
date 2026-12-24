@@ -216,6 +216,9 @@ type threadBridge struct {
 
 func newThreadBridge(t *testing.T) *threadBridge {
 	t.Helper()
+	throttle := startupRPCThrottle
+	startupRPCThrottle = 0
+	t.Cleanup(func() { startupRPCThrottle = throttle })
 	db := testBridgeDatabase(t)
 	matrix := &threadMatrix{}
 	br := bridgev2.NewBridge(db.BridgeID, db.Database, zerolog.Nop(), &bridgeconfig.BridgeConfig{SplitPortals: true}, matrix, &deliveryTestNetwork{}, func(*bridgev2.Bridge) bridgev2.CommandProcessor { return nil })
@@ -395,6 +398,8 @@ func TestDialogSyncFindsQuietThread(t *testing.T) {
 	b.reply(73, 502)
 
 	mustNoError(t)(b.syncDialogs(t.Context(), true))
+	b.wantReplies()
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
 	b.wantReplies(71, 72, 73)
 	b.inline.takeCalls()
 	mustNoError(t)(b.syncDialogs(t.Context(), true))
@@ -427,6 +432,7 @@ func TestThreadHistoryBeyondTenPages(t *testing.T) {
 	b := newThreadBridge(t)
 	ids := b.replies(501)
 	mustNoError(t)(b.syncDialogs(t.Context(), true))
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
 	b.wantReplies(ids[:451]...)
 	b.wantCheckpoint(451)
 	mustNoError(t)(b.syncDialogs(t.Context(), false))
@@ -439,6 +445,7 @@ func TestListedThreadWaitsForRoot(t *testing.T) {
 	b.reply(51, 500)
 	b.inline.anchors[70] = sidecar.ReplyThreadAnchor{ChatID: 70, ParentChatID: 7, ParentMessageID: 12}
 	mustNoError(t)(b.syncDialogs(t.Context(), true))
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
 	if len(b.inline.historyCalls) != 0 {
 		t.Fatal("read history before original arrived")
 	}
@@ -469,6 +476,7 @@ func TestThreadFailureDoesNotBlockNext(t *testing.T) {
 			}
 			b.reply(1, 500)
 			mustNoError(t)(b.syncDialogs(t.Context(), true))
+			mustNoError(t)(b.syncDialogs(t.Context(), false))
 			b.wantReplies(1)
 			if b.inline.historyCalls[0].ChatID != 69 {
 				t.Fatal("expected the failing thread first")
@@ -499,9 +507,18 @@ func loadedThread(t *testing.T, count int64) (*threadBridge, []int64) {
 	b := newThreadBridge(t)
 	ids := b.replies(count)
 	mustNoError(t)(b.syncDialogs(t.Context(), true))
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
 	b.wantReplies(ids...)
 	b.wantCheckpoint(count)
 	return b, ids
+}
+
+func TestRecreatedParentRoomRestoresThreadOnOriginalSync(t *testing.T) {
+	b, ids := loadedThread(t, 3)
+	mustNoError(t)(b.room.Delete(t.Context()))
+	b.createParentRoom("!recreated:example.org")
+	b.stored(b.original())
+	b.wantReplies(ids...)
 }
 
 func TestRecreatedParentRoomGetsAllThreadReplies(t *testing.T) {
@@ -515,6 +532,7 @@ func TestRecreatedParentRoomGetsAllThreadReplies(t *testing.T) {
 	b.wantReplies(121)
 
 	must(b.syncDialogs(ctx, true))
+	must(b.syncDialogs(ctx, false))
 	b.wantReplies(ids[50:]...)
 }
 
@@ -535,7 +553,7 @@ func TestThreadRepliesReturnAfterChatRemoval(t *testing.T) {
 
 	b.inline.anchors[70] = anchor
 	mustNoError(t)(b.syncDialogs(t.Context(), true))
-	b.stored(b.original())
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
 	b.wantReplies(ids...)
 }
 
@@ -554,7 +572,8 @@ func TestLongThreadContinuesAfterBackfill(t *testing.T) {
 		}
 		return ""
 	}
-	if err := b.syncDialogs(ctx, true); !isRateLimitedError(err) {
+	must(b.syncDialogs(ctx, true))
+	if err := b.syncDialogs(ctx, false); !isRateLimitedError(err) {
 		t.Fatalf("expected rate limit, got %v", err)
 	}
 	b.wantReplies(51)
@@ -567,6 +586,7 @@ func TestLongThreadContinuesAfterBackfill(t *testing.T) {
 	b.InlineClient = &InlineClient{UserLogin: b.UserLogin, AccountID: b.AccountID, Sidecar: b.Sidecar, dialogs: map[int64]sidecar.DialogRecord{7: b.inline.dialogs[7]}}
 	b.UserLogin.Client = b.InlineClient
 	must(b.syncDialogs(ctx, true))
+	must(b.syncDialogs(ctx, false))
 	b.wantReplies(ids[51:]...)
 	if req := b.inline.historyCalls[0]; req.AfterMessageID == nil || *req.AfterMessageID != 51 {
 		t.Fatal("did not resume at 51")
