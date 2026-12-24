@@ -560,3 +560,35 @@ func TestAutoDeleteMissingTopic(t *testing.T) {
 		t.Fatalf("expected warning removal, got %+v", api.states)
 	}
 }
+
+func TestAutoDeleteInterruptedSave(t *testing.T) {
+	ctx := t.Context()
+	db := testBridgeDatabase(t)
+	bridge, api := identityTestBridge(t, db)
+	key := networkid.PortalKey{ID: "8", Receiver: "1"}
+	stored := &database.Portal{PortalKey: key, MXID: "!child:example.org", Metadata: &PortalMetadata{}}
+	must := mustNoError(t)
+	must(db.Portal.Insert(ctx, stored))
+
+	matrix := bridge.Matrix.(*identityMatrixConnector)
+	matrix.topicSender, matrix.topic = "@owner:example.org", "Edited offline"
+	dialog := sidecar.DialogRecord{ChatID: 8, StructureKnown: true, Description: stringPtr("Inline notes")}
+	want := matrix.topic + "\n\n" + autoDeleteWarning(86400)
+	portal := &bridgev2.Portal{Bridge: bridge, Portal: stored}
+	(&InlineClient{}).updateTopic(ctx, portal, dialog, 86400)
+	if len(api.states) != 1 || api.states[0].content.AsTopic().Topic != want {
+		t.Fatalf("expected bot to append the warning to the edit, got %+v", api.states)
+	}
+
+	// Matrix accepted the write, but the bridge stopped before UpdateInfo saved the portal.
+	reloaded, err := db.Portal.GetByKey(ctx, key)
+	must(err)
+	bridge, _ = identityTestBridge(t, db)
+	matrix = bridge.Matrix.(*identityMatrixConnector)
+	matrix.topicSender, matrix.topic = bridge.Bot.GetMXID(), api.states[0].content.AsTopic().Topic
+	portal = &bridgev2.Portal{Bridge: bridge, Portal: reloaded}
+	(&InlineClient{}).updateTopic(ctx, portal, dialog, 86400)
+	if portal.Topic != want {
+		t.Fatalf("after restart got %q, want %q", portal.Topic, want)
+	}
+}

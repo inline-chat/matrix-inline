@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 	"go.mau.fi/util/exfmt"
+	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -156,9 +158,7 @@ func (ic *InlineClient) updateTopic(ctx context.Context, portal *bridgev2.Portal
 	if meta.UserTopic {
 		topic = withoutAutoDeleteWarning(portal.Topic, meta.AutoDeletePeriod, period)
 	} else {
-		if dialog.Description != nil {
-			topic = strings.TrimSpace(*dialog.Description)
-		}
+		topic = strings.TrimSpace(ptr.Val(dialog.Description))
 		if dialog.ParentChatID != nil && *dialog.ParentChatID > 0 {
 			parent, err := ic.accessibleMappedParent(ctx, *dialog.ParentChatID)
 			// A temporary source lookup failure must not delete known context. Missing
@@ -178,10 +178,7 @@ func (ic *InlineClient) updateTopic(ctx context.Context, portal *bridgev2.Portal
 						link += "/" + string(message.MXID)
 					}
 				}
-				name := strings.TrimSpace(parent.Name)
-				if name == "" {
-					name = fmt.Sprintf("Inline chat %d", *dialog.ParentChatID)
-				}
+				name := cmp.Or(strings.TrimSpace(parent.Name), fmt.Sprintf("Inline chat %d", *dialog.ParentChatID))
 				if topic != "" {
 					topic += "\n\n"
 				}
@@ -197,6 +194,10 @@ func (ic *InlineClient) updateTopic(ctx context.Context, portal *bridgev2.Portal
 	}
 	if topic != portal.Topic {
 		if portal.MXID != "" {
+			// Save ownership before the bot becomes the topic's sender.
+			if err := portal.Save(ctx); err != nil {
+				return changed
+			}
 			_, err := portal.Bridge.Bot.SendState(ctx, portal.MXID, event.StateTopic, "", &event.Content{Parsed: &event.TopicEventContent{Topic: topic}, Raw: map[string]any{"com.beeper.exclude_from_timeline": true}}, time.Now())
 			if err != nil {
 				return changed
