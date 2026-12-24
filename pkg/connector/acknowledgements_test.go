@@ -130,17 +130,17 @@ func TestInlineAckPrivateRoomAndLogin(t *testing.T) {
 		t.Fatalf("unexpected link response: %+v", sent)
 	}
 	const retry = "Couldn't look up that message. Try again."
-	for _, tc := range []struct{ table, link, want string }{
-		{"message", ackLink + "$root", retry},
-		{"user_portal", ackLink + "$root", unavailable},
-		{"portal", "https://matrix.to/#/!missing:example.org/$root", retry},
+	for _, tc := range []struct{ table, link string }{
+		{"message", ackLink + "$root"},
+		{"user_portal", ackLink + "$root"},
+		{"portal", "https://matrix.to/#/!missing:example.org/$root"},
 	} {
 		var logs bytes.Buffer
 		log := zerolog.New(&logs)
 		ce.Log = &log
 		_, err := br.DB.Exec(t.Context(), "ALTER TABLE "+tc.table+" RENAME TO missing_"+tc.table)
 		mustNoError(t)(err)
-		b.checkAck(ce, tc.want, tc.link)
+		b.checkAck(ce, retry, tc.link)
 		_, err = br.DB.Exec(t.Context(), "ALTER TABLE missing_"+tc.table+" RENAME TO "+tc.table)
 		mustNoError(t)(err)
 		if !strings.Contains(logs.String(), `"error":`) {

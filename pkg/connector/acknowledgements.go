@@ -64,7 +64,7 @@ func fnInlineAck(ce *commands.Event) {
 	login, _, err := portal.FindPreferredLogin(ce.Ctx, ce.User, false)
 	if err != nil && !errors.Is(err, bridgev2.ErrNotLoggedIn) {
 		ce.Log.Err(err).Msg("Failed to find Inline login for inline-ack")
-		ce.Reply(unavailable)
+		ce.Reply(retry)
 		return
 	}
 	if login == nil || login.UserMXID != ce.User.MXID {
