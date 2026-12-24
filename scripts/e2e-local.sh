@@ -1055,15 +1055,8 @@ function fixture_thread_check {
 	first_reply=$(wait_for_matrix_event "${token}" "${group_room}" "first reply ${run}" | jq -r .event_id)
 	first_reply_id=$(curl -fsS -X POST -H "Content-Type: application/json" -d "{\"chat_id\":${group_thread}}" "${SIDECAR_URL}/rpc/history" | jq '.outcome.data.data.messages[0].message_id')
 
-	echo "==> A thread that was quiet before this version waits for a new reply"
+	echo "==> An old reply appears without a new reply"
 	fixture_push_thread_reply 202 "${quiet_message}" "old reply ${run}" "{\"timestamp\":$(($(date +%s) - 86400))}" >/dev/null
-	settle_room "${token}" "${group_room}" 202
-	if [[ "$(matrix_event_by_body "${token}" "${group_room}" "old reply ${run}")" != "[]" ]]; then
-		echo "A thread that was already quiet was posted to Matrix" >&2
-		return 1
-	fi
-	fixture_push_thread_reply 202 "${quiet_message}" "new reply ${run}" >/dev/null
-	assert_in_thread "${token}" "${group_room}" "new reply ${run}" "${quiet_root}"
 	assert_in_thread "${token}" "${group_room}" "old reply ${run}" "${quiet_root}"
 
 	echo "==> Matrix replies reach the thread's own Inline chat"

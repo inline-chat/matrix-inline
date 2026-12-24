@@ -176,6 +176,23 @@ impl SidecarRequest {
     }
 }
 
+/// Exclusive cursor for accessible chats in ID order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyThreadsRequest {
+    /// Last chat on the previous page, if any.
+    pub after_chat_id: Option<i64>,
+}
+
+/// A nonempty thread and its original message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyThread {
+    /// The child chat and its original message.
+    #[serde(flatten)]
+    pub anchor: inline_client::ReplyThreadAnchor,
+    /// Newest reply known to Inline.
+    pub last_message_id: i64,
+}
+
 /// Adapter command payload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -229,6 +246,8 @@ pub enum SidecarCommand {
     CreateThread(CreateThreadRequest),
     /// Create a child/reply Inline thread chat.
     CreateReplyThread(CreateReplyThreadRequest),
+    /// List accessible reply threads.
+    ReplyThreads(ReplyThreadsRequest),
     /// Find the message a reply thread hangs off, without opening the thread.
     ReplyThreadAnchor(ReplyThreadAnchorRequest),
     /// Send a text message.
@@ -283,6 +302,7 @@ impl SidecarCommand {
             Self::CreateDm(_) => "create_dm",
             Self::CreateThread(_) => "create_thread",
             Self::CreateReplyThread(_) => "create_reply_thread",
+            Self::ReplyThreads(_) => "reply_threads",
             Self::ReplyThreadAnchor(_) => "reply_thread_anchor",
             Self::SendText(_) => "send_text",
             Self::EditMessage(_) => "edit_message",
@@ -369,6 +389,13 @@ pub enum SidecarResult {
     ChatParticipants(ChatParticipantsPage),
     /// Created or opened chat.
     CreatedChat(CreatedChat),
+    /// One page of chats filtered to nonempty reply threads.
+    ReplyThreads {
+        /// Accessible reply threads on this page.
+        threads: Vec<ReplyThread>,
+        /// Cursor for the next page, even if this page had no threads.
+        next_after_chat_id: Option<i64>,
+    },
     /// Where a reply thread hangs.
     ReplyThreadAnchor(ReplyThreadAnchorResult),
     /// Message mutation acknowledgement.

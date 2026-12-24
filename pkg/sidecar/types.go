@@ -372,6 +372,20 @@ type ReplyThreadAnchor struct {
 	ParentMessageID int64 `json:"parent_message_id"`
 }
 
+type ReplyThreadsRequest struct {
+	AfterChatID int64 `json:"after_chat_id,omitempty"`
+}
+
+type ReplyThread struct {
+	ReplyThreadAnchor
+	LastMessageID int64 `json:"last_message_id"`
+}
+
+type ReplyThreadsPage struct {
+	Threads         []ReplyThread `json:"threads"`
+	NextAfterChatID int64         `json:"next_after_chat_id"`
+}
+
 // ReplyThreadAnchorResult has no anchor when the chat isn't a reply thread, or
 // its parent isn't visible to this account.
 type ReplyThreadAnchorResult struct {

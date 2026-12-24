@@ -81,11 +81,13 @@ type fakeInline struct {
 	anchors  map[int64]sidecar.ReplyThreadAnchor
 	deleted  map[int64]bool
 	// sendState answers sends. Completed sends get the next message ID.
-	sendState sidecar.TransactionState
-	calls     []string
-	sends     []sidecar.SendTextRequest
-	reads     []sidecar.ReadRequest
-	creates   int
+	sendState    sidecar.TransactionState
+	historyCalls []sidecar.HistoryRequest
+	historyError func(sidecar.HistoryRequest) string
+	calls        []string
+	sends        []sidecar.SendTextRequest
+	reads        []sidecar.ReadRequest
+	creates      int
 }
 
 func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -112,9 +114,35 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			page.Dialogs = append(page.Dialogs, dialog)
 		}
 		writeConnectorSidecarResult(f.t, w, "dialogs", page)
+	case "/rpc/chats/reply-threads":
+		var req sidecar.ReplyThreadsRequest
+		decode(&req)
+		// The page containing just the parent has no reply threads.
+		if req.AfterChatID == 0 {
+			writeConnectorSidecarResult(f.t, w, "reply_threads", sidecar.ReplyThreadsPage{NextAfterChatID: 7})
+			return
+		}
+		var page sidecar.ReplyThreadsPage
+		for id, a := range f.anchors {
+			if msgs := f.messages[id]; id > req.AfterChatID && len(msgs) > 0 {
+				page.Threads = append(page.Threads, sidecar.ReplyThread{ReplyThreadAnchor: a, LastMessageID: msgs[len(msgs)-1].MessageID})
+			}
+		}
+		writeConnectorSidecarResult(f.t, w, "reply_threads", page)
 	case "/rpc/history", "/rpc/state/chat/history":
 		var request sidecar.HistoryRequest
 		decode(&request)
+		f.historyCalls = append(f.historyCalls, request)
+		if (request.AfterMessageID != nil && *request.AfterMessageID == 0) || (request.BeforeMessageID != nil && *request.BeforeMessageID == 0) {
+			writeConnectorSidecarError(f.t, w, "InvalidInput", "zero history cursor")
+			return
+		}
+		if f.historyError != nil {
+			if category := f.historyError(request); category != "" {
+				writeConnectorSidecarError(f.t, w, category, "thread unavailable")
+				return
+			}
+		}
 		writeConnectorSidecarResult(f.t, w, "history", f.history(request))
 	case "/rpc/chat/reply-thread-anchor":
 		var request sidecar.ReplyThreadAnchorRequest
@@ -204,7 +232,7 @@ func newThreadBridge(t *testing.T) *threadBridge {
 	t.Cleanup(server.Close)
 	must := mustNoError(t)
 	must(db.User.Insert(t.Context(), &database.User{MXID: "@test:example.org"}))
-	must(db.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "42", UserMXID: "@test:example.org", Metadata: &UserLoginMetadata{ThreadsSince: 1000}}))
+	must(db.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "42", UserMXID: "@test:example.org", Metadata: &UserLoginMetadata{}}))
 	login, err := br.GetExistingUserLoginByID(t.Context(), "42")
 	must(err)
 	t.Cleanup(login.BridgeState.Destroy)
@@ -344,33 +372,146 @@ func TestRepliesMissedOfflineArriveInOrderWithoutRepeats(t *testing.T) {
 	for messageID := int64(72); messageID < 190; messageID++ {
 		missed = append(missed, messageID)
 	}
-	b.wantReplies(missed...)
+	b.wantReplies(missed[:100]...)
+	mustNoError(t)(b.drainReplyThreads(t.Context()))
+	b.wantReplies(missed[100:]...)
 	b.stored(b.original())
 	b.wantReplies()
 }
 
-// Inline resends old messages when it reconnects or rebuilds its state. Threads
-// that were quiet since before this bridge had threads must not all show up.
-func TestOldThreadWaitsForANewReply(t *testing.T) {
+func TestDialogSyncFindsQuietThread(t *testing.T) {
 	b := newThreadBridge(t)
-	for messageID := int64(71); messageID < 101; messageID++ {
-		b.stored(b.reply(messageID, 500))
+	b.reply(71, 500)
+	b.reply(72, 501)
+	b.reply(73, 502)
+
+	mustNoError(t)(b.syncDialogs(t.Context(), true))
+	b.wantReplies(71, 72, 73)
+	b.inline.takeCalls()
+	mustNoError(t)(b.syncDialogs(t.Context(), true))
+	b.wantReplies()
+	for _, call := range b.inline.takeCalls() {
+		if call == "/rpc/history" {
+			t.Fatal("reread a completed room")
+		}
+	}
+}
+
+func (b *threadBridge) replies(count int64) []int64 {
+	var ids []int64
+	for i := int64(1); i <= count; i++ {
+		b.reply(i, 500+i)
+		ids = append(ids, i)
+	}
+	return ids
+}
+
+func (b *threadBridge) wantCheckpoint(want int64) {
+	b.t.Helper()
+	got, err := b.loadHistoryCheckpoint(b.t.Context(), 70)
+	if err != nil || got != want {
+		b.t.Fatalf("checkpoint = %d, %v; want %d", got, err, want)
+	}
+}
+
+func TestThreadHistoryBeyondTenPages(t *testing.T) {
+	b := newThreadBridge(t)
+	ids := b.replies(501)
+	mustNoError(t)(b.syncDialogs(t.Context(), true))
+	b.wantReplies(ids[:451]...)
+	b.wantCheckpoint(451)
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	b.wantReplies(ids[451:]...)
+	b.wantCheckpoint(501)
+}
+
+func TestListedThreadWaitsForRoot(t *testing.T) {
+	b := newThreadBridge(t)
+	b.reply(51, 500)
+	b.inline.anchors[70] = sidecar.ReplyThreadAnchor{ChatID: 70, ParentChatID: 7, ParentMessageID: 12}
+	mustNoError(t)(b.syncDialogs(t.Context(), true))
+	if len(b.inline.historyCalls) != 0 {
+		t.Fatal("read history before original arrived")
+	}
+	b.stored(textMessage(7, 12, 200))
+	root := b.matrix.out.take()[0]
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	sent := b.matrix.out.take()
+	if len(sent) != 1 || sent[0].message.RelatesTo.GetThreadParent() != root.id || sent[0].message.Body != "70/51" {
+		t.Fatalf("late replies: %+v", sent)
+	}
+}
+
+func TestThreadFailureDoesNotBlockNext(t *testing.T) {
+	for _, category := range []string{"NotFound", "Internal"} {
+		t.Run(category, func(t *testing.T) {
+			b := newThreadBridge(t)
+			b.inline.anchors[69] = sidecar.ReplyThreadAnchor{ChatID: 69, ParentChatID: 7, ParentMessageID: 10}
+			mustNoError(t)(b.UserLogin.Bridge.DB.Message.Insert(t.Context(), &database.Message{ID: makeMessageID(7, 10), Room: b.room.PortalKey, SenderID: "7", MXID: "$other", Timestamp: time.Unix(90, 0)}))
+			b.inline.messages[69] = []sidecar.MessageRecord{textMessage(69, 1, 500)}
+			b.inline.historyError = func(req sidecar.HistoryRequest) string {
+				if req.ChatID == 69 {
+					return category
+				}
+				if req.ChatID != 70 {
+					t.Errorf("unexpected history for %d", req.ChatID)
+				}
+				return ""
+			}
+			b.reply(1, 500)
+			mustNoError(t)(b.syncDialogs(t.Context(), true))
+			b.wantReplies(1)
+			if b.inline.historyCalls[0].ChatID != 69 {
+				t.Fatal("expected the failing thread first")
+			}
+			b.reply(2, 501)
+			b.stored(b.original())
+			b.wantReplies(2)
+		})
+	}
+}
+
+func TestLongThreadContinuesAfterBackfill(t *testing.T) {
+	b := newThreadBridge(t)
+	ctx := t.Context()
+	must := mustNoError(t)
+	ids := b.replies(120)
+	original := b.original()
+	_, _, err := b.backfillMessagesFromHistory(ctx, b.room, []sidecar.MessageRecord{original})
+	must(err)
+	root := makeMessageID(7, 11)
+	page, err := b.FetchMessages(ctx, bridgev2.FetchMessagesParams{Portal: b.room, ThreadRoot: root, Forward: true, Count: 50, AnchorMessage: &database.Message{ID: root}})
+	must(err)
+	must(b.room.Internal().SendLegacyBackfill(ctx, b.UserLogin, page.Messages, false))
+	b.wantReplies(ids[:50]...)
+	if len(b.inline.historyCalls) != 1 {
+		t.Fatal("expected one initial thread request")
+	}
+	b.inline.historyError = func(req sidecar.HistoryRequest) string {
+		if req.AfterMessageID != nil && *req.AfterMessageID == 51 {
+			return "RateLimited"
+		}
+		return ""
+	}
+	if err := b.syncDialogs(ctx, true); !isRateLimitedError(err) {
+		t.Fatalf("expected rate limit, got %v", err)
+	}
+	b.wantReplies(51)
+	b.wantCheckpoint(51)
+	b.inline.historyError = nil
+	b.inline.historyCalls = nil
+	b.stored(b.reply(121, 2000))
+	b.wantReplies(121)
+
+	b.InlineClient = &InlineClient{UserLogin: b.UserLogin, AccountID: b.AccountID, Sidecar: b.Sidecar, dialogs: map[int64]sidecar.DialogRecord{7: b.inline.dialogs[7]}}
+	b.UserLogin.Client = b.InlineClient
+	must(b.syncDialogs(ctx, true))
+	b.wantReplies(ids[51:]...)
+	if req := b.inline.historyCalls[0]; req.AfterMessageID == nil || *req.AfterMessageID != 51 {
+		t.Fatal("did not resume at 51")
 	}
 	b.stored(b.original())
-	b.stored(b.original())
 	b.wantReplies()
-	b.stored(b.reply(101, 2000))
-	b.wantReplies()
-	b.stored(b.original())
-	var recent []int64
-	for messageID := int64(82); messageID < 102; messageID++ {
-		recent = append(recent, messageID)
-	}
-	b.wantReplies(recent...)
-	b.stored(b.original())
-	b.wantReplies()
-	b.stored(b.reply(102, 2001))
-	b.wantReplies(102)
 }
 
 func TestThreadThatAlreadyHasARoomKeepsIt(t *testing.T) {
@@ -525,6 +666,7 @@ func TestUnconfirmedMatrixReplyIsNotPostedBack(t *testing.T) {
 	b.wantReplies()
 	b.stored(b.original())
 	b.wantReplies()
+	b.wantCheckpoint(1)
 	mine.IsOutgoing = true
 	mine.Transaction = &sidecar.TransactionIdentity{TransactionID: "txn1"}
 	b.stored(mine)
@@ -677,8 +819,8 @@ func TestReadsKeepAChatAndItsThreadsApart(t *testing.T) {
 
 func TestBackfillBringsThreadsAlong(t *testing.T) {
 	b := newThreadBridge(t)
-	b.reply(71, 500)
-	b.reply(72, 501)
+	b.reply(1, 500)
+	b.reply(2, 501)
 	messages, _, err := b.backfillMessagesFromHistory(t.Context(), b.room, []sidecar.MessageRecord{b.original()})
 	if err != nil || len(messages) != 1 || !messages[0].ShouldBackfillThread {
 		t.Fatalf("backfill = %+v, %v; want the original with its thread", messages, err)

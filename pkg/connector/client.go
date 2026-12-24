@@ -120,6 +120,7 @@ type InlineClient struct {
 	names                 *nameTemplates
 	seededMutes           map[int64]time.Time
 	pendingTags           map[int64]event.RoomTag
+	behindThreads         map[int64]networkid.MessageID
 	replyThreads          map[networkid.MessageID]int64 // original message to reply thread
 	failedThreadLookups   map[int64]time.Time
 
@@ -999,7 +1000,6 @@ func (ic *InlineClient) startSidecarLoops(ctx context.Context) {
 // retry may start them only while it is still current, so a Disconnect that
 // raced the retry wins.
 func (ic *InlineClient) startSidecarLoopsFor(ctx context.Context, retry *connectRetryRun) {
-	ic.startReplyThreads(ctx)
 	ic.mu.Lock()
 	if retry != nil {
 		if ic.connectRetry != retry {
@@ -1477,6 +1477,16 @@ func (ic *InlineClient) syncDialogs(ctx context.Context, refreshLive bool) error
 		ic.readProjectionMu.Unlock()
 	}
 	err := ic.syncDeferredDialogWork(ctx, deferredWork, remainingRPCs)
+	if err == nil && refreshLive && ic.bridgeReady() {
+		if listErr := ic.listReplyThreads(ctx); isRateLimitedError(listErr) {
+			err = listErr
+		} else if listErr != nil {
+			ic.loginLog().Warn().Err(listErr).Msg("Failed to list Inline reply threads")
+		}
+	}
+	if err == nil {
+		err = ic.drainReplyThreads(ctx)
+	}
 	if ic.UserLogin != nil && ic.UserLogin.Bridge != nil {
 		ic.UserLogin.Bridge.Log.Debug().
 			Bool("live_refresh", refreshLive).
@@ -3030,6 +3040,7 @@ func (ic *InlineClient) queueChatDelete(chatID int64) bridgev2.EventHandlingResu
 		if threadID == chatID {
 			// The next Matrix reply there starts a new thread.
 			delete(ic.replyThreads, root)
+			delete(ic.behindThreads, threadID)
 		}
 	}
 	ic.mu.Unlock()

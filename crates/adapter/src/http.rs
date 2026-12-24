@@ -32,6 +32,7 @@ use inline_client::{
     ReplyThreadAnchorRequest, SearchUsersRequest, SendTextRequest, SpaceMembersRequest,
     TypingRequest, UploadRequest, UsersRequest,
 };
+use inline_protocol::proto;
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpListener,
@@ -41,9 +42,9 @@ use tokio::{
 
 use crate::event_store::{AdapterEventStore, AdapterEventStoreError};
 use crate::protocol::{
-    ChatStateRequest, PROTOCOL_VERSION, ProtocolInfo, SidecarCommand, SidecarError,
-    SidecarEventEnvelope, SidecarHealth, SidecarRequest, SidecarRequestId, SidecarResponse,
-    SidecarResult, SidecarStatus,
+    ChatStateRequest, PROTOCOL_VERSION, ProtocolInfo, ReplyThread, ReplyThreadsRequest,
+    SidecarCommand, SidecarError, SidecarEventEnvelope, SidecarHealth, SidecarRequest,
+    SidecarRequestId, SidecarResponse, SidecarResult, SidecarStatus,
 };
 
 const SIDECAR_UPLOAD_BODY_LIMIT_BYTES: usize = 101 * 1024 * 1024;
@@ -444,6 +445,7 @@ pub fn sidecar_router_with_state(state: AdapterHttpState) -> Router {
             "/rpc/chat/create-reply-thread",
             post(rpc_create_reply_thread),
         )
+        .route("/rpc/chats/reply-threads", post(rpc_reply_threads))
         .route(
             "/rpc/chat/reply-thread-anchor",
             post(rpc_reply_thread_anchor),
@@ -796,6 +798,14 @@ async fn rpc_create_reply_thread(
     dispatch_command(state, client, SidecarCommand::CreateReplyThread(request)).await
 }
 
+async fn rpc_reply_threads(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<ReplyThreadsRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::ReplyThreads(request)).await
+}
+
 async fn rpc_reply_thread_anchor(
     AdapterRequestClient(client): AdapterRequestClient,
     State(state): State<AdapterHttpState>,
@@ -1010,6 +1020,27 @@ fn protocol_mismatch_response(request_id: SidecarRequestId, version: u16) -> Res
     .into_response()
 }
 
+fn reply_threads(page: proto::GetChatsResult) -> SidecarResult {
+    let threads = page
+        .chats
+        .into_iter()
+        .filter_map(|chat| {
+            Some(ReplyThread {
+                anchor: inline_client::ReplyThreadAnchor {
+                    chat_id: chat.id.into(),
+                    parent_chat_id: chat.parent_chat_id?.into(),
+                    parent_message_id: chat.parent_message_id?.into(),
+                },
+                last_message_id: chat.last_msg_id?,
+            })
+        })
+        .collect();
+    SidecarResult::ReplyThreads {
+        threads,
+        next_after_chat_id: page.next_offset.map(|offset| offset.chat_id),
+    }
+}
+
 async fn handle_command(
     client: &InlineClient,
     command: SidecarCommand,
@@ -1115,6 +1146,32 @@ async fn handle_command(
             .create_reply_thread(request)
             .await
             .map(SidecarResult::CreatedChat),
+        SidecarCommand::ReplyThreads(request) => {
+            let input = proto::GetChatsInput {
+                limit: Some(100),
+                order: proto::ChatListOrder::Id as i32,
+                scope: proto::ChatListScope::Accessible as i32,
+                offset: request.after_chat_id.map(|chat_id| proto::ChatListOffset {
+                    chat_id,
+                    date: None,
+                }),
+                ..Default::default()
+            };
+            match client
+                .invoke_rpc(
+                    proto::Method::GetChats,
+                    proto::rpc_call::Input::GetChats(input),
+                )
+                .await?
+            {
+                proto::rpc_result::Result::GetChats(page) => Ok(reply_threads(page)),
+                _ => Err(inline_client::BackendError::new(
+                    ClientErrorCategory::Internal,
+                    "unexpected getChats result",
+                )
+                .into()),
+            }
+        }
         SidecarCommand::ReplyThreadAnchor(request) => client
             .reply_thread_anchor(request)
             .await
@@ -1491,6 +1548,49 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn reply_threads_preserve_chat_page_offset() {
+        let chat = proto::Chat {
+            id: 70,
+            parent_chat_id: Some(7),
+            parent_message_id: Some(11),
+            last_msg_id: Some(3),
+            ..Default::default()
+        };
+        let page = proto::GetChatsResult {
+            chats: vec![
+                chat.clone(),
+                proto::Chat {
+                    last_msg_id: None,
+                    ..chat.clone()
+                },
+                proto::Chat {
+                    parent_message_id: None,
+                    ..chat
+                },
+            ],
+            next_offset: Some(proto::ChatListOffset {
+                chat_id: 99,
+                date: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            reply_threads(page),
+            SidecarResult::ReplyThreads {
+                threads: vec![ReplyThread {
+                    anchor: inline_client::ReplyThreadAnchor {
+                        chat_id: 70.into(),
+                        parent_chat_id: 7.into(),
+                        parent_message_id: 11.into()
+                    },
+                    last_message_id: 3
+                }],
+                next_after_chat_id: Some(99)
+            }
+        );
+    }
+
     async fn json_response<T: serde::de::DeserializeOwned>(response: Response) -> T {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -1535,6 +1635,7 @@ mod tests {
             "/rpc/chat/create-thread",
             "/rpc/chat/create-reply-thread",
             "/rpc/chat/reply-thread-anchor",
+            "/rpc/chats/reply-threads",
             "/rpc/send",
             "/rpc/send_text",
             "/rpc/edit",

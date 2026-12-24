@@ -162,6 +162,7 @@ func (srv *fixtureServer) register(mux *http.ServeMux) {
 	mux.HandleFunc("/rpc/chat/delete", srv.handleEmpty)
 	mux.HandleFunc("/rpc/send", srv.handleSend)
 	mux.HandleFunc("/rpc/chat/create-reply-thread", srv.handleCreateReplyThread)
+	mux.HandleFunc("/rpc/chats/reply-threads", srv.handleReplyThreads)
 	mux.HandleFunc("/rpc/chat/reply-thread-anchor", srv.handleReplyThreadAnchor)
 	mux.HandleFunc("/rpc/read", srv.handleRead)
 	mux.HandleFunc("/rpc/marked-unread", srv.handleEmpty)
@@ -415,6 +416,22 @@ func (srv *fixtureServer) handleCreateReplyThread(w http.ResponseWriter, r *http
 		return
 	}
 	srv.writeResult(w, "created_chat", sidecar.CreatedChat{ChatID: chatID, ParentChatID: &req.ParentChatID, ParentMessageID: req.ParentMessageID})
+}
+
+func (srv *fixtureServer) handleReplyThreads(w http.ResponseWriter, r *http.Request) {
+	var req sidecar.ReplyThreadsRequest
+	if !decodeRequest(w, r, &req) || !srv.requireLogin(w) {
+		return
+	}
+	var page sidecar.ReplyThreadsPage
+	srv.mu.Lock()
+	for id, thread := range srv.threads {
+		if history := srv.history[id]; id > req.AfterChatID && len(history) > 0 {
+			page.Threads = append(page.Threads, sidecar.ReplyThread{ReplyThreadAnchor: thread.anchor, LastMessageID: history[len(history)-1].MessageID})
+		}
+	}
+	srv.mu.Unlock()
+	srv.writeResult(w, "reply_threads", page)
 }
 
 func (srv *fixtureServer) handleReplyThreadAnchor(w http.ResponseWriter, r *http.Request) {
