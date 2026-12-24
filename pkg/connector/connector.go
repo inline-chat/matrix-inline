@@ -14,6 +14,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -155,6 +156,11 @@ func (ic *InlineConnector) Start(ctx context.Context) error {
 	}
 	if err := ic.validateConfig(); err != nil {
 		return err
+	}
+	if mx, ok := ic.br.Matrix.(*matrix.Connector); ok && mx.Config != nil {
+		if dm := mx.Config.DirectMedia; dm.Enabled && dm.ServerName == "" {
+			return fmt.Errorf("direct_media.server_name is required when direct media is enabled")
+		}
 	}
 	if err := validatePortalEventDelivery(ic.br.Config); err != nil {
 		return err
