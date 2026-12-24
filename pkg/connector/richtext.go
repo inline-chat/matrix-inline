@@ -109,12 +109,12 @@ func (ic *InlineClient) matrixMentionResolver(mxid id.UserID) *int64 {
 
 const server = `[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*(?:(?::|%3A)[0-9]+)?`
 
-// Only group 1 is replaced. Leave the opening delimiter and trailing punctuation intact.
+// Only group 1, the link itself, is replaced.
 var matrixEventLinks = regexp.MustCompile(`(?:^|[\s\p{Z}\p{Ps}\p{Pi}<"'])` +
 	`(https://matrix\.to/#/(?:!|%21)[^/?\s<>"]+/(?:\$|%24)(?:[A-Za-z0-9_+=-]|%2F)+(?:(?::|%3A)` + server + `)?` +
 	`(?:\?via=` + server + `(?:&via=` + server + `)*)?)`)
 
-// Text right after a match that carries the URL on, so the match isn't a whole link.
+// Matches text after a link that is still part of the same URL.
 var linkContinues = regexp.MustCompile(`^[?.:]*[A-Za-z0-9_+=/#&%~-]`)
 
 // Inline detects visible web URLs even over explicit link entities, so a label

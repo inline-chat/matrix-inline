@@ -189,8 +189,8 @@ func matrixEventLink(ctx context.Context, portal *bridgev2.Portal, chatID, messa
 	return room.MXID.EventURI(original.MXID).MatrixToURL()
 }
 
-// matrixLinkEventID reads the event ID from a matrix.to link into room. It
-// splits before decoding, because room version 3 event IDs can contain "/".
+// matrixLinkEventID splits the link before decoding it, because room version 3
+// event IDs can contain "/".
 func matrixLinkEventID(value string, room id.RoomID) id.EventID {
 	path, _, _ := strings.Cut(strings.TrimPrefix(value, "https://matrix.to/#/"), "?")
 	roomPart, eventPart, _ := strings.Cut(path, "/")
@@ -204,7 +204,7 @@ func matrixLinkEventID(value string, room id.RoomID) id.EventID {
 
 func (ic *InlineClient) matrixMessageLinkResolver(ctx context.Context, portal *bridgev2.Portal) func(string) string {
 	return func(value string) string {
-		if portal == nil || portal.MXID == "" || portal.Bridge == nil || portal.Bridge.DB == nil || matrixEventLinks.FindString(value) != value {
+		if matrixEventLinks.FindString(value) != value {
 			return ""
 		}
 		eventID := matrixLinkEventID(value, portal.MXID)
