@@ -581,11 +581,10 @@ func (ic *InlineClient) matrixMessageChat(ctx context.Context, msg *bridgev2.Mat
 	if err != nil {
 		return 0, unsupportedMatrixOperation(err)
 	}
-	if msg.ThreadRoot == nil {
-		if msg.Content.RelatesTo.GetThreadParent() != "" {
-			return 0, missingThreadRoot()
-		}
+	if msg.ThreadRoot == nil && msg.Content.RelatesTo.GetThreadParent() == "" {
 		return chatID, nil
+	} else if err := ic.ensureThreadRoot(ctx, msg); err != nil {
+		return 0, err
 	}
 	root := threadRootID(msg.ThreadRoot)
 	parentChatID, parentMessageID, err := parseMessageID(root)
@@ -620,6 +619,25 @@ func (ic *InlineClient) matrixMessageChat(ctx context.Context, msg *bridgev2.Mat
 		}
 	}
 	return threadID, nil
+}
+
+// ensureThreadRoot gives a thread message a root to go by. When the original
+// message has no row, the reply it falls back to can still say which thread.
+func (ic *InlineClient) ensureThreadRoot(ctx context.Context, msg *bridgev2.MatrixMessage) error {
+	if msg.ThreadRoot != nil {
+		return nil
+	} else if !ic.bridgeReady() {
+		return missingThreadRoot()
+	}
+	replied, err := ic.UserLogin.Bridge.DB.Message.GetPartByMXID(ctx, msg.Content.RelatesTo.GetReplyTo())
+	if err != nil {
+		return inlineMutationError(actionSend, fmt.Errorf("look up the replied-to Matrix message: %w", err))
+	}
+	if replied == nil || replied.ThreadRoot == "" {
+		return missingThreadRoot()
+	}
+	msg.ThreadRoot = replied
+	return nil
 }
 
 // quotedMessage is the message a Matrix reply quotes, inside chatID.

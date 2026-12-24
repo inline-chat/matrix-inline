@@ -653,26 +653,25 @@ func TestDetachedThreadKeepsOneCopyOfEachReply(t *testing.T) {
 			}
 			b.inline.dialogs[70] = opened
 			b.handle(sidecar.ClientEvent{Type: "ChatUpserted", ChatUpserted: &sidecar.ChatIDEvent{ChatID: 70}})
-			result := b.queueMatrixMessage(t, "$before", "late", (&event.RelatesTo{}).SetReplyTo("$sent1"))
-			statuses := b.matrix.recordedStatuses()
-			if result.Success || len(b.inline.sends) != 0 || len(statuses) == 0 || !strings.Contains(statuses[len(statuses)-1].Message, "Launch plan") {
-				t.Fatalf("reply to old copy: %+v, sends %+v, statuses %+v", result, b.inline.sends, statuses)
+			checkReply := func(eventID id.EventID, relation *event.RelatesTo) {
+				t.Helper()
+				before := len(b.matrix.recordedStatuses())
+				result := b.queueMatrixMessage(t, eventID, "late", relation)
+				statuses := b.matrix.recordedStatuses()
+				if result.Success || len(b.inline.sends) != 0 || b.inline.creates != 0 || len(statuses) <= before || !strings.Contains(statuses[len(statuses)-1].Message, "Launch plan") {
+					t.Errorf("reply %s: %+v, sends %+v, creates %d, new statuses %+v, want Launch plan", eventID, result, b.inline.sends, b.inline.creates, statuses[before:])
+				}
 			}
+			checkReply("$before", (&event.RelatesTo{}).SetReplyTo("$sent1"))
+			checkReply("$lateBefore", (&event.RelatesTo{}).SetThread("$root", "$sent2"))
 			b.restart()
 			b.stored(b.reply(73, 2002))
 			got := b.matrix.out.take()
 			if len(got) != 1 || got[0].room != "!own:example.org" || got[0].message == nil || got[0].message.Body != "70/73" {
 				t.Fatalf("after detach sent %+v, want only the new reply in its own room", got)
 			}
-			result = b.queueMatrixMessage(t, "$after", "late", (&event.RelatesTo{}).SetReplyTo("$sent1"))
-			after := b.matrix.recordedStatuses()
-			if result.Success || len(b.inline.sends) != 0 || b.inline.creates != 0 || len(after) <= len(statuses) || !strings.Contains(after[len(after)-1].Message, "Launch plan") {
-				t.Fatalf("reply after restart: %+v, sends %+v, creates %d, statuses %+v", result, b.inline.sends, b.inline.creates, after)
-			}
-			result = b.queueMatrixMessage(t, "$late", "late", (&event.RelatesTo{}).SetThread("$root", "$sent2"))
-			if result.Success || len(b.inline.sends) != 0 {
-				t.Fatalf("reply to deleted root: %+v, sends %+v", result, b.inline.sends)
-			}
+			checkReply("$after", (&event.RelatesTo{}).SetReplyTo("$sent1"))
+			checkReply("$late", (&event.RelatesTo{}).SetThread("$root", "$sent2"))
 			want := map[id.EventID]id.RoomID{"$sent1": "!room:example.org"}
 			if test.all {
 				want["$sent2"] = "!room:example.org"
@@ -733,17 +732,21 @@ func TestDetachedThreadHiddenBeforeRoomCreation(t *testing.T) {
 	}
 	hidden := true
 	b.rememberDialog(sidecar.DialogRecord{ChatID: 70, StructureKnown: true, ChatListHidden: &hidden})
-	for i, eventID := range []id.EventID{"$before", "$after"} {
-		if i == 1 {
-			b.restart()
-		}
-		result := b.queueMatrixMessage(t, eventID, "late", (&event.RelatesTo{}).SetReplyTo("$sent1"))
+	checkReply := func(eventID id.EventID, relation *event.RelatesTo) {
+		t.Helper()
+		i := len(b.inline.sends)
+		result := b.queueMatrixMessage(t, eventID, "late", relation)
 		if !result.Success || len(b.inline.sends) != i+1 || b.inline.creates != 0 || string(mustConnectorJSON(t, b.inline.sends[i].Peer)) != string(mustConnectorJSON(t, sidecar.ChatPeer(70))) {
 			t.Fatalf("reply %s to old copy: %+v, sends %+v, creates %d, want chat 70", eventID, result, b.inline.sends, b.inline.creates)
 		}
 	}
+	checkReply("$before", (&event.RelatesTo{}).SetReplyTo("$sent1"))
+	checkReply("$lateBefore", (&event.RelatesTo{}).SetThread("$root", "$sent1"))
+	b.restart()
+	checkReply("$after", (&event.RelatesTo{}).SetReplyTo("$sent1"))
+	checkReply("$late", (&event.RelatesTo{}).SetThread("$root", "$sent1"))
 	b.handle(sidecar.ClientEvent{Type: "ChatHistoryCleared", ChatHistoryCleared: &sidecar.ChatHistoryClearedEvent{ChatID: 70}})
-	want := map[id.EventID]bool{"$sent1": true, "$before": true, "$after": true}
+	want := map[id.EventID]bool{"$sent1": true, "$before": true, "$lateBefore": true, "$after": true, "$late": true}
 	for _, sent := range b.matrix.out.take() {
 		if sent.kind != event.EventRedaction || sent.room != "!room:example.org" || !want[sent.redacts] {
 			t.Fatalf("unexpected event %+v, remaining redactions %v", sent, want)
