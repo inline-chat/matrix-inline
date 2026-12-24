@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -126,26 +127,32 @@ func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2
 	}
 	if dialog.ParentChatID != nil && *dialog.ParentChatID > 0 {
 		parent, err := ic.accessibleMappedParent(ctx, *dialog.ParentChatID)
-		// A temporary source lookup failure must not delete known context. Missing
-		// mappings also never cause the bridge to create or advertise a parent room.
-		if err != nil || parent == nil {
-			return changed
-		}
-		link := "https://matrix.to/#/" + string(parent.MXID)
-		if dialog.ParentMessageID != nil && *dialog.ParentMessageID > 0 {
-			message, err := ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, parent.Receiver, makeMessageID(*dialog.ParentChatID, *dialog.ParentMessageID))
-			if err == nil && message != nil && message.Room == parent.PortalKey && message.MXID != "" {
-				link += "/" + string(message.MXID)
+		if err != nil {
+			// Only a refused parent can strip a bridge-owned link. A failed
+			// session or a missing local mapping says nothing about access.
+			var sourceErr *sidecar.Error
+			if !meta.ChildTopicOwned || !errors.As(err, &sourceErr) || (sourceErr.Category != "NotFound" && sourceErr.Category != "InvalidInput") {
+				return changed
 			}
+		} else if parent == nil {
+			return changed
+		} else {
+			link := "https://matrix.to/#/" + string(parent.MXID)
+			if dialog.ParentMessageID != nil && *dialog.ParentMessageID > 0 {
+				message, err := ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, parent.Receiver, makeMessageID(*dialog.ParentChatID, *dialog.ParentMessageID))
+				if err == nil && message != nil && message.Room == parent.PortalKey && message.MXID != "" {
+					link += "/" + string(message.MXID)
+				}
+			}
+			name := strings.TrimSpace(parent.Name)
+			if name == "" {
+				name = fmt.Sprintf("Inline chat %d", *dialog.ParentChatID)
+			}
+			if topic != "" {
+				topic += "\n\n"
+			}
+			topic += "Parent conversation: " + name + " — " + link
 		}
-		name := strings.TrimSpace(parent.Name)
-		if name == "" {
-			name = fmt.Sprintf("Inline chat %d", *dialog.ParentChatID)
-		}
-		if topic != "" {
-			topic += "\n\n"
-		}
-		topic += "Parent conversation: " + name + " — " + link
 	}
 	if topic == portal.Topic && meta.ChildTopicOwned && meta.OwnedChildTopic == topic {
 		return changed
@@ -168,6 +175,11 @@ func (ic *InlineClient) accessibleMappedParent(ctx context.Context, chatID int64
 	if ic.UserLogin == nil || ic.UserLogin.Bridge == nil || ic.Sidecar == nil {
 		return nil, nil
 	}
+	// Inline can still confirm revocation after the parent has left the cache
+	// and its room mapping has been removed.
+	if _, err := ic.Sidecar.ChatParticipants(ctx, sidecar.ChatParticipantsRequest{ChatID: chatID}); err != nil {
+		return nil, err
+	}
 	dialog, known := ic.cachedDialog(chatID)
 	if !known || !ic.shouldProjectDialog(dialog) {
 		return nil, nil
@@ -178,11 +190,6 @@ func (ic *InlineClient) accessibleMappedParent(ctx context.Context, chatID int64
 	}
 	membership, err := ic.UserLogin.Bridge.DB.UserPortal.Get(ctx, ic.UserLogin.UserLogin, parent.PortalKey)
 	if err != nil || membership == nil {
-		return nil, err
-	}
-	// The source endpoint, not shared ghost/cache presence, proves this login can
-	// still inspect the parent. No parent or child data is written to the parent.
-	if _, err := ic.Sidecar.ChatParticipants(ctx, sidecar.ChatParticipantsRequest{ChatID: chatID}); err != nil {
 		return nil, err
 	}
 	return parent, nil
