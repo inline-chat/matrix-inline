@@ -1626,7 +1626,10 @@ mod tests {
     async fn message_acks_use_exact_message_and_revision() {
         use proto::{Method, rpc_call::Input, rpc_result::Result as Output};
         let backend = InMemoryBackend::new();
-        backend.handle_rpc(|method, input| {
+        let expected_clear = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mock_clear = expected_clear.clone();
+        backend.handle_rpc(move |method, input| {
+            let clear = mock_clear.load(AtomicOrdering::SeqCst);
             Box::pin(async move {
                 let peer_id = Some(proto::InputPeer {
                     r#type: Some(proto::input_peer::Type::Chat(proto::InputPeerChat {
@@ -1666,7 +1669,6 @@ mod tests {
                         let Input::AcknowledgeMessages(ref req) = input else {
                             panic!()
                         };
-                        let clear = req.clear;
                         let id = req.message_id.unwrap();
                         assert_eq!(
                             input,
@@ -1739,6 +1741,7 @@ mod tests {
             })
         };
         for clear in [false, true] {
+            expected_clear.store(clear, AtomicOrdering::SeqCst);
             assert!(matches!(
                 handle_command(&client, write(11, clear)).await,
                 Ok(SidecarResult::Empty)

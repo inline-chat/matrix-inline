@@ -22,21 +22,6 @@ func fnInlineAck(ce *commands.Event) {
 		ce.Reply("Use this in your bridge management room.")
 		return
 	}
-	members, err := ce.Bridge.Matrix.GetMembers(ce.Ctx, ce.OrigRoomID)
-	current := 0
-	var hasBot, hasCaller bool
-	for mxid, member := range members {
-		if !member.Membership.IsInviteOrJoin() {
-			continue
-		}
-		current++
-		hasBot = hasBot || mxid == ce.Bot.GetMXID()
-		hasCaller = hasCaller || mxid == ce.User.MXID
-	}
-	if err != nil || !hasBot || !hasCaller || current != 2 {
-		ce.Reply("Use this in a management room with only you and the bot.")
-		return
-	}
 	const usage = "Usage: `$cmdprefix inline-ack <message link> [set|clear]`"
 	if len(ce.Args) < 1 || len(ce.Args) > 2 || (len(ce.Args) == 2 && ce.Args[1] != "set" && ce.Args[1] != "clear") {
 		ce.Reply(usage)

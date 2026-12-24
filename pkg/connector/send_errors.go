@@ -53,7 +53,7 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 			actionEdit:   "Inline doesn't accept this edit.",
 			actionDelete: "Inline can't delete this message.",
 			actionReact:  "Inline doesn't accept this reaction.",
-			actionAck:    "Inline doesn't support acks on this message.",
+			actionAck:    "Inline can't ack this message, or it isn't available to you.",
 			actionChat:   "Inline doesn't accept this change.",
 		}[action])
 	case "NotFound":
