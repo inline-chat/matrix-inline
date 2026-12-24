@@ -1041,6 +1041,24 @@ fn ack_error(category: ClientErrorCategory, message: &str) -> ClientRequestError
     ClientRequestError::Backend(inline_client::BackendError::new(category, message))
 }
 
+// The same rule as inline-client's private `user_display_name_from_proto`.
+fn display_name(user: &proto::User) -> Option<String> {
+    let trimmed = |value: &Option<String>| value.as_deref().unwrap_or_default().trim().to_owned();
+    let bot = user
+        .bot_avatar
+        .as_ref()
+        .map(|avatar| avatar.display_name.trim());
+    let full = [trimmed(&user.first_name), trimmed(&user.last_name)].join(" ");
+    [
+        bot.unwrap_or_default(),
+        full.trim(),
+        &trimmed(&user.username),
+    ]
+    .into_iter()
+    .find(|name| !name.is_empty())
+    .map(ToOwned::to_owned)
+}
+
 async fn message_acks(
     client: &InlineClient,
     request: MessageAcksRequest,
@@ -1084,7 +1102,7 @@ async fn message_acks(
         .into_iter()
         .map(|user| inline_client::UserRecord {
             user_id: inline_client::InlineId::new(user.id),
-            display_name: None,
+            display_name: display_name(&user),
             username: user.username,
             first_name: user.first_name,
             last_name: user.last_name,
@@ -1655,12 +1673,32 @@ mod tests {
                                     revision: 3,
                                     cleared: true,
                                 }],
-                                users: vec![proto::User {
-                                    id: 42,
-                                    first_name: Some("Ana".into()),
-                                    last_name: Some("Diaz".into()),
-                                    ..Default::default()
-                                }],
+                                users: vec![
+                                    proto::User {
+                                        id: 42,
+                                        first_name: Some("Ana".into()),
+                                        last_name: Some("Diaz".into()),
+                                        bot: Some(true),
+                                        bot_avatar: Some(proto::BotAvatar {
+                                            display_name: "Atlas".into(),
+                                            ..Default::default()
+                                        }),
+                                        ..Default::default()
+                                    },
+                                    proto::User {
+                                        id: 43,
+                                        first_name: Some(" Sam ".into()),
+                                        last_name: Some(" Lee ".into()),
+                                        username: Some("samlee".into()),
+                                        ..Default::default()
+                                    },
+                                    proto::User {
+                                        id: 44,
+                                        first_name: Some("  ".into()),
+                                        username: Some("river".into()),
+                                        ..Default::default()
+                                    },
+                                ],
                             }),
                             seq: None,
                         }))
@@ -1724,6 +1762,14 @@ mod tests {
         );
         assert_eq!(snapshot.users[0].first_name.as_deref(), Some("Ana"));
         assert_eq!(snapshot.users[0].last_name.as_deref(), Some("Diaz"));
+        assert_eq!(
+            snapshot
+                .users
+                .iter()
+                .map(|user| user.display_name.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("Atlas"), Some("Sam Lee"), Some("river")]
+        );
         for (id, category) in [
             (12, ClientErrorCategory::Unsupported),
             (13, ClientErrorCategory::NotFound),
