@@ -73,14 +73,11 @@ and reading a thread the account never opened changes nothing in Inline.
 - A thread inside a thread, a subthread that isn't about one message, and a
   followed thread whose original message or parent chat isn't available keep a
   room of their own. A thread the account never opened gets no room.
-- A quiet thread loads on its own once its original message is in Matrix. The
-  bridge looks for these at startup and about every 15 minutes.
+- A quiet thread loads once its original message is in Matrix. The bridge looks
+  for these, and retries any that failed, at startup and about every 15 minutes.
 - In a new room, a thread starts with its first replies, up to
   `backfill.threads.max_initial_messages` (50 by default). The rest follow in
-  order over later passes, continuing after a restart.
-- If one thread fails to load, the others still do. The bridge tries it again on
-  its next reply or the next time it looks for quiet threads. A rate limit from
-  Inline pauses them all.
+  order, even across a restart.
 - Old replies can notify when they arrive, on Beeper too.
 - A quote from outside the thread fails with a status. So does a thread reply
   whose original message isn't bridged.

@@ -487,9 +487,6 @@ func (ic *InlineClient) listReplyThreads(ctx context.Context) error {
 			return err
 		}
 		for _, thread := range page.Threads {
-			if thread.ChatID <= 0 || thread.ParentChatID <= 0 || thread.ParentMessageID <= 0 || thread.ChatID == thread.ParentChatID {
-				continue
-			}
 			hasRoom, err := ic.hasMatrixRoom(ctx, thread.ChatID)
 			if hasRoom {
 				continue
@@ -508,11 +505,8 @@ func (ic *InlineClient) listReplyThreads(ctx context.Context) error {
 				return err
 			}
 		}
-		if page.NextAfterChatID == 0 {
-			return nil
-		}
 		if page.NextAfterChatID <= req.AfterChatID {
-			return errors.New("Inline chat list did not advance")
+			return nil
 		}
 		req.AfterChatID = page.NextAfterChatID
 	}
