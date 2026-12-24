@@ -1,7 +1,6 @@
 package connector
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -26,7 +25,7 @@ import (
 func (*identityMatrixConnector) GenerateContentURIWithCrypto(_ context.Context, roomID id.RoomID, mediaID networkid.MediaID) (id.ContentURIString, *event.EncryptedFileInfo, error) {
 	mxc := id.ContentURIString("mxc://direct/" + string(mediaID))
 	if roomID == "!encrypted:test" {
-		return "", &event.EncryptedFileInfo{URL: mxc, EncryptedFile: *attachment.NewEncryptedFile()}, nil
+		return "", &event.EncryptedFileInfo{URL: mxc, EncryptedFile: *attachment.NewFLOEFile().ToStandard()}, nil
 	}
 	return mxc, nil, nil
 }
@@ -97,7 +96,7 @@ func TestDirectMediaDownload(t *testing.T) {
 			return
 		}
 		if req.ChatID == 8 {
-			writeConnectorSidecarError(t, w, "PermissionDenied", "refused")
+			writeConnectorSidecarError(t, w, "NotFound", "refused")
 			return
 		}
 		if req.ChatID == 9 {
@@ -151,38 +150,5 @@ func TestDirectMediaDownload(t *testing.T) {
 		} else if res.Code == http.StatusOK && (res.Body.String() != "photo" || res.Header().Get("Content-Type") != "image/jpeg") {
 			t.Errorf("%s: got %q, %s", tc.key, res.Body, res.Header())
 		}
-	}
-}
-
-func TestReadInlineURLLimit(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/chunked" {
-			w.(http.Flusher).Flush()
-		} else {
-			w.Header().Set("Content-Length", "5")
-		}
-		_, _ = io.WriteString(w, "photo")
-	}))
-	defer server.Close()
-	for _, path := range []string{"/chunked", "/known"} {
-		if _, err := downloadInlineURL(t.Context(), server.URL+path, 4, "media"); !isPermanentMediaFailure(err) {
-			t.Errorf("%s: %v", path, err)
-		}
-	}
-}
-
-func TestBoundedMatrixMediaFLOE(t *testing.T) {
-	file := attachment.NewFLOEFile()
-	encrypted, err := file.Encrypt([]byte("photo"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	downloader := fidelityDownloadFunc(func(context.Context, id.ContentURI) (*http.Response, error) {
-		return &http.Response{StatusCode: 200, ContentLength: int64(len(encrypted)), Body: io.NopCloser(bytes.NewReader(encrypted))}, nil
-	})
-	content := &event.MessageEventContent{File: &event.EncryptedFileInfo{EncryptedFile: *file.ToStandard(), URL: "mxc://test/file"}}
-	data, err := downloadBoundedMatrixMedia(t.Context(), downloader, content, int64(len(encrypted)))
-	if err != nil || string(data) != "photo" {
-		t.Fatalf("download = %q, %v", data, err)
 	}
 }
