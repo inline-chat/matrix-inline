@@ -119,11 +119,11 @@ func TestDMOnlySkipsEverythingButDMs(t *testing.T) {
 	dm := sidecar.DialogRecord{ChatID: 7, PeerUserID: int64Ptr(42)}
 	channel := sidecar.DialogRecord{ChatID: 8, Kind: sidecar.ConversationChat, SpaceID: int64Ptr(5)}
 	thread := sidecar.DialogRecord{ChatID: 9, Kind: sidecar.ConversationChat}
-	if !ic.shouldProjectDialog(dm) {
+	if !ic.shouldProjectDialog(t.Context(), dm) {
 		t.Fatal("DM skipped, want bridged")
 	}
 	for _, dialog := range []sidecar.DialogRecord{channel, thread} {
-		if ic.shouldProjectDialog(dialog) {
+		if ic.shouldProjectDialog(t.Context(), dialog) {
 			t.Fatalf("chat %d bridged, want skipped", dialog.ChatID)
 		}
 	}

@@ -27,7 +27,10 @@ import (
 // threadMatrix records every message event the bridge sends.
 type threadMatrix struct {
 	redactingMatrix
-	out threadIntent
+	out        threadIntent
+	members    map[id.UserID]*event.MemberEventContent
+	membersErr error
+	guest      event.Membership
 }
 
 func (m *threadMatrix) BotIntent() bridgev2.MatrixAPI { return &m.out }
@@ -44,14 +47,26 @@ type sentEvent struct {
 
 type threadIntent struct {
 	redactingIntent
-	mu   sync.Mutex
-	next int
-	sent []sentEvent
+	mu          sync.Mutex
+	next        int
+	sent        []sentEvent
+	createErr   error
+	onCreate    func()
+	failRoom    id.RoomID
+	invitedRoom id.RoomID
+	invitedUser id.UserID
+}
+
+func (i *threadIntent) GetEvent(context.Context, id.RoomID, id.EventID) (*event.Event, error) {
+	return nil, errors.New("cannot decrypt event again after ratcheting keys")
 }
 
 func (i *threadIntent) SendMessage(_ context.Context, room id.RoomID, kind event.Type, content *event.Content, _ *bridgev2.MatrixSendExtra) (*mautrix.RespSendEvent, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if room == i.failRoom && room != "" {
+		return nil, errors.New("delivery failed")
+	}
 	i.next++
 	sent := sentEvent{id: id.EventID(fmt.Sprintf("$sent%d", i.next)), room: room, kind: kind}
 	switch parsed := content.Parsed.(type) {
@@ -74,12 +89,14 @@ func (i *threadIntent) take() []sentEvent {
 
 // fakeInline is an adapter with a few chats in it.
 type fakeInline struct {
-	t        *testing.T
-	mu       sync.Mutex
-	dialogs  map[int64]sidecar.DialogRecord
-	messages map[int64][]sidecar.MessageRecord
-	anchors  map[int64]sidecar.ReplyThreadAnchor
-	deleted  map[int64]bool
+	t                  *testing.T
+	mu                 sync.Mutex
+	dialogs            map[int64]sidecar.DialogRecord
+	messages           map[int64][]sidecar.MessageRecord
+	anchors            map[int64]sidecar.ReplyThreadAnchor
+	deleted            map[int64]bool
+	refuseChat         int64
+	refuseParticipants int64
 	// sendState answers sends. Completed sends get the next message ID.
 	sendState sidecar.TransactionState
 	calls     []string
@@ -98,6 +115,14 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	switch r.URL.Path {
+	case "/rpc/chat/participants":
+		var request sidecar.ChatParticipantsRequest
+		decode(&request)
+		if f.deleted[request.ChatID] || request.ChatID == f.refuseChat || request.ChatID == f.refuseParticipants {
+			writeConnectorSidecarError(f.t, w, "NotFound", "no access")
+			return
+		}
+		writeConnectorSidecarResult(f.t, w, "chat_participants", sidecar.ChatParticipantsPage{})
 	case "/rpc/state/chat":
 		var request sidecar.ChatStateRequest
 		decode(&request)
@@ -115,6 +140,10 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/rpc/history", "/rpc/state/chat/history":
 		var request sidecar.HistoryRequest
 		decode(&request)
+		if f.deleted[request.ChatID] || request.ChatID == f.refuseChat {
+			writeConnectorSidecarError(f.t, w, "NotFound", "no access")
+			return
+		}
 		writeConnectorSidecarResult(f.t, w, "history", f.history(request))
 	case "/rpc/chat/reply-thread-anchor":
 		var request sidecar.ReplyThreadAnchorRequest

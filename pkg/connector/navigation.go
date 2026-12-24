@@ -265,7 +265,7 @@ func (ic *InlineClient) reconcileWorkspaceNavigation(ctx context.Context, snapsh
 			remove := !space.Active
 			if parsed, err := strconv.ParseInt(chatID, 10, 64); err == nil {
 				if dialog, ok := ic.cachedDialog(parsed); ok {
-					remove = remove || !ic.shouldProjectDialog(dialog) || (dialog.StructureKnown && (dialog.SpaceID == nil || *dialog.SpaceID != space.SpaceID))
+					remove = remove || !ic.shouldProjectDialog(ctx, dialog) || (dialog.StructureKnown && (dialog.SpaceID == nil || *dialog.SpaceID != space.SpaceID))
 				}
 			}
 			if remove || !link.Attached {
@@ -393,7 +393,7 @@ func (ic *InlineClient) syncDialogWorkspaceLinkLocked(ctx context.Context, porta
 	}
 	chatKey := strconv.FormatInt(dialog.ChatID, 10)
 	var desired *WorkspaceNavigation
-	if dialog.SpaceID != nil && ic.shouldProjectDialog(dialog) && !isDMDialog(dialog) {
+	if dialog.SpaceID != nil && ic.shouldProjectDialog(ctx, dialog) && !isDMDialog(dialog) {
 		desired = spaces[strconv.FormatInt(*dialog.SpaceID, 10)]
 		if desired != nil && !desired.Active {
 			desired = nil

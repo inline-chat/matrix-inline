@@ -13,6 +13,16 @@ import (
 )
 
 var (
+	commandInlineOpenReplies = &commands.FullHandler{
+		Func:    fnInlineOpenReplies,
+		Name:    "inline-open-replies",
+		Aliases: []string{"ireplies"},
+		Help: commands.HelpMeta{
+			Section:     commands.HelpSectionMisc,
+			Description: "Reply to a message in a bridged room or use a link in your private management room to open its replies",
+			Args:        "[<message link>]",
+		},
+	}
 	commandInlineStatus = &commands.FullHandler{
 		Func:          fnInlineStatus,
 		Name:          "inline-status",
@@ -62,7 +72,7 @@ func registerInlineCommands(bridge *bridgev2.Bridge) {
 		bridge.Log.Warn().Msg("Bridge command processor does not support custom Inline commands")
 		return
 	}
-	processor.AddHandlers(commandInlineStatus, commandInlineReconnect, commandInlineSettings, commandInlineHiddenChats, commandInlineRepairRoom)
+	processor.AddHandlers(commandInlineStatus, commandInlineReconnect, commandInlineSettings, commandInlineHiddenChats, commandInlineOpenReplies, commandInlineRepairRoom)
 }
 
 func fnInlineStatus(ce *commands.Event) {

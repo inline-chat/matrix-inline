@@ -138,6 +138,31 @@ history and removed reactions still reach a room that already exists, including
 deletions missed while the bridge was offline. If the Inline dialog later becomes visible, normal
 reconciliation resumes and fills its missing history from durable state.
 
+To open the replies to one message in a bridged Matrix room, choose **Reply**
+on the message and send `!inline inline-open-replies`. In a thread, typing the
+command without choosing **Reply** may target another message in the thread,
+depending on your app. The bridge deletes the command and answers in the room.
+Everyone in the Matrix room can see the answer, including the link to the
+replies' own room. That room is invitation-only.
+
+If your app can copy a message link, you can instead send
+`inline-open-replies <message link>` in your management room with nobody
+there but you and the bridge bot.
+
+If the replies belong in the message's Matrix thread, the bridge links to that thread.
+Otherwise it links to their own room, creating it or inviting you back if needed.
+If the bridge can't read a title, the room has the chat's number as its name. The
+first open fetches up to 20 of the latest replies; with backfill enabled, a new
+room may get more. Older replies that aren't fetched stay only in Inline, and
+reading a newer reply in Matrix marks them read there too. The room keeps
+getting new replies under `exclude`, even after a restart or a new login. Leaving
+the room doesn't stop this: the next reply invites you back, or rejoins you with
+double puppeting. Send the command again to get replies missed while the bridge
+was offline. If the room's history never finished loading, rerunning the
+command fetches only the latest 20 replies. Older replies stay only in Inline,
+and reading a newer reply in Matrix marks them read there too. With `dm_only`,
+it opens no rooms. It never creates a thread in Inline.
+
 ### DMs only, muted channels, archive tags and names
 
 These network options default to the bridge's built-in behavior:

@@ -89,7 +89,7 @@ func (ic *InlineClient) placeReplyThread(ctx context.Context, own chatPlace, thr
 	if err != nil {
 		return own, err
 	}
-	if !known || !ic.shouldProjectDialog(parentDialog) {
+	if !known || !ic.shouldProjectDialog(ctx, parentDialog) {
 		return own, nil
 	}
 	parentKey := ic.portalKeyForChat(thread.ParentChatID)
@@ -137,23 +137,31 @@ func (ic *InlineClient) placeReplyThread(ctx context.Context, own chatPlace, thr
 // bridgeThreadRoot bridges an original message Matrix should have by now. It
 // returns nil if the message is gone from Inline.
 func (ic *InlineClient) bridgeThreadRoot(ctx context.Context, parentKey networkid.PortalKey, thread sidecar.ReplyThreadAnchor) (*database.Message, error) {
-	limit, after := uint32(1), thread.ParentMessageID-1
-	page, err := ic.Sidecar.History(ctx, sidecar.HistoryRequest{ChatID: thread.ParentChatID, Limit: &limit, AfterMessageID: &after})
+	message, err := ic.inlineMessage(ctx, thread.ParentChatID, thread.ParentMessageID)
+	if err != nil || message == nil {
+		return nil, err
+	}
+	result, _ := ic.deliverInlineMessage(ctx, chatPlace{key: parentKey}, *message)
+	if err := eventHandlingResultError("thread original", result); err != nil {
+		return nil, err
+	}
+	return ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, parentKey.Receiver, makeMessageID(message.ChatID, message.MessageID))
+}
+
+func (ic *InlineClient) inlineMessage(ctx context.Context, chatID, messageID int64) (*sidecar.MessageRecord, error) {
+	// Inline rejects after=0 for the first message in a chat.
+	limit, before := uint32(1), messageID+1
+	page, err := ic.Sidecar.History(ctx, sidecar.HistoryRequest{ChatID: chatID, Limit: &limit, BeforeMessageID: &before})
 	if isFinalInlineError(err) {
 		return nil, nil
 	} else if err != nil {
-		return nil, fmt.Errorf("fetch the original message of Inline reply thread %d: %w", thread.ChatID, err)
+		return nil, fmt.Errorf("fetch Inline message %d/%d: %w", chatID, messageID, err)
 	}
 	ic.cacheUsers(page.Users)
 	for _, message := range page.Messages {
-		if message.ChatID != thread.ParentChatID || message.MessageID != thread.ParentMessageID {
-			continue
+		if message.ChatID == chatID && message.MessageID == messageID {
+			return &message, nil
 		}
-		result, _ := ic.deliverInlineMessage(ctx, chatPlace{key: parentKey}, message)
-		if err := eventHandlingResultError("thread original", result); err != nil {
-			return nil, err
-		}
-		return ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, parentKey.Receiver, makeMessageID(message.ChatID, message.MessageID))
 	}
 	return nil, nil
 }
@@ -286,13 +294,13 @@ func (ic *InlineClient) projectDialog(ctx context.Context, dialog sidecar.Dialog
 	if err != nil {
 		return place, false, err
 	}
-	return place, ic.projectsTo(place, &dialog), nil
+	return place, ic.projectsTo(ctx, place, &dialog), nil
 }
 
 // projectsTo applies the hidden chat and DM settings to a placed chat. A thread
 // follows its parent's settings, which placing it already checked. dialog is nil
 // for a chat Inline knows nothing about.
-func (ic *InlineClient) projectsTo(place chatPlace, dialog *sidecar.DialogRecord) bool {
+func (ic *InlineClient) projectsTo(ctx context.Context, place chatPlace, dialog *sidecar.DialogRecord) bool {
 	switch {
 	case place.threaded():
 		return true
@@ -303,7 +311,7 @@ func (ic *InlineClient) projectsTo(place chatPlace, dialog *sidecar.DialogRecord
 	case dialog == nil:
 		return true
 	default:
-		return ic.shouldProjectDialog(*dialog)
+		return ic.shouldProjectDialog(ctx, *dialog)
 	}
 }
 
