@@ -95,7 +95,8 @@ func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2
 		topic = strings.TrimSpace(*dialog.Description)
 	}
 	if dialog.ParentChatID != nil && *dialog.ParentChatID > 0 {
-		parent, err := ic.accessibleMappedParent(ctx, *dialog.ParentChatID)
+		checkRevocation := portal.MXID != "" || meta.ChildTopicOwned
+		parent, err := ic.accessibleMappedParent(ctx, *dialog.ParentChatID, checkRevocation)
 		if err != nil {
 			// Only a refused parent can strip a bridge-owned link. A failed
 			// session or a missing local mapping says nothing about access.
@@ -181,15 +182,30 @@ func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2
 	return true
 }
 
-func (ic *InlineClient) accessibleMappedParent(ctx context.Context, chatID int64) (*bridgev2.Portal, error) {
+func (ic *InlineClient) accessibleMappedParent(ctx context.Context, chatID int64, checkRevocation bool) (*bridgev2.Portal, error) {
 	if ic.UserLogin == nil || ic.UserLogin.Bridge == nil || ic.Sidecar == nil {
 		return nil, nil
 	}
-	// Inline can still confirm revocation after the parent has left the cache
-	// and its room mapping has been removed.
+	// A new topic needs a mapped parent. An existing room may still have
+	// an unsaved link even after the parent mapping is gone.
+	var parent *bridgev2.Portal
+	if !checkRevocation {
+		var err error
+		parent, err = ic.mappedParent(ctx, chatID)
+		if parent == nil {
+			return nil, err
+		}
+	}
 	if _, err := ic.Sidecar.ChatParticipants(ctx, sidecar.ChatParticipantsRequest{ChatID: chatID}); err != nil {
 		return nil, err
 	}
+	if checkRevocation {
+		return ic.mappedParent(ctx, chatID)
+	}
+	return parent, nil
+}
+
+func (ic *InlineClient) mappedParent(ctx context.Context, chatID int64) (*bridgev2.Portal, error) {
 	dialog, known := ic.cachedDialog(chatID)
 	if !known || !ic.shouldProjectDialog(dialog) {
 		return nil, nil

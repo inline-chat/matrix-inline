@@ -280,7 +280,7 @@ func TestChildContextOnlyWritesAccessibleChildAndKeepsIndependentIDs(t *testing.
 	client := f.client
 	// Another account's cached portal is insufficient without that login's mapping.
 	client.UserLogin.ID = "2"
-	if parent, err := client.accessibleMappedParent(t.Context(), 7); err != nil || parent != nil {
+	if parent, err := client.accessibleMappedParent(t.Context(), 7, false); err != nil || parent != nil {
 		t.Fatalf("foreign mapping accepted: %+v %v", parent, err)
 	}
 }
@@ -334,10 +334,14 @@ func TestChildContextParentAccess(t *testing.T) {
 }
 
 func TestChildContextRefusalPreservesUnownedTopics(t *testing.T) {
-	for _, name := range []string{"never owned", "edited", "cleared", "edited during lookup"} {
+	for _, name := range []string{"never owned", "no room or mapped parent", "edited", "cleared", "edited during lookup"} {
 		t.Run(name, func(t *testing.T) {
 			f := newChildContextFixture(t, testBridgeDatabase(t))
-			if name != "never owned" {
+			if name == "no room or mapped parent" {
+				f.child.MXID = ""
+				delete(f.client.dialogs, 7)
+				f.onParticipants = func() { t.Error("requested participants for unmapped parent before room creation") }
+			} else if name != "never owned" {
 				f.writeLink(t)
 				if name == "edited during lookup" {
 					f.onParticipants = func() {
