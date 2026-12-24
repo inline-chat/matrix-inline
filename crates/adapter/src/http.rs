@@ -2474,7 +2474,6 @@ mod tests {
             }))
             .await
             .unwrap();
-        client.dialogs(Default::default()).await.unwrap();
         let clear = |id, days, threads| {
             SidecarCommand::ClearHistory(ClearHistoryRequest {
                 chat_id: InlineId::new(id),
