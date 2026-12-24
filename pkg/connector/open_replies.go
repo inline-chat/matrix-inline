@@ -45,13 +45,13 @@ func fnInlineOpenReplies(ce *commands.Event) {
 	}
 	if portal != nil {
 		ce.Redact()
-		if target == "" || len(ce.Args) != 0 || ce.OrigRoomID != portal.MXID {
+		if target == "" || ce.OrigRoomID != portal.MXID {
 			ce.Reply("Reply to an Inline message with `$cmdprefix inline-open-replies`.")
 			return
 		}
 	} else {
 		if !privateManagementRoom(ce) {
-			ce.Reply("Send this in your management room with the bridge bot.")
+			ce.Reply("Send this in your management room, with nobody there but you and the bridge bot.")
 			return
 		}
 		const usage = "Usage: `$cmdprefix inline-open-replies <message link>`"
@@ -125,7 +125,7 @@ func fnInlineOpenReplies(ce *commands.Event) {
 
 func (ic *InlineClient) openReplies(ctx context.Context, room id.RoomID, row *database.Message, parent, messageID int64) (string, error) {
 	if !ic.IsLoggedIn() {
-		return "", errors.New("source account is not logged in to Inline")
+		return "Your Inline account isn't connected. If it doesn't reconnect, log in again through the bridge bot.", nil
 	}
 	msg, err := ic.inlineMessage(ctx, parent, messageID)
 	if err != nil || msg == nil || msg.Metadata.ReplyThread == nil {
@@ -201,6 +201,13 @@ func (ic *InlineClient) openReplyRoom(ctx context.Context, child int64, exists b
 	}
 	if err = ic.updateThreadMetadata(ctx, child, markReplyRoomOpened); err != nil {
 		return "", err
+	}
+	if !exists {
+		// Replies arriving during room creation were hidden until Opened was saved.
+		replies, err = ic.missingReplies(ctx, child, nil, firstThreadReplies)
+		if err != nil {
+			return "", err
+		}
 	}
 	if err = ic.UserLogin.Bridge.Bot.EnsureInvited(ctx, room.MXID, ic.UserLogin.UserMXID); err != nil {
 		return "", err

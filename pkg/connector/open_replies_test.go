@@ -41,6 +41,9 @@ func (i *threadIntent) CreateRoom(_ context.Context, req *mautrix.ReqCreateRoom)
 	if i.createErr != nil {
 		return "", i.createErr
 	}
+	if i.onCreate != nil {
+		i.onCreate()
+	}
 	return req.BeeperLocalRoomID, nil
 }
 
@@ -137,7 +140,22 @@ func TestOpenRepliesEmptyChat(t *testing.T) {
 func TestOpenRepliesLoggedOut(t *testing.T) {
 	b := nestedReplies(t)
 	b.setLoggedIn(false)
-	b.wantNotice(b.openAs(b.UserLogin.User, managementRoom, "$sent1"), managementRoom, "Couldn't open the replies. Try again later.")
+	b.wantNotice(b.openAs(b.UserLogin.User, managementRoom, "$sent1"), managementRoom, "Your Inline account isn't connected. If it doesn't reconnect, log in again through the bridge bot.")
+}
+
+func TestOpenRepliesDuringRoomCreation(t *testing.T) {
+	b := nestedReplies(t)
+	b.inline.dialogs[80] = sidecar.DialogRecord{ChatID: 80}
+	b.matrix.out.onCreate = func() {
+		b.inline.mu.Lock()
+		defer b.inline.mu.Unlock()
+		b.inline.messages[80] = append(b.inline.messages[80], textMessage(80, 2, 2200))
+	}
+	const room id.RoomID = "!80:example.org"
+	sent := b.openByReply("$sent1", "$root", "Replies to that message are in their own room: "+room.URI().MatrixToURL())
+	if len(sent) != 2 || sent[0].room != room || sent[0].message.Body != "80/1" || sent[1].room != room || sent[1].message.Body != "80/2" {
+		t.Fatalf("expected both replies in the new room, got %+v", sent)
+	}
 }
 
 func TestOpenRepliesOnlySelectedChat(t *testing.T) {
@@ -288,6 +306,11 @@ func TestOpenRepliesOrdinaryThread(t *testing.T) {
 	if extra := b.openByReply("$root", "", "Replies to that message belong in its thread: "+link); len(extra) != 0 {
 		t.Fatalf("unexpected events: %+v", extra)
 	}
+	sent := b.runOpenCommand(b.UserLogin.User, b.room.MXID, "inline-open-replies extra", "$root")
+	if len(sent) != 2 || sent[0].redacts != "$cmd" {
+		t.Fatalf("expected redaction and notice, got %+v", sent)
+	}
+	b.wantNotice(sent[1:], b.room.MXID, "Replies to that message belong in its thread: "+link)
 	b.UserLogin.Bridge.Commands.Handle(t.Context(), managementRoom, "$cmd2", b.UserLogin.User, "inline-open-replies "+link+"?via=example.org", "")
 	b.wantNotice(b.matrix.out.take(), managementRoom, "Replies to that message belong in its thread: "+link)
 	b.inline.deleted[70] = true
@@ -314,6 +337,8 @@ func TestOpenRepliesParticipantsRefused(t *testing.T) {
 	b := nestedReplies(t)
 	b.inline.refuseParticipants = 80
 	b.openByReply("$sent1", "$root", noReplies)
+	mustNoError(t)(b.UserLogin.Bridge.DB.Message.DeleteAllParts(t.Context(), b.room.Receiver, makeMessageID(7, 11)))
+	b.openByReply("$sent1", "", noReplies)
 	b.stored(textMessage(80, 2, 2200))
 	saved, err := b.UserLogin.Bridge.DB.Portal.GetByKey(t.Context(), b.portalKeyForChat(80))
 	mustNoError(t)(err)
@@ -344,7 +369,7 @@ func TestOpenRepliesRefused(t *testing.T) {
 				b.matrix.membersErr = errors.New("unavailable")
 			}
 			b.inline.takeCalls()
-			b.wantNotice(b.openReplies(managementRoom, "$sent1"), managementRoom, "Send this in your management room with the bridge bot.")
+			b.wantNotice(b.openReplies(managementRoom, "$sent1"), managementRoom, "Send this in your management room, with nobody there but you and the bridge bot.")
 			if calls := b.inline.takeCalls(); len(calls) > 0 {
 				t.Fatalf("Inline calls: %v", calls)
 			}
@@ -378,12 +403,11 @@ func TestOpenRepliesRefused(t *testing.T) {
 	}
 	user := b.UserLogin.User
 	check(user, b.room.MXID, "inline-open-replies", "", usage)
-	check(user, b.room.MXID, "inline-open-replies extra", "$sent1", usage)
 	check(user, b.room.MXID, "inline-open-replies", "$unknown", unavailable+hint)
 	check(user, managementRoom, "doin "+string(b.room.MXID)+" inline-open-replies", "$sent1", usage)
 	link := b.room.MXID.EventURI("$sent1").MatrixToURL()
 	const elsewhere = "!elsewhere:example.org"
-	b.wantNotice(b.runOpenCommand(user, elsewhere, "doin "+string(managementRoom)+" inline-open-replies "+link, ""), elsewhere, "Send this in your management room with the bridge bot.")
+	b.wantNotice(b.runOpenCommand(user, elsewhere, "doin "+string(managementRoom)+" inline-open-replies "+link, ""), elsewhere, "Send this in your management room, with nobody there but you and the bridge bot.")
 	br := b.UserLogin.Bridge
 	must := mustNoError(t)
 	guest, err := br.GetUserByMXID(t.Context(), "@other:example.org")

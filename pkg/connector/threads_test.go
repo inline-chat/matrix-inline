@@ -51,6 +51,7 @@ type threadIntent struct {
 	next        int
 	sent        []sentEvent
 	createErr   error
+	onCreate    func()
 	failRoom    id.RoomID
 	invitedRoom id.RoomID
 	invitedUser id.UserID
