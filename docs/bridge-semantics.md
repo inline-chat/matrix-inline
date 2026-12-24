@@ -189,27 +189,27 @@ ghosts re-upload once.
 ## Bot buttons
 
 A bot's message, or the caption of its photo, video, audio or file, lists its
-buttons. To press one, reply to that message with `!inline inline-press <label>`,
-or `ipress` for short. If the bridge has another command prefix, the list shows
-it. Buttons that open a web page are links; other kinds only work in Inline.
+buttons. To press one, copy the link to that message and send this in your
+private chat with the bridge bot (`ipress` for short):
 
-The bridge replies to the command with "Pressed “Approve”." or the reason it
-didn't work. If nothing was pressed, or Inline didn't confirm the press, the
-command is also marked failed. Without a confirmation, check Inline before
-pressing again. Buttons can be pressed again until the bot changes them.
+```text
+inline-press <message link> <label>
+```
+
+Don't send it in a bridged room: it presses nothing there, and read sync stops
+at it. Buttons that open a web page are links; other kinds only work in Inline.
+
+The bridge bot replies "Pressed “Approve”." or the reason it didn't work. If
+Inline didn't confirm the press, check Inline before pressing again.
 
 - The bot's short answer, even a refusal, isn't shown anywhere. If its message
   changes, the press worked.
-- The command must be a reply to the bot's message, inside a thread too. It
-  presses as your own Inline account, and Inline decides whether you may.
+- The command presses as your own Inline account, and Inline decides whether you may.
 - Type the label exactly as listed, with any spaces and emoji. It must match one
   current button in Inline; if none or several match, nothing is pressed.
-- Editing a command doesn't run it, and read sync stops at the edit, so send a
-  new command instead.
 - A button that asks for confirmation can only be pressed in Inline.
-- Everyone in the Matrix room can see the command and the reply to it.
-- Messages bridged before this don't change until the bot edits them, but the
-  command works on them.
+- Messages bridged before this keep their old list until the bot edits them, but
+  the command works on them.
 
 ## Delivery and read state
 
@@ -234,17 +234,14 @@ per type. Malformed events still stall the stream.
 Source read intents are stored durably per login and account namespace. With the
 supported double-puppet transport, the bridge sends private read/fully-read
 markers only for a verified prefix of the Matrix timeline. An unread or unmapped
-event is a barrier, including unknown message types. Bridge commands and the
-bridge bot's own messages are not barriers, but a message that failed to bridge
-still is, even with an error notice after it. Inspection is limited to
+event is a barrier, including unknown message types. Inspection is limited to
 20 pages of 500 events and a five-second deadline; unproven work remains pending
 and retries during dialog scans. Large or partially mapped timelines can delay
 read projection.
 
 Verified plaintext edits by the original sender can be traversed. Encrypted or
 unverifiable edits, and redacted events whose durable mapping has been removed,
-remain barriers. So does an encrypted command the bridge can't decrypt again, as
-with `delete_keys.ratchet_on_decrypt`.
+remain barriers.
 
 In the other direction, an explicit public Matrix receipt needs a real mapped
 event, completed source history coverage through that message, and verified

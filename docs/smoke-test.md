@@ -67,9 +67,9 @@ Verify both directions:
     or unmapped event. A manually marked-unread Matrix room stays marked unread.
 12. Send nested formatting with emoji, then make a formatting-only edit. Confirm
     formatting and verified user mentions survive in both directions.
-13. Have an Inline bot post a message with buttons. Reply to it in Matrix with
-    `!inline inline-press <label>`. Confirm the bot gets one press and the bridge
-    replies with the button's label.
+13. Have an Inline bot post a message with buttons. Copy its Matrix link and
+    send `inline-press <message link> <label>` in the bridge bot chat. Confirm the
+    bot gets one press and the bridge bot replies with the button's label.
 
 ## Media
 

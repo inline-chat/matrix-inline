@@ -259,6 +259,7 @@ In the bridge management room:
 login
 inline-status
 inline-reconnect
+inline-press <message link> <label>
 logout <login ID>
 ```
 
@@ -267,16 +268,11 @@ Short aliases:
 ```text
 istatus
 ireconnect
+ipress
 ```
 
-In a bridged room, as a reply to a bot's message:
-
-```text
-!inline inline-press <label>
-```
-
-The short alias is `ipress`. It presses the button with that label, as listed
-under the message; see [bot buttons](bridge-semantics.md#bot-buttons).
+`inline-press` presses a button listed under a bot's message. Send it in the
+bridge bot chat, not a bridged room. See [bot buttons](bridge-semantics.md#bot-buttons).
 
 ## Troubleshooting
 
