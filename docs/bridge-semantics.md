@@ -73,6 +73,11 @@ and reading a thread the account never opened changes nothing in Inline.
 - A thread inside a thread, a subthread that isn't about one message, and a
   followed thread whose original message or parent chat isn't available keep a
   room of their own. A thread the account never opened gets no room.
+- If a deletion or Inline history clear removes the original message but keeps
+  the thread, new replies go to a room of its own, unless it's hidden or was
+  never opened and hidden chats are excluded. Replies already in Matrix stay put
+  and aren't posted again. Clearing or deleting the thread later removes them
+  there too.
 - After an upgrade, a thread that was already quiet appears on its next reply,
   with up to 20 of its latest messages. Backfill of a new room brings up to 50
   per thread, set by `backfill.threads.max_initial_messages`.

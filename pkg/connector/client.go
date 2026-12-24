@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"go.mau.fi/util/dbutil"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -1288,11 +1289,13 @@ func (ic *InlineClient) skipHiddenChatRemoval(ctx context.Context, chatID int64,
 
 // hasMatrixCopy is true for a chat with a room, and for a thread in one.
 func (ic *InlineClient) hasMatrixCopy(ctx context.Context, chatID int64) (bool, error) {
-	if hasRoom, err := ic.hasMatrixRoom(ctx, chatID); err != nil || hasRoom {
+	if hasRoom, err := ic.hasMatrixRoom(ctx, chatID); err != nil || hasRoom || !ic.bridgeReady() {
 		return hasRoom, err
 	}
-	_, threaded, err := ic.savedThreadPlace(ctx, chatID)
-	return threaded, err
+	var found bool
+	err := ic.UserLogin.Bridge.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 `+chatMessageFilter+`)`,
+		ic.chatMessageArgs(chatID)...).Scan(&found)
+	return found, err
 }
 
 // hasMatrixRoom looks the room up without creating a portal row for the chat.
@@ -1943,6 +1946,14 @@ func (ic *InlineClient) backfillChatMessages(ctx context.Context, portal *bridge
 		}
 		var intent bridgev2.MatrixAPI
 		if portal != nil && portal.Bridge != nil {
+			// Detached replies already in the parent room stay there.
+			existing, err := ic.bridgedMessage(ctx, messageID)
+			if err != nil {
+				return nil, "", err
+			}
+			if existing != nil && existing.Room != portal.PortalKey {
+				continue
+			}
 			var ok bool
 			intent, ok = portal.GetIntentFor(ctx, sender, ic.UserLogin, bridgev2.RemoteEventMessage)
 			if !ok {
@@ -3016,12 +3027,8 @@ func (ic *InlineClient) queueSpaceDialogResync(ctx context.Context, spaceID int6
 
 func (ic *InlineClient) queueChatDelete(chatID int64) bridgev2.EventHandlingResult {
 	ctx := ic.UserLogin.Bridge.BackgroundCtx
-	if place, threaded, err := ic.savedThreadPlace(ctx, chatID); err != nil {
+	if err := ic.removeBridgedMessages(ctx, chatID, nil, ic.portalKeyForChat(chatID).ID); err != nil {
 		return bridgev2.EventHandlingResultFailed.WithError(err)
-	} else if threaded {
-		if err := ic.removeBridgedMessages(ctx, place.key, chatID, nil); err != nil {
-			return bridgev2.EventHandlingResultFailed.WithError(err)
-		}
 	}
 	ic.mu.Lock()
 	delete(ic.dialogs, chatID)
@@ -3522,42 +3529,39 @@ func (ic *InlineClient) queueChatHistoryClear(ctx context.Context, evt *sidecar.
 	if evt == nil {
 		return nil
 	}
-	if place, threaded, err := ic.savedThreadPlace(ctx, evt.ChatID); err != nil {
-		return err
-	} else if threaded {
-		if err := ic.removeBridgedMessages(ctx, place.key, evt.ChatID, evt.BeforeDate); err != nil {
-			return err
-		}
-	}
-	return ic.removeBridgedMessages(ctx, ic.portalKeyForChat(evt.ChatID), evt.ChatID, evt.BeforeDate)
+	return ic.removeBridgedMessages(ctx, evt.ChatID, evt.BeforeDate, "")
 }
 
-// removeBridgedMessages deletes a chat's messages from one room, up to a date if
-// there is one. Messages of other chats in the same room stay.
-func (ic *InlineClient) removeBridgedMessages(ctx context.Context, room networkid.PortalKey, clearedChatID int64, beforeDate *int64) error {
-	// The database compares nanoseconds in an int64, which ends in 2262. A later
-	// date wraps to a negative number and matches nothing.
-	end := time.Unix(0, math.MaxInt64)
-	if beforeDate != nil {
-		end = time.Unix(*beforeDate, 0).Add(-time.Nanosecond)
+// The source chat is part of the message ID even when its replies span rooms.
+const chatMessageFilter = `FROM message WHERE bridge_id=$1 AND room_receiver=$2 AND id LIKE $3 AND id >= $4 AND id <= $5`
+
+func (ic *InlineClient) chatMessageArgs(chatID int64) []any {
+	prefix := strconv.FormatInt(chatID, 10) + "/"
+	return []any{ic.UserLogin.Bridge.ID, ic.UserLogin.ID, prefix + "%", prefix + "0", prefix + "999999999999999999999"}
+}
+
+// Other chats in the same rooms stay. A room being deleted needs no redactions.
+func (ic *InlineClient) removeBridgedMessages(ctx context.Context, chatID int64, beforeDate *int64, deletingRoom networkid.PortalID) error {
+	if !ic.bridgeReady() {
+		return nil
 	}
-	messages, err := ic.UserLogin.Bridge.DB.Message.GetMessagesBetweenTimeQuery(ctx, room, time.Unix(0, 0).Add(-time.Nanosecond), end)
+	// Database timestamps are int64 nanoseconds, which wrap after 2262.
+	end := int64(math.MaxInt64)
+	if beforeDate != nil {
+		end = time.Unix(*beforeDate, 0).UnixNano() - 1
+	}
+	rows, err := ic.UserLogin.Bridge.DB.Query(ctx,
+		`SELECT id `+chatMessageFilter+` AND timestamp <= $6 AND room_id <> $7 GROUP BY id ORDER BY MIN(timestamp), id`,
+		append(ic.chatMessageArgs(chatID), end, deletingRoom)...)
+	ids, err := dbutil.NewRowIterWithError(rows, dbutil.ScanSingleColumn[networkid.MessageID], err).AsList()
 	if err != nil {
 		return fmt.Errorf("query cleared Inline history from bridge database: %w", err)
 	}
-	seen := make(map[networkid.MessageID]struct{}, len(messages))
-	for _, message := range messages {
-		if message == nil {
+	for _, id := range ids {
+		_, messageID, err := parseMessageID(id)
+		if err != nil {
 			continue
 		}
-		chatID, messageID, err := parseMessageID(message.ID)
-		if err != nil || chatID != clearedChatID {
-			continue
-		}
-		if _, duplicate := seen[message.ID]; duplicate {
-			continue
-		}
-		seen[message.ID] = struct{}{}
 		if err := eventHandlingResultError("cleared message delete", ic.queueInlineMessageDelete(ctx, chatID, messageID)); err != nil {
 			return err
 		}

@@ -331,15 +331,23 @@ func (ic *InlineClient) savedThreadPlace(ctx context.Context, chatID int64) (cha
 	return place, parent != nil && parent.MXID != "", nil
 }
 
+func (ic *InlineClient) bridgedMessage(ctx context.Context, messageID networkid.MessageID) (*database.Message, error) {
+	message, err := ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, ic.UserLogin.ID, messageID)
+	if err != nil {
+		return nil, fmt.Errorf("look up bridged Inline message: %w", err)
+	}
+	return message, nil
+}
+
 // placeMessage is placeChat for one message. A message that's already in Matrix
 // stays where it is, wherever its chat would go now.
 func (ic *InlineClient) placeMessage(ctx context.Context, chatID, messageID int64) (place chatPlace, bridged bool, err error) {
 	if !ic.bridgeReady() {
 		return chatPlace{key: ic.portalKeyForChat(chatID)}, false, nil
 	}
-	existing, err := ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, ic.UserLogin.ID, makeMessageID(chatID, messageID))
+	existing, err := ic.bridgedMessage(ctx, makeMessageID(chatID, messageID))
 	if err != nil {
-		return chatPlace{}, false, fmt.Errorf("look up bridged Inline message: %w", err)
+		return chatPlace{}, false, err
 	}
 	if existing != nil {
 		return chatPlace{key: existing.Room, threadRoot: existing.ThreadRoot}, true, nil
@@ -350,9 +358,9 @@ func (ic *InlineClient) placeMessage(ctx context.Context, chatID, messageID int6
 
 // messageRoom is the room a deletion or reaction for a message belongs in.
 func (ic *InlineClient) messageRoom(ctx context.Context, chatID, messageID int64) (networkid.PortalKey, error) {
-	existing, err := ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, ic.UserLogin.ID, makeMessageID(chatID, messageID))
+	existing, err := ic.bridgedMessage(ctx, makeMessageID(chatID, messageID))
 	if err != nil {
-		return networkid.PortalKey{}, fmt.Errorf("look up bridged Inline message: %w", err)
+		return networkid.PortalKey{}, err
 	}
 	if existing != nil {
 		return existing.Room, nil
@@ -585,6 +593,10 @@ func (ic *InlineClient) matrixMessageChat(ctx context.Context, msg *bridgev2.Mat
 		return 0, unsupportedMatrixOperation(errors.New("This thread belongs to another chat"))
 	}
 	threadID, known := ic.replyThreadOf(root)
+	// When the root is gone, Matrix supplies a surviving reply in its place.
+	if replyChatID, _, err := parseMessageID(msg.ThreadRoot.ID); err == nil && replyChatID != parentChatID {
+		threadID, known = replyChatID, true
+	}
 	if !known {
 		created, err := ic.Sidecar.CreateReplyThread(ctx, sidecar.CreateReplyThreadRequest{ParentChatID: parentChatID, ParentMessageID: &parentMessageID})
 		if err != nil {
