@@ -183,7 +183,7 @@ func TestBackfillMessagesFromHistorySortsAndBuildsCursor(t *testing.T) {
 		},
 	}}
 
-	messages, cursor, err := (&InlineClient{}).backfillMessagesFromHistory(context.Background(), nil, records)
+	messages, cursor, err := (&InlineClient{}).backfillMessagesFromHistory(context.Background(), testPortal("7"), records)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +213,7 @@ func TestBackfillCursorUsesMinimumIDNotFirstChronologicalMessage(t *testing.T) {
 		{ChatID: 7, MessageID: 10, SenderID: 1, Timestamp: 200, Content: sidecar.MessageContent{Type: "text", Text: "lower id"}},
 	}
 
-	messages, cursor, err := (&InlineClient{}).backfillMessagesFromHistory(context.Background(), nil, records)
+	messages, cursor, err := (&InlineClient{}).backfillMessagesFromHistory(context.Background(), testPortal("7"), records)
 	if err != nil {
 		t.Fatal(err)
 	}
