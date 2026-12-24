@@ -259,7 +259,7 @@ In the bridge management room:
 login
 inline-status
 inline-reconnect
-inline-press <message link> <label>
+inline-press <account/chat/message> <label>
 logout <login ID>
 ```
 
@@ -271,8 +271,8 @@ ireconnect
 ipress
 ```
 
-`inline-press` presses a button listed under a bot's message. Send it in the
-bridge bot chat, not a bridged room. See [bot buttons](bridge-semantics.md#bot-buttons).
+`inline-press` presses a bot's button. Send the line shown under its message in
+the bridge bot chat, not a bridged room. See [bot buttons](bridge-semantics.md#bot-buttons).
 
 ## Troubleshooting
 

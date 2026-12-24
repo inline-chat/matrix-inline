@@ -189,11 +189,11 @@ ghosts re-upload once.
 ## Bot buttons
 
 A bot's message, or the caption of its photo, video, audio or file, lists its
-buttons. To press one, copy the link to that message and send this in your
-private chat with the bridge bot (`ipress` for short):
+buttons. To press one, send the line shown for it in your private chat with
+the bridge bot (`ipress` for short):
 
 ```text
-inline-press <message link> <label>
+inline-press <account/chat/message> <label>
 ```
 
 Don't send it in a bridged room: it presses nothing there, and read sync stops
@@ -205,11 +205,11 @@ Inline didn't confirm the press, check Inline before pressing again.
 - The bot's short answer, even a refusal, isn't shown anywhere. If its message
   changes, the press worked.
 - The command presses as your own Inline account, and Inline decides whether you may.
-- Type the label exactly as listed, with any spaces and emoji. It must match one
-  current button in Inline; if none or several match, nothing is pressed.
+- The label must match one current button in Inline; if none or several match,
+  nothing is pressed.
 - A button that asks for confirmation can only be pressed in Inline.
-- Messages bridged before this keep their old list until the bot edits them, but
-  the command works on them.
+- A message bridged before this version shows no line until its bot edits it, so
+  it can't be pressed until then.
 
 ## Delivery and read state
 

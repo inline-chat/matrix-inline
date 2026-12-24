@@ -179,7 +179,7 @@ inline-status
 inline-reconnect
 inline-settings
 inline-hidden-chats <exclude|include|default>
-inline-press <message link> <label>
+inline-press <account/chat/message> <label>
 logout <login ID>
 ```
 
@@ -193,8 +193,8 @@ ihidden
 ipress
 ```
 
-`inline-press` presses a button listed under a bot's message. Send it in the
-bridge bot chat, not the bridged room. See [bot
+`inline-press` presses a bot's button. Send the line shown under its message in
+the bridge bot chat, not the bridged room. See [bot
 buttons](docs/bridge-semantics.md#bot-buttons).
 
 Hidden Inline dialogs are excluded from Matrix by default. These are dialogs
