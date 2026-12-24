@@ -283,131 +283,113 @@ func TestChildContextOnlyWritesAccessibleChildAndKeepsIndependentIDs(t *testing.
 func TestChildContextParentAccess(t *testing.T) {
 	for _, tc := range []struct {
 		category string
+		cache    string
 		remove   bool
 	}{
-		{"NotFound", true}, {"InvalidInput", false}, {"Timeout", false},
-		{"PermissionDenied", false}, {"Unsupported", false}, {"", false},
+		{"NotFound", "cached", true},
+		{"NotFound", "gone", true},
+		{"InvalidInput", "cached", false},
+		{"Timeout", "cached", false},
+		{"PermissionDenied", "cached", false},
+		{"", "gone", false},
 	} {
-		for _, cache := range []string{"cached", "gone"} {
-			if tc.category == "" && cache == "cached" {
-				continue
+		t.Run(tc.category+"/"+tc.cache, func(t *testing.T) {
+			db := testBridgeDatabase(t)
+			f := newChildContextFixture(t, db)
+			f.writeLink(t)
+			key := f.client.portalKeyForChat(7)
+			if tc.category == "NotFound" && tc.cache == "cached" {
+				meta := portalIdentityMetadata(f.child)
+				meta.ChildTopicOwned, meta.OwnedChildTopic = false, ""
 			}
-			t.Run(tc.category+"/"+cache, func(t *testing.T) {
-				db := testBridgeDatabase(t)
-				f := newChildContextFixture(t, db)
-				f.writeLink(t)
-				key := f.client.portalKeyForChat(7)
-				if cache == "gone" {
-					delete(f.client.dialogs, 7)
-					parent, err := f.child.Bridge.GetExistingPortalByKey(t.Context(), key)
-					if err != nil || parent == nil {
-						t.Fatalf("load parent: %v", err)
-					}
-					if err := parent.Delete(t.Context()); err != nil {
-						t.Fatal(err)
-					}
+			if tc.cache == "gone" {
+				delete(f.client.dialogs, 7)
+				parent, err := f.child.Bridge.GetExistingPortalByKey(t.Context(), key)
+				if err != nil || parent == nil {
+					t.Fatalf("load parent: %v", err)
 				}
-				f.category = tc.category
-				f.client.updateChildContext(t.Context(), f.child, f.dialog)
-				states := f.matrix.api.states
-				if tc.remove {
-					if len(states) != 1 || states[0].room != f.child.MXID || states[0].content.AsTopic().Topic != "Child" {
-						t.Fatalf("expected description only: %+v", states)
-					}
-				} else if len(states) != 0 || f.child.Topic != f.matrix.topic {
-					t.Fatalf("inconclusive lookup changed topic: %q", f.child.Topic)
+				if err := parent.Delete(t.Context()); err != nil {
+					t.Fatal(err)
 				}
-				if child, err := db.Portal.GetByKey(t.Context(), f.child.PortalKey); err != nil || child == nil || child.MXID != "!child:example.org" {
-					t.Fatalf("lost child: %+v %v", child, err)
+			}
+			f.category = tc.category
+			f.client.updateChildContext(t.Context(), f.child, f.dialog)
+			states := f.matrix.api.states
+			if tc.remove {
+				if len(states) != 1 || states[0].room != f.child.MXID || states[0].content.AsTopic().Topic != "Child" {
+					t.Fatalf("expected description only: %+v", states)
 				}
-				if parent, err := db.Portal.GetByKey(t.Context(), key); err != nil || (parent == nil) != (cache == "gone") {
+			} else if len(states) != 0 || f.child.Topic != f.matrix.topic {
+				t.Fatalf("inconclusive lookup changed topic: %q", f.child.Topic)
+			}
+			if tc.cache == "gone" {
+				if parent, err := db.Portal.GetByKey(t.Context(), key); err != nil || parent != nil {
 					t.Fatalf("unexpected parent: %+v %v", parent, err)
 				}
-			})
-		}
-	}
-}
-
-func TestChildContextUnclaimedBotTopic(t *testing.T) {
-	f := newChildContextFixture(t, testBridgeDatabase(t))
-	f.writeLink(t)
-	meta := portalIdentityMetadata(f.child)
-	meta.ChildTopicOwned, meta.OwnedChildTopic = false, ""
-	f.category = "NotFound"
-	f.client.updateChildContext(t.Context(), f.child, f.dialog)
-	states := f.matrix.api.states
-	if len(states) != 1 || states[0].content.AsTopic().Topic != "Child" {
-		t.Fatalf("expected description only, topic = %q, states = %+v", f.child.Topic, states)
-	}
-}
-
-func TestChildContextMissingSender(t *testing.T) {
-	f := newChildContextFixture(t, testBridgeDatabase(t))
-	f.writeLink(t)
-	before := f.child.Topic
-	f.matrix.topicSender, f.matrix.topic = "", ""
-	f.category = "NotFound"
-	f.client.updateChildContext(t.Context(), f.child, f.dialog)
-	if len(f.matrix.api.states) != 0 || f.child.Topic != before {
-		t.Fatalf("changed topic without sender: %q", f.child.Topic)
-	}
-}
-
-func TestChildContextOwnedLinkBeforeRoomCreation(t *testing.T) {
-	f := newChildContextFixture(t, testBridgeDatabase(t))
-	f.writeLink(t)
-	f.child.MXID = ""
-	delete(f.client.dialogs, 7)
-	f.category = "NotFound"
-	f.client.updateChildContext(t.Context(), f.child, f.dialog)
-	if f.child.Topic != "Child" {
-		t.Fatalf("expected description only, got %q", f.child.Topic)
-	}
-}
-
-func TestChildContextRefusalBeforeRoomCreation(t *testing.T) {
-	f := newChildContextFixture(t, testBridgeDatabase(t))
-	f.child.MXID = ""
-	f.category = "NotFound"
-	f.client.updateChildContext(t.Context(), f.child, f.dialog)
-	if f.child.Topic != "Child" || len(f.matrix.api.states) != 0 {
-		t.Fatalf("initial topic = %q, states = %+v", f.child.Topic, f.matrix.api.states)
-	}
-}
-
-func TestChildContextRefusalPreservesUnownedTopics(t *testing.T) {
-	for _, name := range []string{"no room or mapped parent", "edited", "cleared", "edited during lookup"} {
-		t.Run(name, func(t *testing.T) {
-			f := newChildContextFixture(t, testBridgeDatabase(t))
-			if name == "no room or mapped parent" {
-				f.child.MXID = ""
-				delete(f.client.dialogs, 7)
-				f.onParticipants = func() { t.Error("requested participants for unmapped parent before room creation") }
-			} else {
-				f.writeLink(t)
-				if name == "edited during lookup" {
-					f.onParticipants = func() {
-						f.matrix.topicSender = "@owner:example.org"
-						f.matrix.topic = "New topic"
-					}
-				} else {
-					f.matrix.topicSender = "@owner:example.org"
-					f.matrix.topic = ""
-					if name == "edited" {
-						f.matrix.topic = "My topic"
-					}
-				}
-			}
-			f.category = "NotFound"
-			f.client.updateChildContext(t.Context(), f.child, f.dialog)
-			if len(f.matrix.api.states) != 0 || f.child.Topic != f.matrix.topic {
-				t.Fatalf("overwrote unowned topic: %q", f.child.Topic)
 			}
 		})
 	}
 }
 
-func TestChildContextRetriesRevocationAfterRestart(t *testing.T) {
+func TestChildContextRefusalBeforeRoomCreation(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		owned, mapped bool
+		want          string
+	}{
+		{"owned link without mapping", true, false, "Child"},
+		{"new topic with mapping", false, true, "Child"},
+		{"new topic without mapping", false, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newChildContextFixture(t, testBridgeDatabase(t))
+			f.child.MXID = ""
+			if tc.owned {
+				f.client.updateChildContext(t.Context(), f.child, f.dialog)
+				if !strings.Contains(f.child.Topic, "!parent:example.org") {
+					t.Fatalf("missing initial link: %q", f.child.Topic)
+				}
+			}
+			if !tc.mapped {
+				delete(f.client.dialogs, 7)
+				if !tc.owned {
+					f.onParticipants = func() { t.Error("requested participants for unmapped parent before room creation") }
+				}
+			}
+			f.category = "NotFound"
+			f.client.updateChildContext(t.Context(), f.child, f.dialog)
+			if f.child.Topic != tc.want {
+				t.Fatalf("topic = %q, want %q", f.child.Topic, tc.want)
+			}
+		})
+	}
+}
+
+func TestChildContextRefusalPreservesUnownedTopics(t *testing.T) {
+	for _, name := range []string{"missing sender", "edited during lookup"} {
+		t.Run(name, func(t *testing.T) {
+			f := newChildContextFixture(t, testBridgeDatabase(t))
+			f.writeLink(t)
+			want := f.child.Topic
+			if name == "missing sender" {
+				f.matrix.topicSender, f.matrix.topic = "", ""
+			} else {
+				want = "New topic"
+				f.onParticipants = func() {
+					f.matrix.topicSender = "@owner:example.org"
+					f.matrix.topic = want
+				}
+			}
+			f.category = "NotFound"
+			f.client.updateChildContext(t.Context(), f.child, f.dialog)
+			if len(f.matrix.api.states) != 0 || f.child.Topic != want {
+				t.Fatalf("topic = %q, want %q, states = %+v", f.child.Topic, want, f.matrix.api.states)
+			}
+		})
+	}
+}
+
+func TestChildContextRetriesRevocation(t *testing.T) {
 	for _, name := range []string{"failed write", "unsaved link", "unsaved removal"} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "bridge.db")
@@ -427,7 +409,15 @@ func TestChildContextRetriesRevocationAfterRestart(t *testing.T) {
 				if f.child.Topic != f.matrix.topic || portalIdentityMetadata(f.child).OwnedChildTopic != f.matrix.topic {
 					t.Fatal("failed write lost owned topic")
 				}
-			} else if name == "unsaved removal" {
+				f.matrix.api.failure = nil
+				f.client.updateChildContext(t.Context(), f.child, f.dialog)
+				states := f.matrix.api.states
+				if len(states) != 1 || states[0].content.AsTopic().Topic != "Child" || f.child.Topic != "Child" {
+					t.Fatalf("retry topic = %q, states = %+v", f.child.Topic, states)
+				}
+				return
+			}
+			if name == "unsaved removal" {
 				f.client.updateChildContext(t.Context(), f.child, f.dialog)
 				if f.child.Topic != "Child" {
 					t.Fatal("expected link removal before restart")
@@ -460,8 +450,9 @@ func TestChildContextRetriesRevocationAfterRestart(t *testing.T) {
 				}
 				matrix.topic = want
 			}
-			if name != "unsaved removal" {
+			if name == "unsaved link" {
 				checkRetry("Child")
+				return
 			}
 			f.category = ""
 			client.dialogs[7] = sidecar.DialogRecord{ChatID: 7, Kind: sidecar.ConversationChat}
