@@ -734,6 +734,7 @@ func TestThreadRoomInheritsTheParentsMute(t *testing.T) {
 		{"muted parent, subthread", child, sidecar.DialogRecord{NotificationMode: &none}, true},
 		{"muted parent, original deleted", deleted, sidecar.DialogRecord{NotificationMode: &none}, true},
 		{"own mute", muted, sidecar.DialogRecord{}, true},
+		{"stored all, cached without setting", child, sidecar.DialogRecord{NotificationMode: &none}, false},
 		{"own all", loud, sidecar.DialogRecord{NotificationMode: &none}, false},
 		{"channel default", channel, sidecar.DialogRecord{NotificationMode: &none}, true},
 		{"stored grandparent", nested, sidecar.DialogRecord{ParentChatID: int64Ptr(8)}, true},
@@ -766,6 +767,9 @@ func TestThreadRoomInheritsTheParentsMute(t *testing.T) {
 				b.inline.dialogs[parent.ChatID] = parent
 			}
 			b.rememberDialog(tc.dialog)
+			if tc.name == "stored all, cached without setting" {
+				b.inline.dialogs[70] = loud
+			}
 			if !tc.dialog.StructureKnown {
 				b.inline.dialogs[70] = child
 				if tc.name == "only ID, channel default" {

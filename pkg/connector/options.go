@@ -238,13 +238,13 @@ func (ic *InlineClient) inheritedMute(ctx context.Context, chatID int64) (bool, 
 		return ic.mutedAtCreation(dialog), nil
 	}
 	for depth := 0; depth < 16; depth++ {
-		// Parent settings in the cache can lag behind a mute from Matrix.
-		if depth > 0 || !ok || !dialog.StructureKnown {
-			var err error
-			dialog, _, err = ic.storedDialog(ctx, chatID)
-			if err != nil {
-				return false, err
-			}
+		// Use the cached child only if the adapter has no record of it.
+		stored, known, err := ic.storedDialog(ctx, chatID)
+		if err != nil {
+			return false, err
+		}
+		if known || !ok || depth > 0 {
+			dialog = stored
 		}
 		if depth == 0 && ic.mutedAtCreation(dialog) {
 			return true, nil
