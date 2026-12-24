@@ -701,8 +701,8 @@ func TestReadsKeepAChatAndItsThreadsApart(t *testing.T) {
 
 func TestBackfillBringsThreadsAlong(t *testing.T) {
 	b := newThreadBridge(t)
-	b.reply(71, 500)
-	b.reply(72, 501)
+	mustNoError(t)(b.UserLogin.Bridge.DB.Message.DeleteAllParts(t.Context(), "42", "7/11")) // Matrix lacks the original.
+	b.inline.messages[70] = []sidecar.MessageRecord{textMessage(70, 71, 500), textMessage(70, 72, 501)}
 	messages, _, err := b.backfillMessagesFromHistory(t.Context(), b.room, []sidecar.MessageRecord{b.original()})
 	if err != nil || len(messages) != 1 || !messages[0].ShouldBackfillThread {
 		t.Fatalf("backfill = %+v, %v; want the original with its thread", messages, err)

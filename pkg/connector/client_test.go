@@ -1608,3 +1608,22 @@ func TestBackfillDuplicatesAcrossRestart(t *testing.T) {
 	}
 	b.wantBackfill()
 }
+
+func TestBackfillMappedMediaOverlap(t *testing.T) {
+	b := newThreadBridge(t)
+	b.setLoggedIn(true)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	unseen := textMessage(7, 10, 90)
+	photo := textMessage(7, 11, 100) // Already mapped to $root by newThreadBridge.
+	photo.Content = sidecar.MessageContent{Type: "media", Kind: "photo", URL: server.URL + "/photo.jpg"}
+	b.inline.messages[7] = []sidecar.MessageRecord{unseen, photo}
+	b.UserLogin.Bridge.Config.Backfill.Queue.BatchSize = 2
+	task := &database.BackfillTask{PortalKey: b.room.PortalKey, UserLoginID: "42", Cursor: "7/12"}
+	_, err := b.room.Internal().DoBackwardsBackfill(t.Context(), b.UserLogin, task, nil)
+	mustNoError(t)(err)
+	b.wantBackfill(unseen)
+}
