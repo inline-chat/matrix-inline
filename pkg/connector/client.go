@@ -1817,30 +1817,46 @@ func (ic *InlineClient) FetchMessages(ctx context.Context, params bridgev2.Fetch
 		return nil, errors.New("Inline backfill returned an empty nonterminal page")
 	}
 	hasMore := page.HasMore && cursor != ""
+	messages, err = withBackfillAnchor(ctx, messages, params)
+	if err != nil {
+		return nil, err
+	}
 	return &bridgev2.FetchMessagesResponse{
-		Messages:                withBackfillAnchor(messages, params),
-		AggressiveDeduplication: true,
-		Cursor:                  cursor,
-		HasMore:                 hasMore,
-		Forward:                 params.Forward,
-		MarkRead:                false,
+		Messages: messages,
+		Cursor:   cursor,
+		HasMore:  hasMore,
+		Forward:  params.Forward,
+		MarkRead: false,
 	}, nil
 }
 
-// Inline selects pages by ID, so sender clocks can put messages past the
-// anchor time. Put the anchor at the edge mautrix v0.33.0 scans first.
-// This temporarily breaks time order, but cutoffMessages stops trimming
-// at the anchor and removes it by ID before the page is used.
-func withBackfillAnchor(messages []*bridgev2.BackfillMessage, params bridgev2.FetchMessagesParams) []*bridgev2.BackfillMessage {
+func withBackfillAnchor(ctx context.Context, messages []*bridgev2.BackfillMessage, params bridgev2.FetchMessagesParams) ([]*bridgev2.BackfillMessage, error) {
+	// Leave fully mapped pages empty so mautrix advances the cursor without a cutoff error.
+	portal := params.Portal
+	unseen := messages[:0]
+	for _, msg := range messages {
+		existing, err := portal.Bridge.DB.Message.GetFirstPartByID(ctx, portal.Receiver, msg.ID)
+		if err != nil {
+			return nil, fmt.Errorf("check backfill message %s: %w", msg.ID, err)
+		}
+		if existing == nil {
+			unseen = append(unseen, msg)
+		}
+	}
+
+	// Inline selects pages by ID, so sender clocks can put messages past the
+	// anchor time. Put the anchor at the edge mautrix v0.33.0 scans first.
+	// This temporarily breaks time order, but cutoffMessages stops trimming
+	// at the anchor and removes it by ID before the page is used.
 	anchor := params.AnchorMessage
-	if anchor == nil || len(messages) == 0 {
-		return messages
+	if anchor == nil || len(unseen) == 0 {
+		return unseen, nil
 	}
 	msg := &bridgev2.BackfillMessage{ID: anchor.ID, Timestamp: anchor.Timestamp}
 	if params.Forward {
-		return append([]*bridgev2.BackfillMessage{msg}, messages...)
+		return append([]*bridgev2.BackfillMessage{msg}, unseen...), nil
 	}
-	return append(messages, msg)
+	return append(unseen, msg), nil
 }
 
 func historyRequestForBackfill(params bridgev2.FetchMessagesParams) (sidecar.HistoryRequest, error) {

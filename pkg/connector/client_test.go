@@ -267,12 +267,11 @@ func TestFetchMessagesUsesSidecarHistory(t *testing.T) {
 	}))
 	defer server.Close()
 
-	ic := &InlineClient{
-		Sidecar: sidecar.NewClient(server.URL),
-		users:   make(map[int64]sidecar.UserRecord),
-	}
+	b := newThreadBridge(t)
+	ic := b.InlineClient
+	ic.Sidecar = sidecar.NewClient(server.URL)
 	resp, err := ic.FetchMessages(context.Background(), bridgev2.FetchMessagesParams{
-		Portal: testPortal("7"),
+		Portal: b.room,
 		Cursor: networkid.PaginationCursor("7/21"),
 		Count:  2,
 	})
@@ -1603,8 +1602,9 @@ func TestBackfillDuplicatesAcrossRestart(t *testing.T) {
 	// Replay the page after restart. Only 7/9 matches the anchor ID.
 	task := &database.BackfillTask{PortalKey: b.room.PortalKey, UserLoginID: "42", Cursor: "7/11"}
 	_, err := b.room.Internal().DoBackwardsBackfill(ctx, b.UserLogin, task, nil)
-	if err == nil || !strings.Contains(err.Error(), "no messages left") {
-		t.Fatalf("duplicate page error = %v", err)
+	must(err)
+	if task.Cursor != "7/9" {
+		t.Fatalf("duplicate page cursor = %q, want 7/9", task.Cursor)
 	}
 	b.wantBackfill()
 }

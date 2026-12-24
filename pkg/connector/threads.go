@@ -650,10 +650,13 @@ func (ic *InlineClient) fetchThreadMessages(ctx context.Context, params bridgev2
 	if err != nil {
 		return nil, err
 	}
+	messages, err = withBackfillAnchor(ctx, messages, params)
+	if err != nil {
+		return nil, err
+	}
 	return &bridgev2.FetchMessagesResponse{
-		Messages:                withBackfillAnchor(messages, params),
-		AggressiveDeduplication: true,
-		Forward:                 true,
+		Messages: messages,
+		Forward:  true,
 	}, nil
 }
 
