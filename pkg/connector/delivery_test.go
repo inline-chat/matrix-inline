@@ -242,19 +242,29 @@ func TestFrameworkBackgroundResultCannotCommitDelivery(t *testing.T) {
 	}
 }
 
-func TestPrivateReadTransportDoesNotClearManualUnread(t *testing.T) {
+func TestPrivateReadTransportPreservesThreadsAndManualUnread(t *testing.T) {
 	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		if r.Method != "POST" || !strings.HasSuffix(r.URL.Path, "/read_markers") {
+		if r.Method != "POST" {
 			t.Errorf("unexpected read side effect: %s %s", r.Method, r.URL.Path)
 		}
 		var request map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Error(err)
 		}
-		if request["m.read.private"] != "$safe" || request["m.fully_read"] != "$safe" {
-			t.Errorf("missing private markers: %+v", request)
+		switch calls {
+		case 1:
+			if !strings.HasSuffix(r.URL.Path, "/receipt/m.read.private/$safe") || request["thread_id"] != "main" {
+				t.Errorf("expected private main timeline receipt: %s %+v", r.URL.Path, request)
+			}
+		case 2:
+			if !strings.HasSuffix(r.URL.Path, "/read_markers") || request["m.fully_read"] != "$safe" {
+				t.Errorf("expected fully-read marker: %s %+v", r.URL.Path, request)
+			}
+		}
+		if _, unthreaded := request["m.read.private"]; unthreaded {
+			t.Error("unthreaded receipt would clear unread replies")
 		}
 		if _, public := request["m.read"]; public {
 			t.Error("source receipt exposed publicly")
@@ -284,7 +294,7 @@ func TestPrivateReadTransportDoesNotClearManualUnread(t *testing.T) {
 	if err := writePrivateReadMarkers(t.Context(), intent, "!room:example.org", "$safe"); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 1 {
+	if calls != 2 {
 		t.Fatalf("receipt made %d writes", calls)
 	}
 }

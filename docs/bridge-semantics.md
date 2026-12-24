@@ -83,8 +83,7 @@ and reading a thread the account never opened changes nothing in Inline.
 - Inline keeps separate reads for a chat and its threads. Reading the chat in
   Matrix leaves its threads unread in Inline. A receipt on a thread message that
   isn't limited to that thread also reads the chat up to that point.
-- Reading the chat in Inline clears everything before that point in the Matrix
-  room, thread messages included.
+- Reading the chat in Inline leaves its threads unread in Matrix.
 
 Inline doesn't tell Matrix clients which threads the account follows. Each
 client decides which threads notify.

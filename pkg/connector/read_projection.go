@@ -248,13 +248,16 @@ func writePrivateThreadRead(ctx context.Context, puppet *appservice.IntentAPI, r
 }
 
 func writePrivateReadMarkers(ctx context.Context, puppet *appservice.IntentAPI, room id.RoomID, target id.EventID) error {
+	// A receipt in /read_markers would also mark replies in every thread read.
+	if err := writePrivateThreadRead(ctx, puppet, room, id.EventID(event.ReadReceiptThreadMain), target); err != nil {
+		return err
+	}
 	extra := map[string]any{}
 	puppet.AddDoublePuppetValue(extra)
 	// Bypass ASIntent.MarkRead: it sends a public receipt and can also clear
 	// marked-unread. These private markers leave the user's unread flag alone.
 	return puppet.SetReadMarkers(ctx, room, &mautrix.ReqSetReadMarkers{
-		ReadPrivate: target, FullyRead: target,
-		BeeperReadPrivateExtra: extra, BeeperFullyReadExtra: extra,
+		FullyRead: target, BeeperFullyReadExtra: extra,
 	})
 }
 
