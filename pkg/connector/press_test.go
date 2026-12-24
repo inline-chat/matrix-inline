@@ -48,7 +48,7 @@ func TestPressCommand(t *testing.T) {
 			return
 		}
 		requests <- req
-		result := sidecar.PressButtonResult{Label: req.Label}
+		var result sidecar.PressButtonResult
 		switch req.Label {
 		case "Delete":
 			result.RequiresConfirmation = true
@@ -66,9 +66,10 @@ func TestPressCommand(t *testing.T) {
 	}))
 	defer server.Close()
 	b.Sidecar = sidecar.NewClient(server.URL)
+	sender := b.UserLogin.UserMXID
 	run := func(command string, rel *event.RelatesTo) {
 		t.Helper()
-		bot.command = &event.Event{Type: event.EventMessage, Content: event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgText, Body: "!test " + command, RelatesTo: rel}}}
+		bot.command = &event.Event{Sender: sender, Type: event.EventMessage, Content: event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgText, Body: "!test " + command, RelatesTo: rel}}}
 		br.Commands.Handle(t.Context(), b.room.MXID, "$cmd", b.UserLogin.User, command, rel.GetReplyTo())
 	}
 	check := func(thread id.EventID, want string, outcome event.MessageStatus) {
@@ -129,6 +130,10 @@ func TestPressCommand(t *testing.T) {
 	bot.command = nil
 	br.Commands.Handle(t.Context(), b.room.MXID, "$cmd", b.UserLogin.User, "ipress Approve", "$root")
 	check("", "Couldn't read your command. Nothing was pressed.", event.MessageStatusFail)
+	sender = "@admin:example.org"
+	run("ipress Approve", root)
+	check("", unavailable, event.MessageStatusFail)
+	sender = b.UserLogin.UserMXID
 	b.UserLogin.UserMXID = "@other:example.org"
 	run("ipress Approve", root)
 	check("", unavailable, event.MessageStatusFail)
@@ -161,12 +166,14 @@ func TestPressReadTraversal(t *testing.T) {
 	quoted := &event.Event{ID: "$quoted", Type: event.EventMessage, Content: event.Content{Parsed: &event.MessageEventContent{
 		Body: "> <@bot:example.org> Deploy?\n\n!custom ipress Approve", Format: event.FormatHTML, FormattedBody: "<mx-reply>Deploy?</mx-reply>!custom ipress Approve", RelatesTo: (&event.RelatesTo{}).SetReplyTo("$root"),
 	}}}
+	edited := &event.Event{ID: "$edit", Type: event.EventMessage, Content: event.Content{VeryRaw: json.RawMessage(`{"body":"* !custom ipress Deny","m.new_content":{"body":"!custom ipress Deny","msgtype":"m.text"}}`)}}
 	encrypted := &event.Event{ID: "$cmd", Type: event.EventEncrypted}
 	for _, tc := range []struct {
 		evt  *event.Event
 		pass bool
 	}{
-		{cmd, true}, {encrypted, true}, {quoted, true}, {&event.Event{ID: "$failed", Type: event.EventMessage, Content: event.Content{Parsed: &event.MessageEventContent{Body: "ordinary message"}}}, false},
+		{cmd, true}, {encrypted, true}, {quoted, true}, {edited, true},
+		{&event.Event{ID: "$failed", Type: event.EventMessage, Content: event.Content{Parsed: &event.MessageEventContent{Body: "ordinary message"}}}, false},
 		{&event.Event{ID: "$unknown", Type: event.EventSticker}, false}, {&event.Event{ID: "$unreadable", Type: event.EventEncrypted}, false},
 	} {
 		timeline := []*event.Event{tc.evt, {ID: "$notice", Type: event.EventMessage, Sender: bot.GetMXID()}, {ID: "$root", Type: event.EventMessage}}

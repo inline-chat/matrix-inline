@@ -1054,19 +1054,20 @@ async fn press_button(
         .into_iter()
         .flat_map(|a| a.rows)
         .flat_map(|r| r.actions)
-        .filter(|b| {
-            b.text == request.label
-                && matches!(b.action, Some(proto::message_action::Action::Callback(_)))
-        });
-    let (Some(button), None) = (matches.next(), matches.next()) else {
-        return Err(BackendError::new(
-            Category::InvalidInput,
-            "expected exactly one matching callback",
-        )
-        .into());
+        .filter(|b| b.text == request.label);
+    let button = match (matches.next(), matches.next()) {
+        (Some(b), None) if matches!(b.action, Some(proto::message_action::Action::Callback(_))) => {
+            b
+        }
+        _ => {
+            return Err(BackendError::new(
+                Category::InvalidInput,
+                "expected a unique label for a callback",
+            )
+            .into());
+        }
     };
     let result = PressButtonResult {
-        label: button.text,
         requires_confirmation: button.confirm.is_some(),
     };
     if result.requires_confirmation {
@@ -1610,8 +1611,8 @@ mod tests {
                         assert_eq!(method, proto::Method::GetMessages);
                         assert_eq!(get.peer_id, peer_id);
                         assert_eq!(get.message_ids, vec![11]);
-                        let callback = |name: &str| proto::MessageAction {
-                            action_id: name.into(),
+                        let callback = |id: &str, name: &str| proto::MessageAction {
+                            action_id: id.into(),
                             text: name.into(),
                             action: Some(Action::Callback(Default::default())),
                             ..Default::default()
@@ -1621,22 +1622,20 @@ mod tests {
                                 actions: vec![
                                     proto::MessageAction {
                                         confirm: Some(Default::default()),
-                                        ..callback("Delete")
+                                        ..callback("delete", "Delete")
                                     },
                                     proto::MessageAction {
                                         action: Some(Action::CopyText(Default::default())),
-                                        ..callback("Approve now ✅")
+                                        ..callback("copy", "Mixed")
                                     },
-                                    callback("Repeat"),
+                                    callback("first", "Repeat"),
                                 ],
                             },
                             proto::MessageActionRow {
                                 actions: vec![
-                                    callback("Repeat"),
-                                    proto::MessageAction {
-                                        text: "Approve now ✅".into(),
-                                        ..callback("Approve")
-                                    },
+                                    callback("second", "Repeat"),
+                                    callback("mixed", "Mixed"),
+                                    callback("Approve", "Approve now ✅"),
                                 ],
                             },
                         ];
@@ -1682,26 +1681,17 @@ mod tests {
                 },
             )
         };
-        for label in ["Missing", "Repeat", "approve now ✅"] {
+        for label in ["Missing", "Repeat", "Mixed", "approve now ✅"] {
             assert!(
                 matches!(press(label).await, Err(ClientRequestError::Backend(e)) if e.category == Category::InvalidInput)
             );
         }
         assert_eq!(
-            press("Delete").await.unwrap(),
-            PressButtonResult {
-                label: "Delete".into(),
-                requires_confirmation: true
-            }
+            serde_json::to_value(press("Delete").await.unwrap()).unwrap(),
+            serde_json::json!({"requires_confirmation": true})
         );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
-        assert_eq!(
-            press("Approve now ✅").await.unwrap(),
-            PressButtonResult {
-                label: "Approve now ✅".into(),
-                requires_confirmation: false
-            }
-        );
+        assert!(!press("Approve now ✅").await.unwrap().requires_confirmation);
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
         for category in [Category::PermissionDenied, Category::Internal] {
             assert!(

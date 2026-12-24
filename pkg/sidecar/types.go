@@ -579,8 +579,7 @@ type PressButtonRequest struct {
 }
 
 type PressButtonResult struct {
-	Label                string `json:"label"`
-	RequiresConfirmation bool   `json:"requires_confirmation"`
+	RequiresConfirmation bool `json:"requires_confirmation"`
 }
 
 type DeleteMessageRequest struct {

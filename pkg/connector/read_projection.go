@@ -396,6 +396,9 @@ func (scope readScope) isBridgeEvent(ctx context.Context, evt *event.Event) bool
 	}
 	// Match bridgev2's command routing, including quoted replies.
 	msg := evt.Content.AsMessage()
+	if msg.NewContent != nil {
+		msg = msg.NewContent
+	}
 	msg.RemoveReplyFallback()
 	msg.RemovePerMessageProfileFallback()
 	return strings.HasPrefix(msg.Body, br.Config.CommandPrefix)

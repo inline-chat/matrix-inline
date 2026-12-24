@@ -55,7 +55,7 @@ func fnInlinePress(ce *commands.Event) {
 	}
 	const unavailable = "That message isn't bridged to your Inline account."
 	login, _, err := ce.Portal.FindPreferredLogin(ce.Ctx, ce.User, false)
-	if err != nil || login == nil {
+	if err != nil || login == nil || login.UserMXID != evt.Sender {
 		fail(unavailable)
 		return
 	}
@@ -87,8 +87,8 @@ func fnInlinePress(ce *commands.Event) {
 		return
 	}
 	if result.RequiresConfirmation {
-		fail(fmt.Sprintf("“%s” asks for confirmation. Press it in Inline.", result.Label))
+		fail(fmt.Sprintf("“%s” asks for confirmation. Press it in Inline.", label))
 		return
 	}
-	reply(fmt.Sprintf("Pressed “%s”.", result.Label))
+	reply(fmt.Sprintf("Pressed “%s”.", label))
 }

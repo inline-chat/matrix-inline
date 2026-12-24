@@ -323,8 +323,6 @@ pub struct PressButtonRequest {
 /// The current button and its delivery status.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PressButtonResult {
-    /// Current button text.
-    pub label: String,
     /// The button asks for confirmation and was not pressed.
     pub requires_confirmation: bool,
 }
