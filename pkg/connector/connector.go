@@ -102,6 +102,7 @@ type MessageMetadata struct {
 type PortalMetadata struct {
 	HistoryCheckpoint      int64                     `json:"history_checkpoint,omitempty"`
 	ChildTopicOwned        bool                      `json:"child_topic_owned,omitempty"`
+	AutoDeletePeriod       int32                     `json:"auto_delete_period,omitempty"`
 	OwnedChildTopic        string                    `json:"owned_child_topic,omitempty"`
 	UserTopic              bool                      `json:"user_topic,omitempty"`
 	InlineParentChatID     *int64                    `json:"inline_parent_chat_id,omitempty"`

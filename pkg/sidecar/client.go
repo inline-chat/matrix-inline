@@ -252,6 +252,14 @@ func (c *Client) CreateReplyThread(ctx context.Context, request CreateReplyThrea
 	return &chat, nil
 }
 
+func (c *Client) AutoDeletePeriods(ctx context.Context, request AutoDeletePeriodsRequest) (*AutoDeletePeriodsPage, error) {
+	var result AutoDeletePeriodsPage
+	if err := c.doRPC(ctx, http.MethodPost, "/rpc/chats/auto-delete", request, "auto_delete_periods", &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 // ReplyThreadAnchor finds the message a reply thread hangs off without opening
 // the thread.
 func (c *Client) ReplyThreadAnchor(ctx context.Context, request ReplyThreadAnchorRequest) (*ReplyThreadAnchorResult, error) {

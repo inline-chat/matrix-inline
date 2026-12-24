@@ -100,6 +100,7 @@ func (api *identityMatrixAPI) SendState(_ context.Context, room id.RoomID, typ e
 type identityMatrixConnector struct {
 	bridgev2.MatrixConnector
 	api         *identityMatrixAPI
+	topicReads  int
 	topicSender id.UserID
 	topic       string
 }
@@ -111,6 +112,7 @@ func (matrix *identityMatrixConnector) GetCapabilities() *bridgev2.MatrixCapabil
 	return &bridgev2.MatrixCapabilities{}
 }
 func (matrix *identityMatrixConnector) GetStateEvent(_ context.Context, _ id.RoomID, typ event.Type, _ string) (*event.Event, error) {
+	matrix.topicReads++
 	sender := matrix.topicSender
 	if sender == "" {
 		sender = matrix.api.GetMXID()
@@ -389,5 +391,150 @@ func TestOfflineUserClearedTopicIsNotReplaced(t *testing.T) {
 	client.updateChildContext(t.Context(), portal, sidecar.DialogRecord{ChatID: 8, StructureKnown: true, Description: stringPtr("New source description")})
 	if portal.Topic != "" || !portal.Metadata.(*PortalMetadata).UserTopic {
 		t.Fatal("offline user-cleared topic was overwritten")
+	}
+	meta := portal.Metadata.(*PortalMetadata)
+	meta.UserTopic, meta.AutoDeletePeriod = false, 86400
+	dialog := sidecar.DialogRecord{ChatID: 8, StructureKnown: true}
+	for _, edit := range []string{"Edited offline", "", autoDeleteWarning(86400) + " Keep this."} {
+		matrix.topic = edit
+		client.updateChildContext(t.Context(), portal, dialog)
+		want := autoDeleteWarning(86400)
+		if edit != "" {
+			want = edit + "\n\n" + want
+		}
+		if portal.Topic != want || !meta.UserTopic {
+			t.Fatalf("offline edit %q: got %q, want %q", edit, portal.Topic, want)
+		}
+	}
+}
+
+func TestAutoDeleteTopic(t *testing.T) {
+	for _, dialog := range []sidecar.DialogRecord{
+		{ChatID: 7, StructureKnown: true, Kind: sidecar.ConversationChat},
+		{ChatID: 7, StructureKnown: true, Kind: sidecar.ConversationDirectMessage, PeerUserID: int64Ptr(2)},
+	} {
+		t.Run(string(dialog.Kind), func(t *testing.T) {
+			b := newThreadBridge(t)
+			b.rememberDialog(dialog)
+			bridge, api := identityTestBridge(t, testBridgeDatabase(t))
+			matrix := bridge.Matrix.(*identityMatrixConnector)
+			api.MatrixAPI = b.matrix.BotIntent()
+			matrix.MatrixConnector = b.matrix
+			b.UserLogin.Bridge.Network = bridge.Network
+			b.UserLogin.Bridge.Bot, b.UserLogin.Bridge.Matrix = api, bridge.Matrix
+			const week = "Auto-delete is on: Inline deletes messages here for everyone after 7 days. Reply threads under a deleted message are deleted too, even if they have recent replies."
+			steps := []struct {
+				after, next  int64
+				days         int32
+				want         string
+				reads, sends int
+			}{
+				{0, 7, 7, week, 1, 1},
+				{7, 7, -1, week, 0, 0},
+				{7, 0, 0, week, 0, 0},
+				{0, 0, 7, week, 0, 0},
+				{0, 0, 1, week, 1, 0},
+				{0, 0, 1, autoDeleteWarning(86400), 1, 1},
+				{0, 0, 30, autoDeleteWarning(30 * 86400), 1, 1},
+				{0, 0, 0, "", 1, 1},
+			}
+			for _, step := range steps {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var req sidecar.AutoDeletePeriodsRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.AfterChatID != step.after || r.URL.Path != "/rpc/chats/auto-delete" {
+						t.Errorf("request %s %+v: %v", r.URL.Path, req, err)
+					}
+					if step.days < 0 {
+						writeConnectorSidecarError(t, w, "Network", "offline")
+						return
+					}
+					page := sidecar.AutoDeletePeriodsPage{NextAfterChatID: step.next}
+					if step.after == 0 {
+						page.Chats = []sidecar.AutoDeletePeriod{{ChatID: 7, Period: step.days * 86400}}
+					}
+					writeConnectorSidecarResult(t, w, "auto_delete_periods", page)
+				}))
+				b.Sidecar = sidecar.NewClient(server.URL)
+				matrix.topic, matrix.topicReads = b.room.Topic, 0
+				api.states, api.failure = nil, nil
+				if step.reads > step.sends {
+					api.failure = errors.New("send failed")
+				}
+				b.syncAutoDelete(t.Context())
+				server.Close()
+				sends := 0
+				for _, state := range api.states {
+					if state.typ == event.StateTopic {
+						sends++
+					}
+				}
+				if b.room.Topic != step.want || matrix.topicReads != step.reads || sends != step.sends || b.autoDeleteCursor != step.next {
+					t.Fatalf("days %d: topic %q, reads %d, sends %d, cursor %d; want %+v", step.days, b.room.Topic, matrix.topicReads, sends, b.autoDeleteCursor, step)
+				}
+			}
+		})
+	}
+}
+
+func TestAutoDeleteRestart(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "bridge.db")
+	key := networkid.PortalKey{ID: "8", Receiver: "1"}
+	dialog := sidecar.DialogRecord{ChatID: 8, StructureKnown: true, Description: stringPtr("Notes")}
+	client := &InlineClient{}
+	must := mustNoError(t)
+	db := openTestBridgeDatabase(t, path)
+	portal := &bridgev2.Portal{Portal: &database.Portal{PortalKey: key, Metadata: &PortalMetadata{}}}
+	client.updateTopic(ctx, portal, dialog, 86400)
+	must(db.Portal.Insert(ctx, portal.Portal))
+	must(db.RawDB.Close())
+	db = openTestBridgeDatabase(t, path)
+	defer db.RawDB.Close()
+	stored, err := db.Portal.GetByKey(ctx, key)
+	must(err)
+	portal = &bridgev2.Portal{Portal: stored}
+	client.updateChildContext(ctx, portal, dialog)
+	if portal.Topic != "Notes\n\n"+autoDeleteWarning(86400) {
+		t.Fatalf("restart: %q", portal.Topic)
+	}
+	client.updateTopic(ctx, portal, dialog, 0)
+	if portal.Topic != "Notes" {
+		t.Fatalf("off while stopped: %q", portal.Topic)
+	}
+}
+
+func TestAutoDeleteUnresolvedParentAndUserTopic(t *testing.T) {
+	client := &InlineClient{}
+	portal := testPortal("8")
+	dialog := sidecar.DialogRecord{ChatID: 8, StructureKnown: true, ParentChatID: int64Ptr(7), Description: stringPtr("New description")}
+	const base = "Notes\n\nParent conversation: Project — https://matrix.to/#/!parent:example.org"
+	meta := &PortalMetadata{ChildTopicOwned: true, OwnedChildTopic: base}
+	portal.Metadata, portal.Topic = meta, base
+	for _, days := range []int32{7, 1, 0} {
+		client.updateTopic(t.Context(), portal, dialog, days*86400)
+		want := base
+		if days > 0 {
+			want += "\n\n" + autoDeleteWarning(days*86400)
+		}
+		if portal.Topic != want {
+			t.Fatalf("days %d: %q", days, portal.Topic)
+		}
+	}
+	for _, topic := range []string{"My topic", "", autoDeleteWarning(86400) + " Keep this."} {
+		_, err := client.HandleMatrixRoomTopic(t.Context(), &bridgev2.MatrixRoomTopic{MatrixEventBase: bridgev2.MatrixEventBase[*event.TopicEventContent]{Portal: portal, Content: &event.TopicEventContent{Topic: topic}}})
+		mustNoError(t)(err)
+		for _, days := range []int32{0, 1, 0, 7, 0} {
+			client.updateTopic(t.Context(), portal, dialog, days*86400)
+			want := topic
+			if days > 0 {
+				if topic != "" {
+					want += "\n\n"
+				}
+				want += autoDeleteWarning(days * 86400)
+			}
+			if portal.Topic != want || !meta.UserTopic || meta.ChildTopicOwned {
+				t.Fatalf("user topic %q, want %q", portal.Topic, want)
+			}
+		}
 	}
 }

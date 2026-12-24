@@ -107,6 +107,7 @@ type InlineClient struct {
 	workspaceStateMu       sync.Mutex
 	navigationMu           sync.Mutex
 	identityRetryCursor    int64
+	autoDeleteCursor       int64
 	readProjectionMu       sync.Mutex
 	readProjectionCursor   int64
 	readProjectionAttempts map[int64]time.Time
@@ -1024,6 +1025,31 @@ func (ic *InlineClient) startSidecarLoopsFor(ctx context.Context, retry *connect
 	go ic.consumeSidecarEvents(runCtx)
 }
 
+// Walk one page per successful dialog pass, independently of dialog detail work.
+func (ic *InlineClient) syncAutoDelete(ctx context.Context) {
+	page, err := ic.Sidecar.AutoDeletePeriods(ctx, sidecar.AutoDeletePeriodsRequest{AfterChatID: ic.autoDeleteCursor})
+	if err != nil {
+		ic.UserLogin.Bridge.Log.Warn().Err(err).Msg("Inline auto-delete period sync failed")
+		return
+	}
+	ic.autoDeleteCursor = page.NextAfterChatID
+	for _, chat := range page.Chats {
+		dialog, ok := ic.cachedDialog(chat.ChatID)
+		if !ok || !ic.shouldProjectDialog(dialog) {
+			continue
+		}
+		if hasRoom, err := ic.hasMatrixRoom(ctx, chat.ChatID); err != nil || !hasRoom {
+			continue
+		}
+		ic.queueTopicUpdate(chat.ChatID, func(ctx context.Context, portal *bridgev2.Portal) bool {
+			if portalIdentityMetadata(portal).AutoDeletePeriod == chat.Period {
+				return false
+			}
+			return ic.updateTopic(ctx, portal, dialog, chat.Period)
+		})
+	}
+}
+
 func (ic *InlineClient) syncDialogLoop(ctx context.Context) {
 	defer ic.wg.Done()
 	var lastLiveRefresh time.Time
@@ -1045,6 +1071,9 @@ func (ic *InlineClient) syncDialogLoop(ctx context.Context) {
 			err = ic.recoverBridgeState(ctx)
 		} else {
 			err = ic.syncDialogs(ctx, refreshLive)
+			if err == nil {
+				ic.syncAutoDelete(ctx)
+			}
 		}
 		if err == nil && refreshLive {
 			lastLiveRefresh = time.Now()

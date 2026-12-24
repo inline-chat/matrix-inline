@@ -18,7 +18,7 @@ use inline_client::{
 use serde::{Deserialize, Serialize};
 
 /// Current bridge adapter command/event protocol version.
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 
 /// Version metadata returned by health/status endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +229,8 @@ pub enum SidecarCommand {
     CreateThread(CreateThreadRequest),
     /// Create a child/reply Inline thread chat.
     CreateReplyThread(CreateReplyThreadRequest),
+    /// Read one page of auto-delete periods.
+    AutoDeletePeriods(AutoDeletePeriodsRequest),
     /// Find the message a reply thread hangs off, without opening the thread.
     ReplyThreadAnchor(ReplyThreadAnchorRequest),
     /// Send a text message.
@@ -283,6 +285,7 @@ impl SidecarCommand {
             Self::CreateDm(_) => "create_dm",
             Self::CreateThread(_) => "create_thread",
             Self::CreateReplyThread(_) => "create_reply_thread",
+            Self::AutoDeletePeriods(_) => "auto_delete_periods",
             Self::ReplyThreadAnchor(_) => "reply_thread_anchor",
             Self::SendText(_) => "send_text",
             Self::EditMessage(_) => "edit_message",
@@ -304,6 +307,22 @@ impl SidecarCommand {
 pub struct ChatStateRequest {
     /// Inline chat ID to inspect.
     pub chat_id: InlineId,
+}
+
+/// Exclusive cursor for the accessible chat list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoDeletePeriodsRequest {
+    /// Zero starts a new walk.
+    pub after_chat_id: i64,
+}
+
+/// Auto-delete setting for one chat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoDeletePeriod {
+    /// Inline chat ID.
+    pub chat_id: i64,
+    /// Seconds until expiry, or zero when disabled.
+    pub period: i32,
 }
 
 /// Adapter auth verify result.
@@ -369,6 +388,13 @@ pub enum SidecarResult {
     ChatParticipants(ChatParticipantsPage),
     /// Created or opened chat.
     CreatedChat(CreatedChat),
+    /// Current Inline auto-delete setting.
+    AutoDeletePeriods {
+        /// Settings in chat ID order.
+        chats: Vec<AutoDeletePeriod>,
+        /// Zero at the end of the list.
+        next_after_chat_id: i64,
+    },
     /// Where a reply thread hangs.
     ReplyThreadAnchor(ReplyThreadAnchorResult),
     /// Message mutation acknowledgement.
