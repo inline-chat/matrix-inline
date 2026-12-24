@@ -163,7 +163,7 @@ func (srv *fixtureServer) register(mux *http.ServeMux) {
 	mux.HandleFunc("/rpc/send", srv.handleSend)
 	mux.HandleFunc("/rpc/chat/create-reply-thread", srv.handleCreateReplyThread)
 	mux.HandleFunc("/rpc/chats/auto-delete", func(w http.ResponseWriter, r *http.Request) {
-		srv.writeResult(w, "auto_delete_periods", sidecar.AutoDeletePeriodsPage{Chats: []sidecar.AutoDeletePeriod{}})
+		srv.writeResult(w, "auto_delete_periods", sidecar.AutoDeletePeriodsPage{})
 	})
 	mux.HandleFunc("/rpc/chat/reply-thread-anchor", srv.handleReplyThreadAnchor)
 	mux.HandleFunc("/rpc/read", srv.handleRead)

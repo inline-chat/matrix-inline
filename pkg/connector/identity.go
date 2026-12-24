@@ -79,42 +79,32 @@ func portalIdentityMetadata(portal *bridgev2.Portal) *PortalMetadata {
 	return meta
 }
 
-const (
-	autoDeleteOpening = "Auto-delete is on: Inline deletes messages here for everyone after "
-	autoDeleteClosing = ". Reply threads under a deleted message are deleted too, even if they have recent replies."
-)
-
 func autoDeleteWarning(period int32) string {
-	if period > 0 {
-		days := exfmt.DurationCustom(time.Duration(period)*time.Second, nil, exfmt.Day)
-		return autoDeleteOpening + days + autoDeleteClosing
+	if period <= 0 {
+		return ""
 	}
-	return ""
+	return "Auto-delete is on: Inline deletes messages here for everyone after " +
+		exfmt.DurationCustom(time.Duration(period)*time.Second, nil, exfmt.Day) +
+		". Reply threads under a deleted message are deleted too, even if they have recent replies."
 }
 
-func withoutAutoDeleteWarning(topic string, saved, incoming int32) string {
-	topic = removeTopicWarning(topic, autoDeleteWarning(saved))
-	return removeTopicWarning(topic, autoDeleteWarning(incoming))
-}
-
-func removeTopicWarning(topic, warning string) string {
-	if warning == "" {
-		return topic
+func withoutAutoDeleteWarning(topic string, periods ...int32) string {
+	for _, period := range periods {
+		warning := autoDeleteWarning(period)
+		if warning == "" {
+			continue
+		}
+		leading := strings.HasPrefix(topic, warning)
+		topic = strings.ReplaceAll(strings.ReplaceAll(topic, "\n\n"+warning, ""), warning, "")
+		if leading {
+			topic = strings.TrimLeft(topic, " \n")
+		}
 	}
-	text := strings.ReplaceAll(topic, "\n\n"+warning, "")
-	text = strings.ReplaceAll(text, warning, "")
-	if strings.HasPrefix(topic, warning) {
-		return strings.TrimLeft(text, " \n")
-	}
-	return text
+	return topic
 }
 
 func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2.Portal, dialog sidecar.DialogRecord) bool {
-	if portal == nil {
-		return false
-	}
-	meta := portalIdentityMetadata(portal)
-	return ic.updateTopic(ctx, portal, dialog, meta.AutoDeletePeriod)
+	return portal != nil && ic.updateTopic(ctx, portal, dialog, portalIdentityMetadata(portal).AutoDeletePeriod)
 }
 
 func (ic *InlineClient) updateTopic(ctx context.Context, portal *bridgev2.Portal, dialog sidecar.DialogRecord, period int32) bool {
@@ -125,7 +115,9 @@ func (ic *InlineClient) updateTopic(ctx context.Context, portal *bridgev2.Portal
 	changed := !int64PtrEqual(meta.InlineParentChatID, dialog.ParentChatID) || !int64PtrEqual(meta.InlineParentMessageID, dialog.ParentMessageID)
 	meta.InlineParentChatID, meta.InlineParentMessageID = dialog.ParentChatID, dialog.ParentMessageID
 	if portal.MXID != "" {
-		// Check Matrix for offline edits and bot writes whose reply was lost.
+		// Offline edits (including an intentionally empty topic) may precede
+		// this bridge version or its local state. Inspect Matrix ownership before
+		// replacing a topic; a failed read leaves the pending context intact.
 		if portal.Bridge == nil || portal.Bridge.Bot == nil {
 			return changed
 		}
@@ -140,16 +132,16 @@ func (ic *InlineClient) updateTopic(ctx context.Context, portal *bridgev2.Portal
 		if current != nil {
 			_ = current.Content.ParseRaw(event.StateTopic)
 			topic := current.Content.AsTopic().Topic
-			botEdit := current.Sender == portal.Bridge.Bot.GetMXID()
-			userEdit := current.Sender != "" && !botEdit
-			if botEdit && !meta.UserTopic {
+			switch {
+			case meta.UserTopic || current.Sender == "":
+			case current.Sender == portal.Bridge.Bot.GetMXID():
 				changed = changed || !meta.ChildTopicOwned || meta.OwnedChildTopic != topic
 				meta.ChildTopicOwned, meta.OwnedChildTopic = true, topic
-			} else if userEdit && !meta.UserTopic {
+			default:
 				meta.UserTopic, meta.ChildTopicOwned, meta.OwnedChildTopic = true, false, ""
-				changed = true
+				portal.TopicSet, changed = true, true
 			}
-			if topic != portal.Topic || (userEdit && !portal.TopicSet) {
+			if topic != portal.Topic {
 				portal.Topic, portal.TopicSet, changed = topic, true, true
 			}
 		}

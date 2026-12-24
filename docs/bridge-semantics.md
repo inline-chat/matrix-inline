@@ -24,13 +24,13 @@ can show parent context and a backlink when the parent is accessible and already
 mapped for that login. Private child details are never written into the parent.
 Hidden dialogs remain excluded by default.
 
-The text of a topic written in Matrix is preserved; only the
-[auto-delete](#auto-delete) warning is added after it. Pending child context and
-workspace links retry in bounded passes even when the room is idle. Workspace
-Spaces are scoped to the source account. Confirmed workspace removal removes
-navigation; a temporary refresh failure retains known navigation. Neither cached
-membership nor a Matrix Space grants source permissions or causes independently
-accessible chat history to be deleted.
+User-authored Matrix topics are preserved, with only the
+[auto-delete](#auto-delete) warning added. Pending child context and workspace
+links retry in bounded passes even when the room is idle. Workspace Spaces are
+scoped to the source account. Confirmed workspace removal removes navigation;
+a temporary refresh failure retains known navigation. Neither cached membership
+nor a Matrix Space grants source permissions or causes independently accessible
+chat history to be deleted.
 
 Workspace detail refreshes rotate through at most eight workspaces per pass
 within a ten-second budget. Partial successes are retained, and an incomplete
