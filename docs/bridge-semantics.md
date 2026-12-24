@@ -52,6 +52,10 @@ level of exactly 50 is taken back, even if it was set by hand while they were an
 Inline admin. To give a demoted user 50 again, wait for the room's next member
 sync after they were lowered, or the bridge may lower them again. Anyone demoted
 before the first member sync after the upgrade has to be lowered by a room admin.
+Rooms of chats excluded as hidden or by `dm_only` get no member sync. For them,
+both waits last until the workspace or its members next change in Inline. If the
+first such change after the upgrade is the demotion itself, a room admin has to
+lower that person.
 
 Existing rooms previously classified as group DMs require an explicit repair:
 
