@@ -318,9 +318,10 @@ down:
 The bridge replies with the reason and marks the command failed. If it says
 "Pressed" but nothing happened, check Inline: the bot's answer only shows there.
 
-- A usage line means the command wasn't a reply or had no label.
-- "That message isn't bridged to your Inline account." means the message has no
-  Inline copy for the login of the person who sent the command.
+- A usage line means the command wasn't a reply, had no label or was sent
+  outside a bridged room.
+- "That message isn't bridged to your Inline account." means the person who sent
+  the command has no Inline login, or the message has no Inline copy for it.
 - "Couldn't read your command. Nothing was pressed." in an encrypted room can
   mean `delete_keys.ratchet_on_decrypt` is on. The bridge then can't read a
   command a second time, and read sync stops at it.

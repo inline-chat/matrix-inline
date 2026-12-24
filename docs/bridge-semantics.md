@@ -204,6 +204,8 @@ pressing again. Buttons can be pressed again until the bot changes them.
   presses as your own Inline account, and Inline decides whether you may.
 - Type the label exactly as listed, with any spaces and emoji. It must match one
   current button in Inline; if none or several match, nothing is pressed.
+- Editing a command doesn't run it, and read sync stops at the edit, so send a
+  new command instead.
 - A button that asks for confirmation can only be pressed in Inline.
 - Everyone in the Matrix room can see the command and the reply to it.
 - Messages bridged before this don't change until the bot edits them, but the
