@@ -14,18 +14,19 @@ import (
 )
 
 var commandInlineAck = &commands.FullHandler{
-	Func: fnInlineAck, Name: "inline-ack", Aliases: []string{"iack"}, RequiresLogin: true,
+	Func: fnInlineAck, Name: "inline-ack", Aliases: []string{"iack"},
 	Help: commands.HelpMeta{Section: commands.HelpSectionMisc, Description: "Check or change acks by reply in a bridged room or by link in your management room", Args: "[<message link>] [set|clear]"},
 }
 
 func fnInlineAck(ce *commands.Event) {
+	const retry = "Couldn't look up that message. Try again."
 	unavailable := "That message isn't bridged to your Inline account."
 	portal, target, args := ce.Portal, ce.ReplyTo, ce.Args
 	usage := "Reply to an Inline message with `$cmdprefix inline-ack [set|clear]`."
 	if portal != nil {
 		ce.Redact()
 		unavailable += " Reply to a bridged message in a chat your Inline account can access."
-		if target == "" {
+		if target == "" || ce.OrigRoomID != portal.MXID {
 			ce.Reply(usage)
 			return
 		}
@@ -46,7 +47,12 @@ func fnInlineAck(ce *commands.Event) {
 		}
 		target, args = link.EventID(), args[1:]
 		portal, err = ce.Bridge.GetPortalByMXID(ce.Ctx, link.RoomID())
-		if err != nil || portal == nil {
+		if err != nil {
+			ce.Log.Err(err).Msg("Failed to look up inline-ack portal")
+			ce.Reply(retry)
+			return
+		}
+		if portal == nil {
 			ce.Reply(unavailable)
 			return
 		}
@@ -56,18 +62,24 @@ func fnInlineAck(ce *commands.Event) {
 		return
 	}
 	login, _, err := portal.FindPreferredLogin(ce.Ctx, ce.User, false)
+	if err != nil && !errors.Is(err, bridgev2.ErrNotLoggedIn) {
+		ce.Log.Err(err).Msg("Failed to find Inline login for inline-ack")
+		ce.Reply(unavailable)
+		return
+	}
 	if login == nil || login.UserMXID != ce.User.MXID {
 		ce.Reply(unavailable)
 		return
 	}
 	ic, ok := login.Client.(*InlineClient)
-	if (err != nil && !errors.Is(err, bridgev2.ErrNotLoggedIn)) || !ok {
+	if !ok {
 		ce.Reply(unavailable)
 		return
 	}
 	part, err := ce.Bridge.DB.Message.GetPartByMXID(ce.Ctx, target)
 	if err != nil {
-		ce.Reply(unavailable)
+		ce.Log.Err(err).Msg("Failed to look up inline-ack target")
+		ce.Reply(retry)
 		return
 	}
 	chatID, messageID, err := ic.validatedTarget(portal, part)
@@ -81,6 +93,7 @@ func fnInlineAck(ce *commands.Event) {
 	}
 	reply, err := ic.messageAck(ce.Ctx, sidecar.MessageAcksRequest{ChatID: chatID, MessageID: messageID}, action)
 	if err != nil {
+		ce.Log.Err(err).Msg("Failed to process inline-ack")
 		reply = inlineMutationError(actionAck, err).Message
 	}
 	if ce.Portal == nil {

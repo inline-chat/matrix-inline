@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"bytes"
 	"reflect"
 	"strconv"
 	"strings"
@@ -8,7 +9,7 @@ import (
 	"time"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
-	"maunium.net/go/mautrix/bridgev2"
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2/commands"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/event"
@@ -22,7 +23,7 @@ func (b *threadBridge) ackCommand() *commands.Event {
 	b.inline.acks = make(map[sidecar.MessageAcksRequest]sidecar.MessageAcksResult)
 	user := b.UserLogin.User
 	user.ManagementRoom = "!private:example.org"
-	return &commands.Event{User: user, Bridge: b.UserLogin.Bridge, Bot: b.matrix.BotIntent(), Ctx: b.t.Context(), RoomID: user.ManagementRoom, OrigRoomID: user.ManagementRoom}
+	return &commands.Event{Log: &user.Log, User: user, Bridge: b.UserLogin.Bridge, Bot: b.matrix.BotIntent(), Ctx: b.t.Context(), RoomID: user.ManagementRoom, OrigRoomID: user.ManagementRoom}
 }
 
 func (b *threadBridge) checkAck(ce *commands.Event, want string, args ...string) {
@@ -94,9 +95,15 @@ func TestInlineAckStaleWritesAndLostAccess(t *testing.T) {
 	b := newThreadBridge(t)
 	ce := b.ackCommand()
 	target := sidecar.MessageAcksRequest{ChatID: 7, MessageID: 11}
+	var logs bytes.Buffer
+	log := zerolog.New(&logs)
+	ce.Log = &log
 	b.inline.staleAck = true
 	b.inline.acks[target] = sidecar.MessageAcksResult{Acks: []sidecar.MessageAck{{UserID: 42, Revision: 6}}}
 	b.checkAck(ce, "This changed in Inline in the meantime. Try again.", ackLink+"$root", "clear")
+	if !strings.Contains(logs.String(), `"error":`) {
+		t.Error("missing adapter error in log")
+	}
 	b.loggedIn = false
 	b.inline.mu.Lock()
 	b.inline.ackError = "NotFound"
@@ -112,8 +119,34 @@ func TestInlineAckPrivateRoomAndLogin(t *testing.T) {
 	ce.OrigRoomID = ce.RoomID
 	const unavailable = "That message isn't bridged to your Inline account."
 	b.checkAck(ce, unavailable, ackLink+"$unknown")
-	ce.User = &bridgev2.User{User: &database.User{MXID: "@other:example.org", ManagementRoom: ce.RoomID}}
-	b.checkAck(ce, unavailable, ackLink+"$root", "clear")
+	br := ce.Bridge
+	br.Commands = commands.NewProcessor(br)
+	registerInlineCommands(br)
+	user, err := br.GetUserByMXID(t.Context(), "@other:example.org")
+	mustNoError(t)(err)
+	user.ManagementRoom = ce.RoomID
+	br.Commands.Handle(t.Context(), ce.RoomID, "$command", user, "inline-ack "+ackLink+"$root clear", "")
+	if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].room != ce.RoomID || sent[0].message == nil || sent[0].message.Body != unavailable {
+		t.Fatalf("unexpected link response: %+v", sent)
+	}
+	const retry = "Couldn't look up that message. Try again."
+	for _, tc := range []struct{ table, link, want string }{
+		{"message", ackLink + "$root", retry},
+		{"user_portal", ackLink + "$root", unavailable},
+		{"portal", "https://matrix.to/#/!missing:example.org/$root", retry},
+	} {
+		var logs bytes.Buffer
+		log := zerolog.New(&logs)
+		ce.Log = &log
+		_, err := br.DB.Exec(t.Context(), "ALTER TABLE "+tc.table+" RENAME TO missing_"+tc.table)
+		mustNoError(t)(err)
+		b.checkAck(ce, tc.want, tc.link)
+		_, err = br.DB.Exec(t.Context(), "ALTER TABLE missing_"+tc.table+" RENAME TO "+tc.table)
+		mustNoError(t)(err)
+		if !strings.Contains(logs.String(), `"error":`) {
+			t.Errorf("missing %s lookup error in log", tc.table)
+		}
+	}
 	if calls := b.inline.takeCalls(); len(calls) != 0 {
 		t.Fatalf("unexpected requests: %v", calls)
 	}
@@ -183,11 +216,12 @@ func TestInlineAckReplies(t *testing.T) {
 	br.Commands = commands.NewProcessor(br)
 	registerInlineCommands(br)
 	user := ce.User
+	room := b.room.MXID
 	run := func(command string, target id.EventID, notice string) *event.RelatesTo {
 		t.Helper()
-		br.Commands.Handle(t.Context(), b.room.MXID, "$command", user, command, target)
+		br.Commands.Handle(t.Context(), room, "$command", user, command, target)
 		sent := b.matrix.out.take()
-		if len(sent) != 2 || sent[0].redacts != "$command" || sent[1].room != b.room.MXID || sent[1].message == nil || sent[1].message.MsgType != event.MsgNotice {
+		if len(sent) != 2 || sent[0].redacts != "$command" || sent[0].room != room || sent[1].room != room || sent[1].message == nil || sent[1].message.MsgType != event.MsgNotice {
 			t.Fatalf("got %+v, want command redaction and one room notice", sent)
 		}
 		if got := sent[1].message.Body; got != notice {
@@ -216,13 +250,20 @@ func TestInlineAckReplies(t *testing.T) {
 	run("inline-ack", "", "Reply to an Inline message with `!inline inline-ack [set|clear]`.")
 	const unavailable = "That message isn't bridged to your Inline account. Reply to a bridged message in a chat your Inline account can access."
 	run("inline-ack", "$unknown", unavailable)
+	admin := user.Permissions.Admin
+	user.Permissions.Admin = true
+	room = user.ManagementRoom
+	run("doin "+string(b.room.MXID)+" inline-ack set", "$root", "Reply to an Inline message with `!inline inline-ack [set|clear]`.")
+	user.Permissions.Admin = admin
+	room = b.room.MXID
 	other, err := br.GetUserByMXID(t.Context(), "@other:example.org")
 	mustNoError(t)(err)
+	user = other
+	run("inline-ack set", "$root", unavailable)
 	mustNoError(t)(br.DB.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "43", UserMXID: other.MXID, Metadata: &UserLoginMetadata{}}))
 	login, err := br.GetExistingUserLoginByID(t.Context(), "43")
 	mustNoError(t)(err)
 	t.Cleanup(login.BridgeState.Destroy)
-	user = other
 	run("inline-ack set", "$root", unavailable)
 	if calls := b.inline.takeCalls(); len(calls) != 0 {
 		t.Fatalf("unexpected requests: %v", calls)
