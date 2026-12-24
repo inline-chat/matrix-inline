@@ -66,11 +66,11 @@ func TestPressCommand(t *testing.T) {
 	}))
 	defer server.Close()
 	b.Sidecar = sidecar.NewClient(server.URL)
-	sender := b.UserLogin.UserMXID
+	sender, user, room := b.UserLogin.UserMXID, b.UserLogin.User, b.room.MXID
 	run := func(command string, rel *event.RelatesTo) {
 		t.Helper()
 		bot.command = &event.Event{Sender: sender, Type: event.EventMessage, Content: event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgText, Body: "!test " + command, RelatesTo: rel}}}
-		br.Commands.Handle(t.Context(), b.room.MXID, "$cmd", b.UserLogin.User, command, rel.GetReplyTo())
+		br.Commands.Handle(t.Context(), room, "$cmd", user, command, rel.GetReplyTo())
 	}
 	check := func(thread id.EventID, want string, outcome event.MessageStatus) {
 		t.Helper()
@@ -79,7 +79,7 @@ func TestPressCommand(t *testing.T) {
 			t.Fatalf("got %d notices, want %q", len(sent), want)
 		}
 		m := sent[0].message
-		if sent[0].room != b.room.MXID || m == nil || m.MsgType != event.MsgNotice || m.Format != "" || m.RelatesTo.GetNonFallbackReplyTo() != "$cmd" || m.RelatesTo.GetThreadParent() != thread || m.Body != want {
+		if sent[0].room != room || m == nil || m.MsgType != event.MsgNotice || m.Format != "" || m.RelatesTo.GetNonFallbackReplyTo() != "$cmd" || m.RelatesTo.GetThreadParent() != thread || m.Body != want {
 			t.Fatalf("notice %+v, want %q", m, want)
 		}
 		statuses := b.matrix.recordedStatuses()
@@ -112,8 +112,10 @@ func TestPressCommand(t *testing.T) {
 		{"ipress Delete", "Delete", "“Delete” asks for confirmation. Press it in Inline.", event.MessageStatusFail},
 		{"ipress Denied", "Denied", "You don't have permission to do that in this Inline chat.", event.MessageStatusFail},
 		{"ipress Timeout", "Timeout", "Inline didn't confirm this press. Check Inline before pressing it again.", event.MessageStatusRetriable},
-		{"ipress Missing", "Missing", "That label doesn't match exactly one button in Inline. Nothing was pressed.", event.MessageStatusFail},
-		{"IPRESS Approve", "", usage, event.MessageStatusFail},
+		{"ipress Missing", "Missing", "Nothing was pressed: the label must match exactly one button, and Matrix must be able to press it. Check the listed labels, or use Inline.", event.MessageStatusFail},
+		{"IPRESS Approve", "Approve", "Pressed “Approve”.", event.MessageStatusSuccess},
+		{" Inline-press Approve  now ✅", "Approve  now ✅", "Pressed “Approve  now ✅”.", event.MessageStatusSuccess},
+		{"IPRESS", "", usage, event.MessageStatusFail},
 	} {
 		run(tc.command, root)
 		check("", tc.notice, tc.outcome)
@@ -138,6 +140,14 @@ func TestPressCommand(t *testing.T) {
 	check("", unavailable, event.MessageStatusFail)
 	sender = b.UserLogin.UserMXID
 	b.UserLogin.UserMXID = "@other:example.org"
+	run("ipress Approve", root)
+	check("", unavailable, event.MessageStatusFail)
+	room = "!unbridged:example.org"
+	run("ipress Approve", root)
+	check("", usage, event.MessageStatusFail)
+	admin, err := br.GetUserByMXID(t.Context(), "@admin:example.org")
+	mustNoError(t)(err)
+	sender, user, room = admin.MXID, admin, b.room.MXID
 	run("ipress Approve", root)
 	check("", unavailable, event.MessageStatusFail)
 	if len(requests) != 0 {
@@ -175,7 +185,7 @@ func TestPressReadTraversal(t *testing.T) {
 		evt  *event.Event
 		pass bool
 	}{
-		{cmd, true}, {encrypted, true}, {quoted, true}, {edited, true},
+		{cmd, true}, {encrypted, true}, {quoted, true}, {edited, false},
 		{&event.Event{ID: "$failed", Type: event.EventMessage, Content: event.Content{Parsed: &event.MessageEventContent{Body: "ordinary message"}}}, false},
 		{&event.Event{ID: "$unknown", Type: event.EventSticker}, false}, {&event.Event{ID: "$unreadable", Type: event.EventEncrypted}, false},
 	} {

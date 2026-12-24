@@ -2,7 +2,6 @@ package connector
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
@@ -11,11 +10,9 @@ import (
 )
 
 var commandInlinePress = &commands.FullHandler{
-	Func:           fnInlinePress,
-	Name:           "inline-press",
-	Aliases:        []string{"ipress"},
-	RequiresPortal: true,
-	RequiresLogin:  true,
+	Func:    fnInlinePress,
+	Name:    "inline-press",
+	Aliases: []string{"ipress"},
 	Help: commands.HelpMeta{
 		Section:     commands.HelpSectionMisc,
 		Description: "Press a button by label on the message you reply to",
@@ -50,28 +47,27 @@ func fnInlinePress(ce *commands.Event) {
 	}
 	target := command.GetNonFallbackReplyTo()
 	label := strings.TrimSpace(ce.RawArgs)
-	if target == "" || label == "" || !slices.Equal(strings.Fields(ce.RawArgs), ce.Args) {
+	// The framework leaves the command word in RawArgs if it was capitalised or spaced out.
+	if words := strings.Fields(label); len(words) > len(ce.Args) {
+		label = strings.TrimSpace(label[len(words[0]):])
+	}
+	if ce.Portal == nil || target == "" || label == "" {
 		fail("Reply to a bot message with " + ce.Bridge.Config.CommandPrefix + " inline-press <label>.")
 		return
 	}
 	const unavailable = "That message isn't bridged to your Inline account."
 	login, _, err := ce.Portal.FindPreferredLogin(ce.Ctx, ce.User, false)
-	if err != nil || login == nil || login.UserMXID != evt.Sender {
-		fail(unavailable)
-		return
+	var ic *InlineClient
+	if err == nil && login != nil && login.UserMXID == evt.Sender {
+		ic, _ = login.Client.(*InlineClient)
 	}
-	ic, ok := login.Client.(*InlineClient)
-	if !ok {
+	if ic == nil {
 		fail(unavailable)
 		return
 	}
 	row, err := ce.Bridge.DB.Message.GetPartByMXID(ce.Ctx, target)
-	if err != nil {
-		fail(unavailable)
-		return
-	}
-	chatID, messageID, err := ic.validatedTarget(ce.Portal, row)
-	if err != nil {
+	chatID, messageID, invalid := ic.validatedTarget(ce.Portal, row)
+	if err != nil || invalid != nil {
 		fail(unavailable)
 		return
 	}
