@@ -3032,6 +3032,9 @@ func (ic *InlineClient) queueChatDelete(chatID int64) bridgev2.EventHandlingResu
 		if err := ic.removeBridgedMessages(ctx, place.key, chatID, nil); err != nil {
 			return bridgev2.EventHandlingResultFailed.WithError(err)
 		}
+		if err := ic.resetThreadCheckpoint(ctx, chatID); err != nil {
+			return bridgev2.EventHandlingResultFailed.WithError(err)
+		}
 	}
 	ic.mu.Lock()
 	delete(ic.dialogs, chatID)

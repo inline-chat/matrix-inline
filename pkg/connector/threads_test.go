@@ -238,15 +238,24 @@ func newThreadBridge(t *testing.T) *threadBridge {
 	t.Cleanup(login.BridgeState.Destroy)
 	ic := &InlineClient{UserLogin: login, AccountID: "42", Sidecar: sidecar.NewClient(server.URL), dialogs: map[int64]sidecar.DialogRecord{7: inline.dialogs[7]}}
 	login.Client = ic
-	key := ic.portalKeyForChat(7)
-	must(db.Portal.Insert(t.Context(), &database.Portal{PortalKey: key, MXID: "!room:example.org", Metadata: &PortalMetadata{HistoryCheckpoint: 11, HistoryCoverageVersion: 1}}))
 	for _, ghost := range []networkid.UserID{"7", "42"} {
 		must(db.Ghost.Insert(t.Context(), &database.Ghost{ID: ghost}))
 	}
+	b := &threadBridge{InlineClient: ic, t: t, matrix: matrix, inline: inline}
+	b.createParentRoom("!room:example.org")
+	return b
+}
+
+func (b *threadBridge) createParentRoom(roomID id.RoomID) {
+	b.t.Helper()
+	t, br := b.t, b.UserLogin.Bridge
+	db, must := br.DB, mustNoError(t)
+	key := b.portalKeyForChat(7)
+	must(db.Portal.Insert(t.Context(), &database.Portal{PortalKey: key, MXID: roomID, Metadata: &PortalMetadata{HistoryCheckpoint: 11, HistoryCoverageVersion: 1}}))
 	must(db.Message.Insert(t.Context(), &database.Message{ID: makeMessageID(7, 11), Room: key, SenderID: "7", SenderMXID: "@inline_7:example.org", MXID: "$root", Timestamp: time.Unix(100, 0), Metadata: &MessageMetadata{InlineFingerprint: inlineMessageFingerprint(textMessage(7, 11, 100))}}))
 	room, err := br.GetExistingPortalByKey(t.Context(), key)
 	must(err)
-	return &threadBridge{InlineClient: ic, t: t, matrix: matrix, inline: inline, room: room}
+	b.room = room
 }
 
 func mustNoError(t *testing.T) func(error) {
@@ -298,7 +307,7 @@ func (b *threadBridge) wantReplies(messageIDs ...int64) {
 	b.t.Helper()
 	var got, want []string
 	for _, sent := range b.matrix.out.take() {
-		if sent.room != "!room:example.org" || sent.message == nil || sent.message.RelatesTo.GetThreadParent() != "$root" {
+		if sent.room != b.room.MXID || sent.message == nil || sent.message.RelatesTo.GetThreadParent() != "$root" {
 			b.t.Fatalf("sent %+v (%+v), want a reply in the thread on $root", sent, sent.message)
 		}
 		got = append(got, sent.message.Body)
@@ -471,11 +480,10 @@ func TestThreadFailureDoesNotBlockNext(t *testing.T) {
 	}
 }
 
-func TestLongThreadContinuesAfterBackfill(t *testing.T) {
-	b := newThreadBridge(t)
-	ctx := t.Context()
-	must := mustNoError(t)
-	ids := b.replies(120)
+func (b *threadBridge) backfillFirstThreadPage(ids []int64) {
+	b.t.Helper()
+	ctx := b.t.Context()
+	must := mustNoError(b.t)
 	original := b.original()
 	_, _, err := b.backfillMessagesFromHistory(ctx, b.room, []sidecar.MessageRecord{original})
 	must(err)
@@ -484,6 +492,59 @@ func TestLongThreadContinuesAfterBackfill(t *testing.T) {
 	must(err)
 	must(b.room.Internal().SendLegacyBackfill(ctx, b.UserLogin, page.Messages, false))
 	b.wantReplies(ids[:50]...)
+}
+
+func loadedThread(t *testing.T, count int64) (*threadBridge, []int64) {
+	t.Helper()
+	b := newThreadBridge(t)
+	ids := b.replies(count)
+	mustNoError(t)(b.syncDialogs(t.Context(), true))
+	b.wantReplies(ids...)
+	b.wantCheckpoint(count)
+	return b, ids
+}
+
+func TestRecreatedParentRoomGetsAllThreadReplies(t *testing.T) {
+	b, ids := loadedThread(t, 120)
+	ctx := t.Context()
+	must := mustNoError(t)
+	must(b.room.Delete(ctx))
+	b.createParentRoom("!recreated:example.org")
+	b.backfillFirstThreadPage(ids)
+	b.stored(b.reply(121, 2000))
+	b.wantReplies(121)
+
+	must(b.syncDialogs(ctx, true))
+	b.wantReplies(ids[50:]...)
+}
+
+func TestThreadRepliesReturnAfterChatRemoval(t *testing.T) {
+	b, ids := loadedThread(t, 3)
+	anchor := b.inline.anchors[70]
+	delete(b.inline.anchors, 70)
+	b.handle(sidecar.ClientEvent{Type: "ChatDeleted", ChatDeleted: &sidecar.ChatIDEvent{ChatID: 70}})
+	redactions := b.matrix.out.take()
+	if len(redactions) != len(ids) {
+		t.Fatalf("got %d redactions, want %d", len(redactions), len(ids))
+	}
+	for _, sent := range redactions {
+		if sent.kind != event.EventRedaction {
+			t.Fatalf("sent %+v, want a redaction", sent)
+		}
+	}
+
+	b.inline.anchors[70] = anchor
+	mustNoError(t)(b.syncDialogs(t.Context(), true))
+	b.stored(b.original())
+	b.wantReplies(ids...)
+}
+
+func TestLongThreadContinuesAfterBackfill(t *testing.T) {
+	b := newThreadBridge(t)
+	ctx := t.Context()
+	must := mustNoError(t)
+	ids := b.replies(120)
+	b.backfillFirstThreadPage(ids)
 	if len(b.inline.historyCalls) != 1 {
 		t.Fatal("expected one initial thread request")
 	}

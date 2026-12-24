@@ -721,7 +721,24 @@ func (ic *InlineClient) prepareThreadBackfill(ctx context.Context, original side
 	if err := ic.rememberReplyThread(ctx, sidecar.ReplyThreadAnchor{ChatID: thread.ChatID, ParentChatID: original.ChatID, ParentMessageID: original.MessageID}); err != nil {
 		return false, err
 	}
-	return true, nil
+	return true, ic.resetThreadCheckpoint(ctx, thread.ChatID)
+}
+
+// resetThreadCheckpoint makes catch-up read a reply thread from its start again,
+// skipping what Matrix still has. persistHistoryCheckpoint only moves forward.
+func (ic *InlineClient) resetThreadCheckpoint(ctx context.Context, chatID int64) error {
+	if err := ic.updateThreadMetadata(ctx, chatID, func(meta *PortalMetadata) bool {
+		changed := meta.HistoryCheckpoint != 0
+		meta.HistoryCheckpoint = 0
+		return changed
+	}); err != nil {
+		return err
+	}
+	ic.mu.Lock()
+	defer ic.mu.Unlock()
+	delete(ic.history, chatID)
+	delete(ic.historyLoaded, chatID)
+	return nil
 }
 
 // isFinalInlineError is an answer from Inline that asking again won't change.
