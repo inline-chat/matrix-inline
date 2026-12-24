@@ -136,20 +136,20 @@ func TestCustomEmojiReactionIsRejectedBeforeInline(t *testing.T) {
 
 func TestMatrixTextUpToInlineLimitIsAccepted(t *testing.T) {
 	long := strings.Repeat("a", 60_000)
-	text, _, err := matrixTextToInline(&event.MessageEventContent{MsgType: event.MsgText, Body: long}, false, nil)
+	text, _, err := matrixTextToInline(&event.MessageEventContent{MsgType: event.MsgText, Body: long}, false, nil, nil)
 	if err != nil || text != long {
 		t.Fatalf("60,000 unit plain text error = %v, length %d", err, len(text))
 	}
 	formatted := &event.MessageEventContent{MsgType: event.MsgText, Body: long, Format: event.FormatHTML, FormattedBody: "<b>" + long + "</b>"}
-	if text, entities, err := matrixTextToInline(formatted, false, nil); err != nil || text != long || len(entities) != 1 {
+	if text, entities, err := matrixTextToInline(formatted, false, nil, nil); err != nil || text != long || len(entities) != 1 {
 		t.Fatalf("60,000 unit formatted text = %d units, %d entities, %v", len(text), len(entities), err)
 	}
 
 	tooLong := strings.Repeat("a", maxInlineTextUTF16Units+1)
-	if _, _, err := matrixTextToInline(&event.MessageEventContent{MsgType: event.MsgText, Body: tooLong}, false, nil); !errors.Is(err, errInlineTextTooLong) {
+	if _, _, err := matrixTextToInline(&event.MessageEventContent{MsgType: event.MsgText, Body: tooLong}, false, nil, nil); !errors.Is(err, errInlineTextTooLong) {
 		t.Fatalf("over-limit plain text error = %v, want errInlineTextTooLong", err)
 	}
-	if _, _, err := matrixTextToInline(&event.MessageEventContent{MsgType: event.MsgText, Body: tooLong, Format: event.FormatHTML, FormattedBody: "<i>" + tooLong + "</i>"}, false, nil); !errors.Is(err, errInlineTextTooLong) {
+	if _, _, err := matrixTextToInline(&event.MessageEventContent{MsgType: event.MsgText, Body: tooLong, Format: event.FormatHTML, FormattedBody: "<i>" + tooLong + "</i>"}, false, nil, nil); !errors.Is(err, errInlineTextTooLong) {
 		t.Fatalf("over-limit formatted text error = %v, want errInlineTextTooLong", err)
 	}
 }

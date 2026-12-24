@@ -545,7 +545,7 @@ func (ic *InlineClient) handleMatrixLocationMessage(ctx context.Context, msg *br
 }
 
 func (ic *InlineClient) handleMatrixTextMessage(ctx context.Context, msg *bridgev2.MatrixMessage, chatID int64, reply *int64) (*bridgev2.MatrixMessageResponse, error) {
-	text, entities, err := matrixTextToInline(msg.Content, false, ic.matrixMentionResolver)
+	text, entities, err := matrixTextToInline(msg.Content, false, ic.matrixMentionResolver, ic.matrixMessageLinkResolver(ctx, msg.Portal))
 	if err != nil {
 		return nil, unsupportedMatrixOperation(err)
 	}
@@ -564,7 +564,7 @@ func (ic *InlineClient) handleMatrixMediaMessage(ctx context.Context, msg *bridg
 	var err error
 	if !sticker {
 		// A sticker's body describes it; it isn't a caption.
-		caption, entities, err = matrixTextToInline(msg.Content, true, ic.matrixMentionResolver)
+		caption, entities, err = matrixTextToInline(msg.Content, true, ic.matrixMentionResolver, ic.matrixMessageLinkResolver(ctx, msg.Portal))
 		if err != nil {
 			return nil, unsupportedMatrixOperation(err)
 		}
@@ -687,7 +687,7 @@ func (ic *InlineClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.Matr
 	default:
 		return bridgev2.ErrUnsupportedMessageType
 	}
-	text, entities, err := matrixTextToInline(msg.Content, caption, ic.matrixMentionResolver)
+	text, entities, err := matrixTextToInline(msg.Content, caption, ic.matrixMentionResolver, ic.matrixMessageLinkResolver(ctx, msg.Portal))
 	if err != nil {
 		return unsupportedMatrixOperation(err)
 	}

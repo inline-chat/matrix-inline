@@ -31,7 +31,7 @@ func TestMatrixRichTextUsesUTF16AndVerifiedMentions(t *testing.T) {
 			return fidelityInt(42)
 		}
 		return nil
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func TestInlineRichTextEscapesCrossingsAndMalformedRanges(t *testing.T) {
 	if content.Format != event.FormatHTML || strings.Contains(content.FormattedBody, "<ab>") || strings.Contains(content.FormattedBody, "javascript") || strings.Contains(content.FormattedBody, "<code>") {
 		t.Fatalf("HTML = %q", content.FormattedBody)
 	}
-	roundTrip, entities, err := matrixTextToInline(content, false, nil)
+	roundTrip, entities, err := matrixTextToInline(content, false, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
