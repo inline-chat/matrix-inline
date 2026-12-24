@@ -103,7 +103,9 @@ Native child creation and true group-DM creation are not advertised.
 
 Deleting a thread or channel room from Matrix deletes it in Inline for every
 participant, so rooms offer only "delete for everyone". A "delete for me"
-request fails without changing Inline.
+request fails without changing Inline. If the chat still has child threads,
+including ones Matrix doesn't show, Inline refuses, nothing is deleted and
+you're told why.
 
 ## Rich messages, edits and media
 
