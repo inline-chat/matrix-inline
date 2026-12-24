@@ -91,10 +91,10 @@ client decides which threads notify.
 
 ## Message acks
 
-`inline-ack <message link>` in the management room shows who acked a message in
-Inline. Add `set` or `clear` to change your own ack. Each command reads the
-current acks from Inline and applies only to the linked message, including a
-reply in a thread.
+`inline-ack <message link>` in the management room, with only you and the bot
+in it, shows who acked a message in Inline. Add `set` or `clear` to
+change your own ack. Each command reads the current acks from Inline and applies
+only to the linked message, including a reply in a thread.
 
 Acks are separate from reads, reactions and delivery status. To move yours to
 another message, clear it on the first and set it on the second. If the Inline
