@@ -45,9 +45,10 @@ const (
 )
 
 type InlineConnector struct {
-	br     *bridgev2.Bridge
-	Config Config
-	names  *nameTemplates
+	useDirectMedia bool
+	br             *bridgev2.Bridge
+	Config         Config
+	names          *nameTemplates
 }
 
 type Config struct {
@@ -134,6 +135,7 @@ func (meta *MessageMetadata) CopyFrom(other any) {
 	}
 }
 
+var _ bridgev2.DirectMediableNetwork = (*InlineConnector)(nil)
 var _ bridgev2.NetworkConnector = (*InlineConnector)(nil)
 
 func (ic *InlineConnector) Init(bridge *bridgev2.Bridge) {

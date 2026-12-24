@@ -774,10 +774,10 @@ func TestConvertInlineReply(t *testing.T) {
 
 func TestConvertUnsupportedInlineContentToNotice(t *testing.T) {
 	fileName := "clip.mov"
-	converted, err := convertedContentFromInline(context.Background(), nil, nil, sidecar.MessageContent{
+	converted, err := convertedContentFromInline(context.Background(), nil, nil, sidecar.MessageRecord{Content: sidecar.MessageContent{
 		Type:     "video",
 		FileName: &fileName,
-	})
+	}})
 	if err != nil {
 		t.Fatalf("convertedContentFromInline() error = %v", err)
 	}
@@ -796,13 +796,13 @@ func TestConvertUnsupportedInlineContentToNotice(t *testing.T) {
 func TestConvertInlineMediaWithoutURLToNotice(t *testing.T) {
 	fileName := "clip.mov"
 	caption := "watch this"
-	converted, err := convertedContentFromInline(context.Background(), nil, nil, sidecar.MessageContent{
+	converted, err := convertedContentFromInline(context.Background(), nil, nil, sidecar.MessageRecord{Content: sidecar.MessageContent{
 		Type:     "media",
 		Kind:     "video",
 		FileID:   "44",
 		FileName: &fileName,
 		Caption:  &caption,
-	})
+	}})
 	if err != nil {
 		t.Fatalf("convertedContentFromInline() error = %v", err)
 	}
