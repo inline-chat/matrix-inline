@@ -104,20 +104,23 @@ func TestPressCommand(t *testing.T) {
 	run("ipress Approve", (&event.RelatesTo{}).SetThread("$root", "").SetReplyTo("$sent1"))
 	check("$root", "Pressed “Approve”.", event.MessageStatusSuccess)
 	expect(70, 71, "Approve")
-	for _, tc := range []struct {
-		label, notice string
-		outcome       event.MessageStatus
-	}{
-		{"Delete", "“Delete” asks for confirmation. Press it in Inline.", event.MessageStatusFail},
-		{"Denied", "You don't have permission to do that in this Inline chat.", event.MessageStatusFail},
-		{"Timeout", "Inline didn't confirm this press. Check Inline before pressing it again.", event.MessageStatusRetriable},
-		{"Missing", "That label doesn't match exactly one button in Inline. Nothing was pressed.", event.MessageStatusFail},
-	} {
-		run("ipress "+tc.label, root)
-		check("", tc.notice, tc.outcome)
-		expect(7, 11, tc.label)
-	}
 	const usage = "Reply to a bot message with !test inline-press <label>."
+	for _, tc := range []struct {
+		command, label, notice string
+		outcome                event.MessageStatus
+	}{
+		{"ipress Delete", "Delete", "“Delete” asks for confirmation. Press it in Inline.", event.MessageStatusFail},
+		{"ipress Denied", "Denied", "You don't have permission to do that in this Inline chat.", event.MessageStatusFail},
+		{"ipress Timeout", "Timeout", "Inline didn't confirm this press. Check Inline before pressing it again.", event.MessageStatusRetriable},
+		{"ipress Missing", "Missing", "That label doesn't match exactly one button in Inline. Nothing was pressed.", event.MessageStatusFail},
+		{"IPRESS Approve", "", usage, event.MessageStatusFail},
+	} {
+		run(tc.command, root)
+		check("", tc.notice, tc.outcome)
+		if tc.label != "" {
+			expect(7, 11, tc.label)
+		}
+	}
 	run("ipress Approve", nil)
 	check("", usage, event.MessageStatusFail)
 	run("ipress Approve", (&event.RelatesTo{}).SetThread("$root", "$sent1"))

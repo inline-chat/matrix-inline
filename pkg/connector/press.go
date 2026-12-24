@@ -2,6 +2,7 @@ package connector
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
@@ -49,7 +50,7 @@ func fnInlinePress(ce *commands.Event) {
 	}
 	target := command.GetNonFallbackReplyTo()
 	label := strings.TrimSpace(ce.RawArgs)
-	if target == "" || label == "" {
+	if target == "" || label == "" || !slices.Equal(strings.Fields(ce.RawArgs), ce.Args) {
 		fail("Reply to a bot message with " + ce.Bridge.Config.CommandPrefix + " inline-press <label>.")
 		return
 	}
