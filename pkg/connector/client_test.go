@@ -774,10 +774,10 @@ func TestConvertInlineReply(t *testing.T) {
 
 func TestConvertUnsupportedInlineContentToNotice(t *testing.T) {
 	fileName := "clip.mov"
-	converted, err := convertedContentFromInline(context.Background(), nil, nil, sidecar.MessageContent{
+	converted, err := convertedContentFromInline(context.Background(), nil, nil, sidecar.MessageRecord{Content: sidecar.MessageContent{
 		Type:     "video",
 		FileName: &fileName,
-	})
+	}})
 	if err != nil {
 		t.Fatalf("convertedContentFromInline() error = %v", err)
 	}
@@ -796,13 +796,13 @@ func TestConvertUnsupportedInlineContentToNotice(t *testing.T) {
 func TestConvertInlineMediaWithoutURLToNotice(t *testing.T) {
 	fileName := "clip.mov"
 	caption := "watch this"
-	converted, err := convertedContentFromInline(context.Background(), nil, nil, sidecar.MessageContent{
+	converted, err := convertedContentFromInline(context.Background(), nil, nil, sidecar.MessageRecord{Content: sidecar.MessageContent{
 		Type:     "media",
 		Kind:     "video",
 		FileID:   "44",
 		FileName: &fileName,
 		Caption:  &caption,
-	})
+	}})
 	if err != nil {
 		t.Fatalf("convertedContentFromInline() error = %v", err)
 	}
@@ -1295,9 +1295,18 @@ func TestDownloadInlineMediaRejectsUnsupportedScheme(t *testing.T) {
 }
 
 func TestDownloadInlineMediaClassifiesPermanentAndRetryableHTTPFailures(t *testing.T) {
-	status := http.StatusNotFound
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(status)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/missing":
+			w.WriteHeader(http.StatusNotFound)
+		case "/retry":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/known":
+			w.Header().Set("Content-Length", "5")
+		case "/chunked":
+			w.(http.Flusher).Flush()
+			_, _ = w.Write([]byte("photo"))
+		}
 	}))
 	defer server.Close()
 
@@ -1306,10 +1315,15 @@ func TestDownloadInlineMediaClassifiesPermanentAndRetryableHTTPFailures(t *testi
 		t.Fatalf("404 error = %v, want permanent classification", err)
 	}
 
-	status = http.StatusServiceUnavailable
 	_, err = downloadInlineMedia(context.Background(), server.URL+"/retry")
 	if err == nil || isPermanentMediaFailure(err) {
 		t.Fatalf("503 error = %v, want retryable classification", err)
+	}
+
+	for _, path := range []string{"/chunked", "/known"} {
+		if _, err := downloadInlineURL(t.Context(), server.URL+path, 4, "media"); !isPermanentMediaFailure(err) {
+			t.Errorf("%s: %v", path, err)
+		}
 	}
 }
 

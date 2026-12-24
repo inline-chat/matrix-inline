@@ -7,6 +7,7 @@ import (
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
+	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/id"
 )
 
@@ -89,10 +90,17 @@ func TestValidateConfigRejectsInvalidHiddenDialogsPolicy(t *testing.T) {
 	}
 }
 
-func TestStartRequiresSynchronousPortalDelivery(t *testing.T) {
+func TestStartConfig(t *testing.T) {
 	err := validatePortalEventDelivery(&bridgeconfig.BridgeConfig{PortalEventBuffer: 64})
 	if err == nil || !strings.Contains(err.Error(), "portal_event_buffer must be 0") {
 		t.Fatalf("Start() error = %v, want synchronous portal delivery error", err)
+	}
+
+	cfg := &bridgeconfig.Config{}
+	cfg.DirectMedia.Enabled = true
+	ic := &InlineConnector{br: &bridgev2.Bridge{Matrix: &matrix.Connector{Config: cfg}}}
+	if err := ic.Start(t.Context()); err == nil || !strings.Contains(err.Error(), "direct_media.server_name") {
+		t.Fatalf("Start() error = %v, want missing direct_media.server_name", err)
 	}
 }
 

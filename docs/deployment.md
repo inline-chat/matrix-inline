@@ -193,6 +193,31 @@ For custom branding, set `MATRIX_INLINE_NETWORK_ICON`. Use
 `MATRIX_INLINE_BOT_AVATAR` only when the bot avatar should be different from the
 bridge icon.
 
+## Direct Media
+
+By default the bridge copies files from Inline into your homeserver's media
+store. With direct media on, it posts links that point at the bridge, which
+fetches a file from Inline when someone opens it. Set these in the existing
+`direct_media` section of `config.yaml`:
+
+```yaml
+direct_media:
+  enabled: true
+  server_name: inline-media.example.com
+```
+
+Use a domain of its own for `server_name`, not your homeserver's. Homeservers
+fetch the files from it over federation, so it needs HTTPS: have a reverse proxy
+forward only `/_matrix/federation/`, `/_matrix/key/` and
+`/.well-known/matrix/server` to the bridge's port 29343. If another host serves
+the domain, have its `/.well-known/matrix/server` name an HTTPS address that
+forwards those paths. See [bridge semantics](bridge-semantics.md#direct-media)
+for the limits.
+
+Keep `server_key` and `server_name` unchanged, or old links stop working. Leave
+`media_id_prefix` empty or use only letters, digits, `-` and `_`, or the links
+don't open.
+
 ## Native Build
 
 Install system dependencies:

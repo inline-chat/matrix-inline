@@ -286,7 +286,7 @@ type fidelityDownloadFunc func(context.Context, id.ContentURI) (*http.Response, 
 func (f fidelityDownloadFunc) Download(ctx context.Context, uri id.ContentURI) (*http.Response, error) {
 	return f(ctx, uri)
 }
-func TestBoundedMatrixMediaRejectsLyingLengthAndEncryptedHashMismatch(t *testing.T) {
+func TestBoundedMatrixMediaEncryptedAttachments(t *testing.T) {
 	file := attachment.NewEncryptedFile()
 	encrypted := file.Encrypt([]byte("plaintext"))
 	encrypted[0] ^= 0xff
@@ -300,6 +300,17 @@ func TestBoundedMatrixMediaRejectsLyingLengthAndEncryptedHashMismatch(t *testing
 	if _, err := downloadBoundedMatrixMedia(t.Context(), downloader, content, 2); err == nil || !isPermanentMediaFailure(err) {
 		t.Fatalf("lying Content-Length = %v", err)
 	}
+	floe := attachment.NewFLOEFile()
+	encrypted, err := floe.Encrypt([]byte("photo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	content.File.EncryptedFile = *floe.ToStandard()
+	data, err := downloadBoundedMatrixMedia(t.Context(), downloader, content, int64(len(encrypted)))
+	if err != nil || string(data) != "photo" {
+		t.Fatalf("FLOE download = %q, %v", data, err)
+	}
+
 	content.Info = &event.FileInfo{Size: 100}
 	calls := 0
 	neverDownload := fidelityDownloadFunc(func(context.Context, id.ContentURI) (*http.Response, error) {

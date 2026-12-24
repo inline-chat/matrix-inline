@@ -186,6 +186,20 @@ be told apart. Ghost avatars are keyed on the photo URL without its signature,
 which Inline renews, so they upload only when the photo changes; existing
 ghosts re-upload once.
 
+### Direct media
+
+With [direct media](deployment.md#direct-media) on, only newly bridged files are
+links to the bridge; avatars and link preview images are still uploaded. A file
+opens only while the bridge runs, its message exists with the same file, and the
+account that bridged it can read it. Copies already cached by a homeserver or
+client can outlast that.
+
+To go back to uploading without breaking old links, keep `enabled: true` and add
+`serve_only: true`.
+
+Files in encrypted rooms aren't encrypted unless `encrypted: true` is set, which
+uses a format (FLOE) most clients can't open.
+
 ## Delivery and read state
 
 The bridge waits for completed framework handling and verifies durable message

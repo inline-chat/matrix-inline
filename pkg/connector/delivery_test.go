@@ -174,14 +174,13 @@ func (*deliveryTestNetwork) LoadUserLogin(_ context.Context, login *bridgev2.Use
 func (*deliveryTestNetwork) GetCapabilities() *bridgev2.NetworkGeneralCapabilities {
 	return &bridgev2.NetworkGeneralCapabilities{}
 }
-func TestFrameworkBackgroundResultCannotCommitDelivery(t *testing.T) {
-	db := testBridgeDatabase(t)
-	br := bridgev2.NewBridge(db.BridgeID, db.Database, zerolog.Nop(), &bridgeconfig.BridgeConfig{SplitPortals: true}, &deliveryTestMatrix{}, &deliveryTestNetwork{}, func(*bridgev2.Bridge) bridgev2.CommandProcessor { return nil })
-	br.BackgroundCtx = t.Context()
-	if err := db.User.Insert(t.Context(), &database.User{MXID: "@test:example.org"}); err != nil {
+
+func insertTestLogin(t *testing.T, br *bridgev2.Bridge, metadata *UserLoginMetadata) *bridgev2.UserLogin {
+	t.Helper()
+	if err := br.DB.User.Insert(t.Context(), &database.User{MXID: "@test:example.org"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "42", UserMXID: "@test:example.org", Metadata: &UserLoginMetadata{}}); err != nil {
+	if err := br.DB.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "42", UserMXID: "@test:example.org", Metadata: metadata}); err != nil {
 		t.Fatal(err)
 	}
 	login, err := br.GetExistingUserLoginByID(t.Context(), "42")
@@ -189,6 +188,14 @@ func TestFrameworkBackgroundResultCannotCommitDelivery(t *testing.T) {
 		t.Fatalf("load login: %v", err)
 	}
 	t.Cleanup(login.BridgeState.Destroy)
+	return login
+}
+
+func TestFrameworkBackgroundResultCannotCommitDelivery(t *testing.T) {
+	db := testBridgeDatabase(t)
+	br := bridgev2.NewBridge(db.BridgeID, db.Database, zerolog.Nop(), &bridgeconfig.BridgeConfig{SplitPortals: true}, &deliveryTestMatrix{}, &deliveryTestNetwork{}, func(*bridgev2.Bridge) bridgev2.CommandProcessor { return nil })
+	br.BackgroundCtx = t.Context()
+	login := insertTestLogin(t, br, &UserLoginMetadata{})
 	key := networkid.PortalKey{ID: "7", Receiver: "42"}
 	if err := db.Portal.Insert(t.Context(), &database.Portal{PortalKey: key, MXID: "!room:example.org"}); err != nil {
 		t.Fatal(err)

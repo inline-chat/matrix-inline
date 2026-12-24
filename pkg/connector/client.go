@@ -25,6 +25,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 	"github.com/rs/zerolog"
@@ -3711,7 +3712,7 @@ func matrixSentTextDigest(text string) string {
 }
 
 func convertInlineMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data sidecar.MessageRecord) (*bridgev2.ConvertedMessage, error) {
-	converted, err := convertedContentFromInline(ctx, portal, intent, data.Content)
+	converted, err := convertedContentFromInline(ctx, portal, intent, data)
 	if err != nil {
 		return nil, err
 	}
@@ -3741,7 +3742,7 @@ func convertInlineMessageEdit(ctx context.Context, portal *bridgev2.Portal, inte
 	converted := reuseInlineMedia(existing[0], data)
 	if converted == nil {
 		var err error
-		converted, err = convertedContentFromInline(ctx, portal, intent, data.Content)
+		converted, err = convertedContentFromInline(ctx, portal, intent, data)
 		if err != nil {
 			return nil, err
 		}
@@ -3800,7 +3801,8 @@ func legacyInlineMessageFingerprint(data sidecar.MessageRecord) string {
 	return fmt.Sprintf("%x", digest[:])
 }
 
-func convertedContentFromInline(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, content sidecar.MessageContent) (*bridgev2.ConvertedMessage, error) {
+func convertedContentFromInline(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, record sidecar.MessageRecord) (*bridgev2.ConvertedMessage, error) {
+	content := record.Content
 	msgType := event.MsgText
 	body := content.Text
 
@@ -3810,7 +3812,7 @@ func convertedContentFromInline(ctx context.Context, portal *bridgev2.Portal, in
 			body = " "
 		}
 	case "media":
-		return convertedInlineMedia(ctx, portal, intent, content)
+		return convertedInlineMedia(ctx, portal, intent, record)
 	default:
 		msgType = event.MsgNotice
 		body = unsupportedInlineContentNotice(content)
@@ -3827,7 +3829,8 @@ func convertedContentFromInline(ctx context.Context, portal *bridgev2.Portal, in
 	}, nil
 }
 
-func convertedInlineMedia(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, content sidecar.MessageContent) (*bridgev2.ConvertedMessage, error) {
+func convertedInlineMedia(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, record sidecar.MessageRecord) (*bridgev2.ConvertedMessage, error) {
+	content := record.Content
 	if content.SizeBytes != nil && *content.SizeBytes > maxInlineMediaDownload {
 		return convertedInlineMediaUnavailable(content), nil
 	}
@@ -3835,24 +3838,33 @@ func convertedInlineMedia(ctx context.Context, portal *bridgev2.Portal, intent b
 		return convertedInlineMediaUnavailable(content), nil
 	}
 
-	data, err := downloadInlineMedia(ctx, content.URL)
-	if err != nil {
-		if isPermanentMediaFailure(err) {
-			return convertedInlineMediaUnavailable(content), nil
-		}
-		return nil, fmt.Errorf("failed to download Inline media: %w", err)
-	}
-
 	fileName := inlineMediaFileName(content)
 	mimeType := inlineMediaMimeType(content)
-	mxc, file, err := intent.UploadMedia(ctx, portal.MXID, data, fileName, mimeType)
-	if err != nil {
-		return nil, fmt.Errorf("failed to upload Inline media to Matrix: %w", err)
-	}
+	info := &event.FileInfo{MimeType: mimeType}
+	var mxc id.ContentURIString
+	var file *event.EncryptedFileInfo
+	var err error
+	if mediaID := directMediaID(portal, record); mediaID != nil {
+		mxc, file, err = portal.Bridge.GenerateContentURI(ctx, portal.MXID, mediaID)
+		if err != nil {
+			return nil, err
+		}
+		info.Size = uint64PtrToInt(content.SizeBytes)
+	} else {
+		data, err := downloadInlineMedia(ctx, content.URL)
+		if err != nil {
+			if isPermanentMediaFailure(err) {
+				return convertedInlineMediaUnavailable(content), nil
+			}
+			return nil, fmt.Errorf("failed to download Inline media: %w", err)
+		}
 
-	info := &event.FileInfo{
-		MimeType: mimeType,
-		Size:     len(data),
+		mxc, file, err = intent.UploadMedia(ctx, portal.MXID, data, fileName, mimeType)
+		if err != nil {
+			return nil, fmt.Errorf("failed to upload Inline media to Matrix: %w", err)
+		}
+
+		info.Size = len(data)
 	}
 	if width := uint32PtrToInt(content.Width); width > 0 {
 		info.Width = width
@@ -3889,21 +3901,34 @@ func downloadInlineAvatar(ctx context.Context, rawURL string) ([]byte, error) {
 }
 
 func downloadInlineURL(ctx context.Context, rawURL string, maxBytes int64, label string) ([]byte, error) {
+	var data []byte
+	err := readInlineURL(ctx, rawURL, maxBytes, label, func(r io.Reader) (int64, error) {
+		var err error
+		data, err = io.ReadAll(r)
+		return int64(len(data)), err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func readInlineURL(ctx context.Context, rawURL string, maxBytes int64, label string, read func(io.Reader) (int64, error)) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, permanentMediaFailure(fmt.Errorf("parse %s URL: %w", label, err))
+		return permanentMediaFailure(fmt.Errorf("parse %s URL: %w", label, err))
 	}
 	if parsed.Scheme != "https" && parsed.Scheme != "http" {
-		return nil, permanentMediaFailure(fmt.Errorf("unsupported %s URL scheme", label))
+		return permanentMediaFailure(fmt.Errorf("unsupported %s URL scheme", label))
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("build %s request: %w", label, err)
+		return fmt.Errorf("build %s request: %w", label, err)
 	}
 	resp, err := inlineMediaHTTPClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("download %s: %w", label, err)
+		return fmt.Errorf("download %s: %w", label, err)
 	}
 	defer resp.Body.Close()
 
@@ -3913,22 +3938,22 @@ func downloadInlineURL(ctx context.Context, rawURL string, maxBytes int64, label
 			resp.StatusCode != http.StatusRequestTimeout &&
 			resp.StatusCode != http.StatusTooEarly &&
 			resp.StatusCode != http.StatusTooManyRequests {
-			return nil, permanentMediaFailure(err)
+			return permanentMediaFailure(err)
 		}
-		return nil, err
+		return err
 	}
 
 	if resp.ContentLength > maxBytes {
-		return nil, permanentMediaFailure(fmt.Errorf("%s Content-Length exceeds %d byte bridge download limit", label, maxBytes))
+		return permanentMediaFailure(fmt.Errorf("%s Content-Length exceeds %d byte bridge download limit", label, maxBytes))
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	n, err := read(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read %s response: %w", label, err)
+		return fmt.Errorf("read %s response: %w", label, err)
 	}
-	if int64(len(data)) > maxBytes {
-		return nil, permanentMediaFailure(fmt.Errorf("%s exceeds %d byte bridge download limit", label, maxBytes))
+	if n > maxBytes {
+		return permanentMediaFailure(fmt.Errorf("%s exceeds %d byte bridge download limit", label, maxBytes))
 	}
-	return data, nil
+	return nil
 }
 
 func convertedInlineMediaUnavailable(content sidecar.MessageContent) *bridgev2.ConvertedMessage {
