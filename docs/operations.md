@@ -93,7 +93,7 @@ Adapter event cursors are `(generation, sequence)` pairs. If the adapter SQLite
 database is restored behind the Matrix database, the adapter rotates to a new
 generation and returns a structured reset. The Go bridge then performs
 authoritative reconciliation and atomically replaces its saved cursor before
-resuming replay. Protocol v6 requires the Go bridge and Rust sidecar to be
+resuming replay. Protocol v8 requires the Go bridge and Rust sidecar to be
 upgraded together. Events an older sidecar stored replay under the current
 version, since protocol changes only add optional fields.
 
@@ -110,7 +110,7 @@ or the configured size ceiling) produce a stable Matrix unavailable notice and
 allow the lossless cursor to continue. Timeouts, 429, and 5xx remain retryable.
 
 See [bridge semantics](bridge-semantics.md) for workspace navigation, room repair,
-rich messages, read projection and protocol-v5 upgrade details.
+rich messages, bot buttons, read projection and protocol upgrade details.
 
 ### Hidden Inline dialogs
 
@@ -259,6 +259,7 @@ In the bridge management room:
 login
 inline-status
 inline-reconnect
+inline-press <account/chat/message> <label>
 logout <login ID>
 ```
 
@@ -267,7 +268,11 @@ Short aliases:
 ```text
 istatus
 ireconnect
+ipress
 ```
+
+`inline-press` presses a bot's button. Send the line shown under its message in
+the bridge bot chat, not a bridged room. See [bot buttons](bridge-semantics.md#bot-buttons).
 
 ## Troubleshooting
 
@@ -328,5 +333,5 @@ message, so later messages wait behind it.
 - Run:
 
 ```sh
-curl -fsS -H "X-Inline-Protocol-Version: 7" -X POST http://127.0.0.1:29342/rpc/resume | jq .
+curl -fsS -H "X-Inline-Protocol-Version: 8" -X POST http://127.0.0.1:29342/rpc/resume | jq .
 ```

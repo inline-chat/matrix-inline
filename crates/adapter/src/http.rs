@@ -32,6 +32,7 @@ use inline_client::{
     ReplyThreadAnchorRequest, SearchUsersRequest, SendTextRequest, SpaceMembersRequest,
     TypingRequest, UploadRequest, UsersRequest,
 };
+use inline_protocol::proto;
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpListener,
@@ -41,9 +42,9 @@ use tokio::{
 
 use crate::event_store::{AdapterEventStore, AdapterEventStoreError};
 use crate::protocol::{
-    ChatStateRequest, PROTOCOL_VERSION, ProtocolInfo, SidecarCommand, SidecarError,
-    SidecarEventEnvelope, SidecarHealth, SidecarRequest, SidecarRequestId, SidecarResponse,
-    SidecarResult, SidecarStatus,
+    ChatStateRequest, PROTOCOL_VERSION, PressButtonRequest, PressButtonResult, ProtocolInfo,
+    SidecarCommand, SidecarError, SidecarEventEnvelope, SidecarHealth, SidecarRequest,
+    SidecarRequestId, SidecarResponse, SidecarResult, SidecarStatus,
 };
 
 const SIDECAR_UPLOAD_BODY_LIMIT_BYTES: usize = 101 * 1024 * 1024;
@@ -451,6 +452,7 @@ pub fn sidecar_router_with_state(state: AdapterHttpState) -> Router {
         .route("/rpc/send", post(rpc_send_text))
         .route("/rpc/send_text", post(rpc_send_text))
         .route("/rpc/edit", post(rpc_edit_message))
+        .route("/rpc/message/press", post(rpc_press_button))
         .route("/rpc/delete", post(rpc_delete_message))
         .route("/rpc/react", post(rpc_react))
         .route("/rpc/read", post(rpc_read))
@@ -820,6 +822,14 @@ async fn rpc_edit_message(
     dispatch_command(state, client, SidecarCommand::EditMessage(request)).await
 }
 
+async fn rpc_press_button(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<PressButtonRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::PressButton(request)).await
+}
+
 async fn rpc_delete_message(
     AdapterRequestClient(client): AdapterRequestClient,
     State(state): State<AdapterHttpState>,
@@ -1010,6 +1020,103 @@ fn protocol_mismatch_response(request_id: SidecarRequestId, version: u16) -> Res
     .into_response()
 }
 
+async fn press_button(
+    client: &InlineClient,
+    request: PressButtonRequest,
+) -> Result<PressButtonResult, ClientRequestError> {
+    use inline_client::{BackendError, ClientErrorCategory as Category};
+    use proto::{rpc_call::Input, rpc_result::Result as Output};
+    let peer_id = Some(proto::InputPeer {
+        r#type: Some(proto::input_peer::Type::Chat(proto::InputPeerChat {
+            chat_id: request.chat_id.get(),
+        })),
+    });
+    let message_id = request.message_id.get();
+    let Output::GetMessages(page) = client
+        .invoke_rpc(
+            proto::Method::GetMessages,
+            Input::GetMessages(proto::GetMessagesInput {
+                peer_id: peer_id.clone(),
+                message_ids: vec![message_id],
+            }),
+        )
+        .await?
+    else {
+        return Err(BackendError::new(Category::Internal, "unexpected get messages result").into());
+    };
+    let message = page
+        .messages
+        .into_iter()
+        .find(|m| m.id == message_id)
+        .ok_or_else(|| BackendError::new(Category::NotFound, "message not found"))?;
+    let mut matches = message
+        .actions
+        .into_iter()
+        .flat_map(|a| a.rows)
+        .flat_map(|r| r.actions)
+        .filter(|b| {
+            b.text
+                .split_whitespace()
+                .eq(request.label.split_whitespace())
+        });
+    let button = match (matches.next(), matches.next()) {
+        (Some(b), None) if matches!(b.action, Some(proto::message_action::Action::Callback(_))) => {
+            b
+        }
+        _ => {
+            return Err(BackendError::new(
+                Category::InvalidInput,
+                "expected a unique label for a callback",
+            )
+            .into());
+        }
+    };
+    let result = PressButtonResult {
+        requires_confirmation: button.confirm.is_some(),
+    };
+    if result.requires_confirmation {
+        return Ok(result);
+    }
+    let response = client
+        .invoke_rpc(
+            proto::Method::InvokeMessageAction,
+            Input::InvokeMessageAction(proto::InvokeMessageActionInput {
+                peer_id,
+                message_id,
+                action_id: button.action_id,
+                ..Default::default()
+            }),
+        )
+        .await;
+    match response {
+        Ok(Output::InvokeMessageAction(_)) => Ok(result),
+        Ok(_) => Err(
+            BackendError::new(Category::CommitOutcomeUnknown, "unexpected invoke result").into(),
+        ),
+        Err(ClientRequestError::Command(ClientCommandError::ResponseDropped)) => {
+            Err(BackendError::new(Category::CommitOutcomeUnknown, "invoke response dropped").into())
+        }
+        Err(ClientRequestError::Backend(mut err))
+            if err.category == Category::Internal
+                && err.server_message.as_deref()
+                    == Some("You don't have access to this agent action") =>
+        {
+            err.category = Category::PermissionDenied;
+            Err(err.into())
+        }
+        Err(ClientRequestError::Backend(mut err))
+            if matches!(
+                err.category,
+                Category::Network | Category::Timeout | Category::Internal
+            ) =>
+        {
+            err.category = Category::CommitOutcomeUnknown;
+            Err(err.into())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 async fn handle_command(
     client: &InlineClient,
     command: SidecarCommand,
@@ -1124,6 +1231,9 @@ async fn handle_command(
             client.edit_message(edit).await?;
             Ok(SidecarResult::Empty)
         }
+        SidecarCommand::PressButton(request) => press_button(client, request)
+            .await
+            .map(SidecarResult::PressButton),
         SidecarCommand::DeleteMessage(delete) => {
             client.delete_message(delete).await?;
             Ok(SidecarResult::Empty)
@@ -1499,6 +1609,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn press_button_checks_current_callbacks_before_invoking_once() {
+        use inline_client::{BackendError, ClientErrorCategory as Category};
+        use proto::{message_action::Action, rpc_call::Input, rpc_result::Result as Output};
+
+        let backend = InMemoryBackend::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let invokes = calls.clone();
+        backend.handle_rpc(move |method, input| {
+            let invokes = invokes.clone();
+            Box::pin(async move {
+                let peer_id = Some(proto::InputPeer {
+                    r#type: Some(proto::input_peer::Type::Chat(proto::InputPeerChat {
+                        chat_id: 7,
+                    })),
+                });
+                match input {
+                    Input::GetMessages(get) => {
+                        assert_eq!(method, proto::Method::GetMessages);
+                        assert_eq!(get.peer_id, peer_id);
+                        if get.message_ids == [12] {
+                            return Err(BackendError::new(Category::Network, "lookup failed"));
+                        }
+                        assert_eq!(get.message_ids, vec![11]);
+                        let callback = |id: &str, name: &str| proto::MessageAction {
+                            action_id: id.into(),
+                            text: name.into(),
+                            action: Some(Action::Callback(Default::default())),
+                            ..Default::default()
+                        };
+                        let rows = vec![
+                            proto::MessageActionRow {
+                                actions: vec![
+                                    proto::MessageAction {
+                                        confirm: Some(Default::default()),
+                                        ..callback("delete", "Delete")
+                                    },
+                                    proto::MessageAction {
+                                        action: Some(Action::CopyText(Default::default())),
+                                        ..callback("copy", "Mixed")
+                                    },
+                                    proto::MessageAction {
+                                        action: Some(Action::CopyText(Default::default())),
+                                        ..callback("copy-only", "Copy")
+                                    },
+                                    callback("first", "Repeat now"),
+                                ],
+                            },
+                            proto::MessageActionRow {
+                                actions: vec![
+                                    callback("second", "Repeat\t now"),
+                                    callback("mixed", "Mixed"),
+                                    callback("preview", "  Approve\npreview only  "),
+                                    callback("approve", "Approve"),
+                                ],
+                            },
+                        ];
+                        Ok(Output::GetMessages(proto::GetMessagesResult {
+                            messages: vec![proto::Message {
+                                id: 11,
+                                actions: Some(proto::MessageActions { rows }),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }))
+                    }
+                    Input::InvokeMessageAction(press) => {
+                        assert_eq!(method, proto::Method::InvokeMessageAction);
+                        let index = invokes.fetch_add(1, AtomicOrdering::SeqCst);
+                        assert_eq!(
+                            press,
+                            proto::InvokeMessageActionInput {
+                                peer_id,
+                                message_id: 11,
+                                action_id: if index == 1 { "approve" } else { "preview" }.into(),
+                                ..Default::default()
+                            }
+                        );
+                        match index {
+                            0 | 1 => Ok(Output::InvokeMessageAction(Default::default())),
+                            2 => Err(BackendError::new(Category::Internal, "denied")
+                                .with_server_message("You don't have access to this agent action")),
+                            _ => Err(BackendError::new(Category::Internal, "server failed")),
+                        }
+                    }
+                    _ => panic!("unexpected RPC"),
+                }
+            })
+        });
+        let client = InlineClient::builder().backend(backend).build().spawn();
+        let request = |message_id, label: &str| {
+            press_button(
+                &client,
+                PressButtonRequest {
+                    chat_id: InlineId::new(7),
+                    message_id: InlineId::new(message_id),
+                    label: label.into(),
+                },
+            )
+        };
+        assert!(
+            matches!(request(12, "Approve preview only").await, Err(ClientRequestError::Backend(e)) if e.category == Category::Network)
+        );
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+        let press = |label: &str| request(11, label);
+        for label in ["Copy", "Repeat now", "Mixed", "approve preview only"] {
+            assert!(
+                matches!(press(label).await, Err(ClientRequestError::Backend(e)) if e.category == Category::InvalidInput)
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(press("Delete").await.unwrap()).unwrap(),
+            serde_json::json!({"requires_confirmation": true})
+        );
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+        assert!(
+            !press("Approve preview only")
+                .await
+                .unwrap()
+                .requires_confirmation
+        );
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        assert!(!press("Approve").await.unwrap().requires_confirmation);
+        for category in [Category::PermissionDenied, Category::CommitOutcomeUnknown] {
+            assert!(
+                matches!(press("Approve  preview\tonly").await,Err(ClientRequestError::Backend(e)) if e.category==category)
+            );
+        }
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 4);
+        client.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn bare_rpc_rejects_missing_old_and_future_protocol_before_native_work() {
         let creations = Arc::new(AtomicUsize::new(0));
         let factory_creations = creations.clone();
@@ -1538,6 +1780,7 @@ mod tests {
             "/rpc/send",
             "/rpc/send_text",
             "/rpc/edit",
+            "/rpc/message/press",
             "/rpc/delete",
             "/rpc/react",
             "/rpc/read",

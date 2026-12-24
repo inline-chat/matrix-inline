@@ -155,12 +155,30 @@ func TestMatrixTextUpToInlineLimitIsAccepted(t *testing.T) {
 }
 
 func TestLongInlineTextIsCutToFitAMatrixEvent(t *testing.T) {
-	short, err := convertInlineMessage(context.Background(), nil, nil, sidecar.MessageRecord{
+	short, err := convertInlineMessage(context.Background(), testPortal("7"), nil, sidecar.MessageRecord{
 		ChatID: 7, MessageID: 11, Content: sidecar.MessageContent{Type: "text", Text: "hello"},
 	})
 	if err != nil || short.Parts[0].Content.Body != "hello" {
 		t.Fatalf("short message = %#v, %v", short, err)
 	}
+
+	t.Run("partial press line", func(t *testing.T) {
+		b := newThreadBridge(t)
+		data := b.original()
+		const whole = "\n\nButtons (to press one, send the bridge bot its line):\ninline-press 42/7/11 Deny"
+		const partial = "\ninline-press 42/7/11 Approve"
+		data.Content.Text = strings.Repeat("x", maxMatrixTextBytes-jsonStringLen(whole+partial+matrixTextCutOffNotice))
+		data.Metadata.Actions = []sidecar.MessageActionRecord{
+			{Kind: "callback", Label: "Deny"},
+			{Kind: "callback", Label: "Approve all"},
+			{Kind: "callback", Label: "Approve all pending requests in this conversation"},
+		}
+		converted, err := convertInlineMessage(t.Context(), b.room, &b.matrix.out, data)
+		mustNoError(t)(err)
+		if got := converted.Parts[0].Content.Body; got != data.Content.Text+whole+matrixTextCutOffNotice {
+			t.Fatalf("button lines after cut = %q", strings.TrimPrefix(got, data.Content.Text))
+		}
+	})
 
 	for name, text := range map[string]string{
 		"ascii":       strings.Repeat("log line\n", 11_000),
@@ -168,7 +186,7 @@ func TestLongInlineTextIsCutToFitAMatrixEvent(t *testing.T) {
 		"html-escape": strings.Repeat("<a&b> ", 16_000),
 	} {
 		t.Run(name, func(t *testing.T) {
-			converted, err := convertInlineMessage(context.Background(), nil, nil, sidecar.MessageRecord{
+			converted, err := convertInlineMessage(context.Background(), testPortal("7"), nil, sidecar.MessageRecord{
 				ChatID: 7, MessageID: 12, Content: sidecar.MessageContent{Type: "text", Text: text},
 			})
 			if err != nil {

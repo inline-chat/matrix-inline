@@ -3,6 +3,7 @@ package sidecar
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -74,5 +75,20 @@ func TestDirectoryRPCsSendCurrentProtocolAndAccountNamespace(t *testing.T) {
 	}
 	if calls != 4 {
 		t.Fatalf("got %d calls", calls)
+	}
+}
+
+func TestPressButtonRPC(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != "POST" || r.URL.Path != "/rpc/message/press" || string(body) != `{"chat_id":7,"message_id":11,"label":"Approve"}` {
+			t.Errorf("unexpected press %s %s %s: %v", r.Method, r.URL.Path, body, err)
+		}
+		writeRPCResult(t, w, "press_button", PressButtonResult{RequiresConfirmation: true})
+	}))
+	defer server.Close()
+	got, err := NewClient(server.URL).PressButton(t.Context(), PressButtonRequest{ChatID: 7, MessageID: 11, Label: "Approve"})
+	if err != nil || !got.RequiresConfirmation {
+		t.Fatalf("got %+v, %v", got, err)
 	}
 }

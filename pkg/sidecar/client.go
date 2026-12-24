@@ -310,6 +310,14 @@ func (c *Client) EditMessage(ctx context.Context, request EditMessageRequest) er
 	return c.doRPC(ctx, http.MethodPost, "/rpc/edit", request, "empty", nil)
 }
 
+func (c *Client) PressButton(ctx context.Context, request PressButtonRequest) (*PressButtonResult, error) {
+	var result PressButtonResult
+	if err := c.doRPC(ctx, http.MethodPost, "/rpc/message/press", request, "press_button", &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 func (c *Client) DeleteMessage(ctx context.Context, request DeleteMessageRequest) error {
 	return c.doRPC(ctx, http.MethodPost, "/rpc/delete", request, "empty", nil)
 }

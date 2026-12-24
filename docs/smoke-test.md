@@ -24,7 +24,7 @@ For an installed bridge:
 ```sh
 curl -fsS http://127.0.0.1:29342/health | jq .
 curl -fsS http://127.0.0.1:29342/status | jq .
-curl -fsS -H "X-Inline-Protocol-Version: 7" -X POST http://127.0.0.1:29342/rpc/resume | jq .
+curl -fsS -H "X-Inline-Protocol-Version: 8" -X POST http://127.0.0.1:29342/rpc/resume | jq .
 ```
 
 Expected adapter states:
@@ -67,6 +67,9 @@ Verify both directions:
     or unmapped event. A manually marked-unread Matrix room stays marked unread.
 12. Send nested formatting with emoji, then make a formatting-only edit. Confirm
     formatting and verified user mentions survive in both directions.
+13. Have an Inline bot post a message with buttons. Send an `inline-press`
+    line shown under it in the bridge bot chat. Confirm the bot gets one press and
+    the bridge bot replies with the button's label.
 
 ## Media
 

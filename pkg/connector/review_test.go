@@ -363,7 +363,7 @@ func TestMatrixCaptionCanBeClearedWithoutReplacingAttachment(t *testing.T) {
 
 func TestBackfillRejectsIncompleteOrDuplicatePages(t *testing.T) {
 	message := sidecar.MessageRecord{ChatID: 7, MessageID: 11, SenderID: 1, Content: sidecar.MessageContent{Type: "text", Text: "message"}}
-	if _, _, err := (&InlineClient{}).backfillMessagesFromHistory(t.Context(), nil, []sidecar.MessageRecord{message, message}); err == nil {
+	if _, _, err := (&InlineClient{}).backfillMessagesFromHistory(t.Context(), testPortal("7"), []sidecar.MessageRecord{message, message}); err == nil {
 		t.Fatal("duplicate backfill identities accepted")
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

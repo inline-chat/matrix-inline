@@ -34,6 +34,7 @@ chats into Matrix rooms, and send messages between Matrix/Beeper and Inline.
 - [x] Inline reply threads as Matrix threads, both ways
 - [x] Bounded source-account people search for DM creation
 - [x] Supported rich text, verified user mentions, and attachment caption edits
+- [x] Press a bot's buttons from the bridge bot chat
 - [x] Inline link previews, forwards, stickers, GIFs and voice waveforms
 - [x] Pinned and archived chats as Favourite and Low priority tags
 - [x] Workspace Space avatars and the account's own name and photo
@@ -178,6 +179,7 @@ inline-status
 inline-reconnect
 inline-settings
 inline-hidden-chats <exclude|include|default>
+inline-press <account/chat/message> <label>
 logout <login ID>
 ```
 
@@ -188,7 +190,12 @@ istatus
 ireconnect
 isettings
 ihidden
+ipress
 ```
+
+`inline-press` presses a bot's button. Send the line shown under its message in
+the bridge bot chat, not the bridged room. See [bot
+buttons](docs/bridge-semantics.md#bot-buttons).
 
 Hidden Inline dialogs are excluded from Matrix by default. These are dialogs
 whose Inline state has `showInChatList: false`; excluding them prevents new

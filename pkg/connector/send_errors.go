@@ -15,6 +15,7 @@ import (
 type inlineAction string
 
 const (
+	actionPress  inlineAction = "press"
 	actionSend   inlineAction = "send"
 	actionEdit   inlineAction = "edit"
 	actionDelete inlineAction = "delete"
@@ -48,6 +49,7 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 		return final(event.MessageStatusNoPermission, "You don't have permission to do that in this Inline chat.")
 	case "InvalidInput", "Unsupported":
 		return final(event.MessageStatusUnsupported, map[inlineAction]string{
+			actionPress:  "Nothing was pressed: the label must match exactly one button, and Matrix must be able to press it. Check the listed labels, or use Inline.",
 			actionSend:   "Inline doesn't accept this message.",
 			actionEdit:   "Inline doesn't accept this edit.",
 			actionDelete: "Inline can't delete this message.",

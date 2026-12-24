@@ -3,8 +3,8 @@
 ## Upgrading
 
 Upgrade the Go bridge and Rust adapter together: this source uses adapter
-protocol **5**. Bare `/rpc/*` requests require the
-`X-Inline-Protocol-Version: 7` header; `/rpc` validates its versioned envelope.
+protocol **8**. Bare `/rpc/*` requests require the
+`X-Inline-Protocol-Version: 8` header; `/rpc` validates its versioned envelope.
 `/health` and `/status` remain usable for diagnostics. Build the native client revision pinned in the CI workflows.
 Back up both databases before upgrading. Native client structure and directory
 state use additive SQLite changes; preserve the backup if rolling back binaries.
@@ -128,8 +128,8 @@ Blockquotes bridge both ways. Matrix lists become written markers (`•`, `1.`)
 indented by nesting, and headings become bold lines. A Matrix location is sent
 as an Apple Maps link with its description; a contact card keeps its file and
 gets a caption with the name, phone numbers and emails. Reactions use the
-fully-qualified emoji form. A bot message's buttons are listed under its text,
-since Matrix can't show or press them; buttons that open a web page are links.
+fully-qualified emoji form. A bot message's buttons are listed under its text;
+[bot buttons](#bot-buttons) covers pressing them.
 A forwarded Inline message starts with "↷ Forwarded from <name>" (marked
 `data-mx-forwarded-notice`, linked to the original when it is bridged), and the
 line isn't sent back when the message is edited in Matrix. Inline link preview
@@ -185,6 +185,34 @@ own Inline name and photo (the Inline logo without one), so two accounts can
 be told apart. Ghost avatars are keyed on the photo URL without its signature,
 which Inline renews, so they upload only when the photo changes; existing
 ghosts re-upload once.
+
+## Bot buttons
+
+A bot's message, or the caption of its photo, video, audio or file, lists its
+buttons. To press a button with an `inline-press` line, send that line in your
+private chat with the bridge bot (`ipress` for short):
+
+```text
+inline-press <account/chat/message> <label>
+```
+
+Don't send it in a bridged room: it presses nothing there, and read sync stops
+at it. When a message includes press lines, `Link:` marks web links and
+`Only in Inline:` marks buttons you can use only in Inline.
+
+A very long message is cut off along with its button lines; press its buttons in Inline.
+
+The bridge bot replies "Pressed “Approve”." or the reason it didn't work. If
+Inline didn't confirm the press, check Inline before pressing again.
+
+- The bot's short answer, even a refusal, isn't shown anywhere. If its message
+  changes, the press worked.
+- The command presses as your own Inline account, and Inline decides whether you may.
+- The label must match one current button in Inline; if none or several match,
+  nothing is pressed.
+- A button that asks for confirmation can only be pressed in Inline.
+- A message bridged before this version shows no line until its bot edits it, so
+  it can't be pressed until then.
 
 ## Delivery and read state
 
