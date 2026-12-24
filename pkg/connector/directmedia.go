@@ -50,6 +50,9 @@ func (ic *InlineConnector) Download(ctx context.Context, mediaID networkid.Media
 			return io.Copy(w, r)
 		})
 		if err != nil {
+			if isPermanentMediaFailure(err) {
+				return nil, fmt.Errorf("%w: %w", mautrix.MNotFound, err)
+			}
 			return nil, fmt.Errorf("%w: %w", mediaproxy.ErrNetworkError, err)
 		}
 		return &mediaproxy.FileMeta{ContentType: inlineMediaMimeType(message.Content)}, nil

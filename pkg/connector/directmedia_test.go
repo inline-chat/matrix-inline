@@ -78,6 +78,10 @@ func TestDirectMediaConversion(t *testing.T) {
 
 func TestDirectMediaDownload(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/refused" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		if r.URL.Path == "/failed" {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -103,13 +107,16 @@ func TestDirectMediaDownload(t *testing.T) {
 			writeConnectorSidecarError(t, w, "Network", "offline")
 			return
 		}
-		if req.ChatID != 7 || (*req.BeforeMessageID != 2 && *req.BeforeMessageID != 3 && *req.BeforeMessageID != 4) {
+		if req.ChatID != 7 || *req.BeforeMessageID < 2 || *req.BeforeMessageID > 5 {
 			t.Errorf("history = %+v", req)
 		}
 		message := sidecar.MessageRecord{ChatID: 7, MessageID: 1, Content: sidecar.MessageContent{Type: "media", Kind: "photo", FileID: "123", URL: "http://" + r.Host + "/fresh"}}
 		if *req.BeforeMessageID == 4 {
 			message.MessageID = 3
 			message.Content.URL = "http://" + r.Host + "/failed"
+		} else if *req.BeforeMessageID == 5 {
+			message.MessageID = 4
+			message.Content.URL = "http://" + r.Host + "/refused"
 		}
 		writeConnectorSidecarResult(t, w, "history", sidecar.HistoryPage{Messages: []sidecar.MessageRecord{message}})
 	}))
@@ -141,6 +148,7 @@ func TestDirectMediaDownload(t *testing.T) {
 		{"42/8/1/photo/123", http.StatusNotFound},
 		{"42/9/1/photo/123", http.StatusBadGateway},
 		{"42/7/3/photo/123", http.StatusBadGateway},
+		{"42/7/4/photo/123", http.StatusNotFound},
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/download/direct/"+base64.RawURLEncoding.EncodeToString([]byte(tc.key)), nil)
 		res := httptest.NewRecorder()
