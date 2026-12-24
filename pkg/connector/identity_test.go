@@ -104,23 +104,18 @@ type identityMatrixConnector struct {
 	topic       string
 }
 
-func (matrix *identityMatrixConnector) Init(*bridgev2.Bridge)         {}
 func (matrix *identityMatrixConnector) BotIntent() bridgev2.MatrixAPI { return matrix.api }
 func (matrix *identityMatrixConnector) ServerName() string            { return "example.org" }
 func (matrix *identityMatrixConnector) GetCapabilities() *bridgev2.MatrixCapabilities {
 	return &bridgev2.MatrixCapabilities{}
 }
 func (matrix *identityMatrixConnector) GetStateEvent(_ context.Context, _ id.RoomID, typ event.Type, _ string) (*event.Event, error) {
-	sender := matrix.topicSender
-	if sender == "" {
-		sender = matrix.api.GetMXID()
-	}
-	return &event.Event{Type: typ, Sender: sender, Content: event.Content{Parsed: &event.TopicEventContent{Topic: matrix.topic}}}, nil
+	return &event.Event{Type: typ, Sender: matrix.topicSender, Content: event.Content{Parsed: &event.TopicEventContent{Topic: matrix.topic}}}, nil
 }
 func identityTestBridge(t *testing.T, db *database.Database) (*bridgev2.Bridge, *identityMatrixAPI) {
 	t.Helper()
 	api := &identityMatrixAPI{}
-	bridge := bridgev2.NewBridge(db.BridgeID, db.Database, zerolog.Nop(), &bridgeconfig.BridgeConfig{SplitPortals: true}, &identityMatrixConnector{api: api}, &InlineConnector{}, func(*bridgev2.Bridge) bridgev2.CommandProcessor { return nil })
+	bridge := bridgev2.NewBridge(db.BridgeID, db.Database, zerolog.Nop(), &bridgeconfig.BridgeConfig{SplitPortals: true}, &identityMatrixConnector{api: api, topicSender: api.GetMXID()}, &InlineConnector{}, func(*bridgev2.Bridge) bridgev2.CommandProcessor { return nil })
 	bridge.BackgroundCtx = t.Context()
 	return bridge, api
 }
@@ -330,6 +325,43 @@ func TestChildContextParentAccess(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestChildContextUnclaimedBotTopic(t *testing.T) {
+	f := newChildContextFixture(t, testBridgeDatabase(t))
+	f.writeLink(t)
+	meta := portalIdentityMetadata(f.child)
+	meta.ChildTopicOwned, meta.OwnedChildTopic = false, ""
+	f.category = "NotFound"
+	f.client.updateChildContext(t.Context(), f.child, f.dialog)
+	states := f.matrix.api.states
+	if len(states) != 1 || states[0].content.AsTopic().Topic != "Child" {
+		t.Fatalf("expected description only, topic = %q, states = %+v", f.child.Topic, states)
+	}
+}
+
+func TestChildContextMissingSender(t *testing.T) {
+	f := newChildContextFixture(t, testBridgeDatabase(t))
+	f.writeLink(t)
+	before := f.child.Topic
+	f.matrix.topicSender, f.matrix.topic = "", ""
+	f.category = "NotFound"
+	f.client.updateChildContext(t.Context(), f.child, f.dialog)
+	if len(f.matrix.api.states) != 0 || f.child.Topic != before {
+		t.Fatalf("changed topic without sender: %q", f.child.Topic)
+	}
+}
+
+func TestChildContextOwnedLinkBeforeRoomCreation(t *testing.T) {
+	f := newChildContextFixture(t, testBridgeDatabase(t))
+	f.writeLink(t)
+	f.child.MXID = ""
+	delete(f.client.dialogs, 7)
+	f.category = "NotFound"
+	f.client.updateChildContext(t.Context(), f.child, f.dialog)
+	if f.child.Topic != "Child" {
+		t.Fatalf("expected description only, got %q", f.child.Topic)
 	}
 }
 

@@ -86,7 +86,7 @@ func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2
 	meta := portalIdentityMetadata(portal)
 	changed := !int64PtrEqual(meta.InlineParentChatID, dialog.ParentChatID) || !int64PtrEqual(meta.InlineParentMessageID, dialog.ParentMessageID)
 	meta.InlineParentChatID, meta.InlineParentMessageID = dialog.ParentChatID, dialog.ParentMessageID
-	if meta.UserTopic || (portal.Topic != "" && (!meta.ChildTopicOwned || portal.Topic != meta.OwnedChildTopic)) {
+	if meta.UserTopic || (portal.MXID == "" && portal.Topic != "" && (!meta.ChildTopicOwned || portal.Topic != meta.OwnedChildTopic)) {
 		return changed
 	}
 	topic := ""
@@ -135,14 +135,13 @@ func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2
 			return changed
 		}
 		current, err := reader.GetStateEvent(ctx, portal.MXID, event.StateTopic, "")
-		if err != nil {
+		if err != nil || (current != nil && current.Sender == "") {
 			return changed
 		}
 		if current != nil {
 			_ = current.Content.ParseRaw(event.StateTopic)
 			topic := current.Content.AsTopic().Topic
 			switch current.Sender {
-			case "":
 			case portal.Bridge.Bot.GetMXID():
 				// Matrix may have accepted a write before the portal was saved.
 				if !meta.ChildTopicOwned || meta.OwnedChildTopic != topic {
