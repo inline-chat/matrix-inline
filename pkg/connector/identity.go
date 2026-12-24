@@ -2,12 +2,14 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 	"go.mau.fi/util/exfmt"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/event"
@@ -126,7 +128,7 @@ func (ic *InlineClient) updateTopic(ctx context.Context, portal *bridgev2.Portal
 			return changed
 		}
 		current, err := reader.GetStateEvent(ctx, portal.MXID, event.StateTopic, "")
-		if err != nil {
+		if err != nil && !errors.Is(err, mautrix.MNotFound) {
 			return changed
 		}
 		if current != nil {

@@ -522,3 +522,41 @@ func TestAutoDeleteRestart(t *testing.T) {
 		t.Fatalf("off after restart: %q", portal.Topic)
 	}
 }
+
+type topicReadErrorConnector struct {
+	*identityMatrixConnector
+	err error
+}
+
+func (matrix *topicReadErrorConnector) GetStateEvent(context.Context, id.RoomID, event.Type, string) (*event.Event, error) {
+	return nil, matrix.err
+}
+
+func TestAutoDeleteMissingTopic(t *testing.T) {
+	bridge, api := identityTestBridge(t, testBridgeDatabase(t))
+	matrix := bridge.Matrix.(*identityMatrixConnector)
+	portal := testPortal("8")
+	portal.MXID, portal.Bridge = "!adopted:example.org", bridge
+	dialog := sidecar.DialogRecord{ChatID: 8, StructureKnown: true}
+	client := &InlineClient{}
+	bridge.Matrix = &topicReadErrorConnector{matrix, mautrix.MForbidden}
+	client.updateTopic(t.Context(), portal, dialog, 86400)
+	if len(api.states) != 0 {
+		t.Fatal("sent a topic after a forbidden read")
+	}
+	bridge.Matrix = &topicReadErrorConnector{matrix, mautrix.MNotFound}
+	client.updateTopic(t.Context(), portal, dialog, 86400)
+	if len(api.states) != 1 || api.states[0].content.AsTopic().Topic != autoDeleteWarning(86400) {
+		t.Fatalf("expected one warning for a missing topic, got %+v", api.states)
+	}
+	bridge.Matrix = matrix
+	matrix.topic = api.states[0].content.AsTopic().Topic
+	client.updateTopic(t.Context(), portal, dialog, 86400)
+	if len(api.states) != 1 {
+		t.Fatal("repeated the warning")
+	}
+	client.updateTopic(t.Context(), portal, dialog, 0)
+	if len(api.states) != 2 || api.states[1].content.AsTopic().Topic != "" {
+		t.Fatalf("expected warning removal, got %+v", api.states)
+	}
+}
