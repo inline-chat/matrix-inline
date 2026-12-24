@@ -19,6 +19,7 @@ const (
 	actionEdit   inlineAction = "edit"
 	actionDelete inlineAction = "delete"
 	actionReact  inlineAction = "react"
+	actionAck    inlineAction = "ack"
 	actionChat   inlineAction = "change chat"
 )
 
@@ -52,6 +53,7 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 			actionEdit:   "Inline doesn't accept this edit.",
 			actionDelete: "Inline can't delete this message.",
 			actionReact:  "Inline doesn't accept this reaction.",
+			actionAck:    "Inline doesn't support acks on this message.",
 			actionChat:   "Inline doesn't accept this change.",
 		}[action])
 	case "NotFound":

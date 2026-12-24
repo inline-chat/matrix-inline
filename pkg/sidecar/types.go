@@ -8,7 +8,7 @@ import (
 const (
 	// ProtocolVersion is the sidecar command/event protocol version expected by
 	// this bridge.
-	ProtocolVersion = 7
+	ProtocolVersion = 8
 
 	// DefaultBaseURL is the loopback sidecar endpoint.
 	DefaultBaseURL = "http://127.0.0.1:29342"
@@ -933,4 +933,27 @@ type BotPresenceChangedEvent struct {
 type NewMessageNotificationEvent struct {
 	Message MessageRecord `json:"message"`
 	Reason  string        `json:"reason"`
+}
+
+// MessageAcksRequest identifies one message in its source chat.
+type MessageAcksRequest struct {
+	ChatID    int64 `json:"chat_id"`
+	MessageID int64 `json:"message_id"`
+}
+
+type AcknowledgeMessageRequest struct {
+	MessageAcksRequest
+	Clear            bool  `json:"clear"`
+	ExpectedRevision int64 `json:"expected_revision"`
+}
+
+type MessageAck struct {
+	UserID   int64 `json:"user_id"`
+	Revision int64 `json:"revision"`
+	Cleared  bool  `json:"cleared"`
+}
+
+type MessageAcksResult struct {
+	Acks  []MessageAck `json:"acks"`
+	Users []UserRecord `json:"users"`
 }

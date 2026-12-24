@@ -32,6 +32,7 @@ use inline_client::{
     ReplyThreadAnchorRequest, SearchUsersRequest, SendTextRequest, SpaceMembersRequest,
     TypingRequest, UploadRequest, UsersRequest,
 };
+use inline_protocol::proto;
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpListener,
@@ -41,9 +42,9 @@ use tokio::{
 
 use crate::event_store::{AdapterEventStore, AdapterEventStoreError};
 use crate::protocol::{
-    ChatStateRequest, PROTOCOL_VERSION, ProtocolInfo, SidecarCommand, SidecarError,
-    SidecarEventEnvelope, SidecarHealth, SidecarRequest, SidecarRequestId, SidecarResponse,
-    SidecarResult, SidecarStatus,
+    AcknowledgeMessageRequest, ChatStateRequest, MessageAck, MessageAcksRequest, MessageAcksResult,
+    PROTOCOL_VERSION, ProtocolInfo, SidecarCommand, SidecarError, SidecarEventEnvelope,
+    SidecarHealth, SidecarRequest, SidecarRequestId, SidecarResponse, SidecarResult, SidecarStatus,
 };
 
 const SIDECAR_UPLOAD_BODY_LIMIT_BYTES: usize = 101 * 1024 * 1024;
@@ -444,6 +445,8 @@ pub fn sidecar_router_with_state(state: AdapterHttpState) -> Router {
             "/rpc/chat/create-reply-thread",
             post(rpc_create_reply_thread),
         )
+        .route("/rpc/message/acks", post(rpc_message_acks))
+        .route("/rpc/message/acknowledge", post(rpc_acknowledge_message))
         .route(
             "/rpc/chat/reply-thread-anchor",
             post(rpc_reply_thread_anchor),
@@ -796,6 +799,22 @@ async fn rpc_create_reply_thread(
     dispatch_command(state, client, SidecarCommand::CreateReplyThread(request)).await
 }
 
+async fn rpc_message_acks(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<MessageAcksRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::MessageAcks(request)).await
+}
+
+async fn rpc_acknowledge_message(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<AcknowledgeMessageRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::AcknowledgeMessage(request)).await
+}
+
 async fn rpc_reply_thread_anchor(
     AdapterRequestClient(client): AdapterRequestClient,
     State(state): State<AdapterHttpState>,
@@ -1010,6 +1029,86 @@ fn protocol_mismatch_response(request_id: SidecarRequestId, version: u16) -> Res
     .into_response()
 }
 
+fn ack_peer(chat_id: inline_client::InlineId) -> proto::InputPeer {
+    proto::InputPeer {
+        r#type: Some(proto::input_peer::Type::Chat(proto::InputPeerChat {
+            chat_id: chat_id.get(),
+        })),
+    }
+}
+
+fn ack_error(category: ClientErrorCategory, message: &str) -> ClientRequestError {
+    ClientRequestError::Backend(inline_client::BackendError::new(category, message))
+}
+
+async fn message_acks(
+    client: &InlineClient,
+    request: MessageAcksRequest,
+) -> Result<MessageAcksResult, ClientRequestError> {
+    let id = request.message_id.get();
+    let result = client
+        .invoke_rpc(
+            proto::Method::GetMessages,
+            proto::rpc_call::Input::GetMessages(proto::GetMessagesInput {
+                peer_id: Some(ack_peer(request.chat_id)),
+                message_ids: vec![id],
+            }),
+        )
+        .await?;
+    let proto::rpc_result::Result::GetMessages(result) = result else {
+        return Err(ack_error(
+            ClientErrorCategory::Unsupported,
+            "unexpected getMessages result",
+        ));
+    };
+    if !result.messages.iter().any(|message| message.id == id) {
+        return Err(ack_error(
+            ClientErrorCategory::NotFound,
+            "message unavailable",
+        ));
+    }
+    let snapshot = result
+        .message_acks
+        .ok_or_else(|| ack_error(ClientErrorCategory::Unsupported, "message acks unavailable"))?;
+    let acks = snapshot
+        .acks
+        .into_iter()
+        .filter(|ack| ack.message_id == id)
+        .map(|ack| MessageAck {
+            user_id: inline_client::InlineId::new(ack.user_id),
+            revision: ack.revision,
+            cleared: ack.cleared,
+        })
+        .collect();
+    let users = snapshot
+        .users
+        .into_iter()
+        .map(|user| {
+            let name = [user.first_name.as_deref(), user.last_name.as_deref()]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            inline_client::UserRecord {
+                user_id: inline_client::InlineId::new(user.id),
+                display_name: if name.is_empty() {
+                    user.username.clone()
+                } else {
+                    Some(name)
+                },
+                username: user.username,
+                first_name: user.first_name,
+                last_name: user.last_name,
+                avatar_url: None,
+                is_bot: user.bot,
+            }
+        })
+        .collect();
+    Ok(MessageAcksResult { acks, users })
+}
+
 async fn handle_command(
     client: &InlineClient,
     command: SidecarCommand,
@@ -1119,6 +1218,30 @@ async fn handle_command(
             .reply_thread_anchor(request)
             .await
             .map(SidecarResult::ReplyThreadAnchor),
+        SidecarCommand::MessageAcks(request) => message_acks(client, request)
+            .await
+            .map(SidecarResult::MessageAcks),
+        SidecarCommand::AcknowledgeMessage(request) => {
+            let result = client
+                .invoke_rpc(
+                    proto::Method::AcknowledgeMessages,
+                    proto::rpc_call::Input::AcknowledgeMessages(proto::AcknowledgeMessagesInput {
+                        peer_id: Some(ack_peer(request.chat_id)),
+                        max_id: 0,
+                        message_id: Some(request.message_id.get()),
+                        clear: request.clear,
+                        expected_revision: request.expected_revision,
+                    }),
+                )
+                .await?;
+            if !matches!(result, proto::rpc_result::Result::AcknowledgeMessages(_)) {
+                return Err(ack_error(
+                    ClientErrorCategory::Unsupported,
+                    "unexpected acknowledgeMessages result",
+                ));
+            }
+            Ok(SidecarResult::Empty)
+        }
         SidecarCommand::SendText(send) => client.send_text(send).await.map(SidecarResult::Message),
         SidecarCommand::EditMessage(edit) => {
             client.edit_message(edit).await?;
@@ -1499,6 +1622,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn message_acks_use_exact_message_and_revision() {
+        use proto::{Method, rpc_call::Input, rpc_result::Result as Output};
+        let backend = InMemoryBackend::new();
+        backend.handle_rpc(|method, input| {
+            Box::pin(async move {
+                let peer_id = Some(proto::InputPeer {
+                    r#type: Some(proto::input_peer::Type::Chat(proto::InputPeerChat {
+                        chat_id: 70,
+                    })),
+                });
+                match method {
+                    Method::GetMessages => {
+                        let Input::GetMessages(req) = input else {
+                            panic!()
+                        };
+                        assert_eq!(req.peer_id, peer_id);
+                        let [id] = req.message_ids[..] else { panic!() };
+                        Ok(Output::GetMessages(proto::GetMessagesResult {
+                            messages: vec![proto::Message {
+                                id: if id == 13 { 11 } else { id },
+                                ..Default::default()
+                            }],
+                            message_acks: (id != 12).then(|| proto::MessageAcks {
+                                acks: vec![proto::MessageAck {
+                                    message_id: 11,
+                                    user_id: 42,
+                                    revision: 3,
+                                    cleared: true,
+                                }],
+                                users: vec![proto::User {
+                                    id: 42,
+                                    first_name: Some("Ana".into()),
+                                    last_name: Some("Diaz".into()),
+                                    ..Default::default()
+                                }],
+                            }),
+                            seq: None,
+                        }))
+                    }
+                    Method::AcknowledgeMessages => {
+                        assert_eq!(
+                            input,
+                            Input::AcknowledgeMessages(proto::AcknowledgeMessagesInput {
+                                peer_id,
+                                message_id: Some(11),
+                                max_id: 0,
+                                expected_revision: 3,
+                                clear: false
+                            })
+                        );
+                        Ok(Output::AcknowledgeMessages(Default::default()))
+                    }
+                    _ => panic!(),
+                }
+            })
+        });
+        let client = InlineClient::builder().backend(backend).build().spawn();
+        let chat_id = InlineId::new(70);
+        let read = |id| {
+            SidecarCommand::MessageAcks(MessageAcksRequest {
+                chat_id,
+                message_id: InlineId::new(id),
+            })
+        };
+        let SidecarResult::MessageAcks(snapshot) = handle_command(&client, read(11)).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            snapshot.acks,
+            vec![MessageAck {
+                user_id: InlineId::new(42),
+                revision: 3,
+                cleared: true
+            }]
+        );
+        assert_eq!(snapshot.users[0].display_name.as_deref(), Some("Ana Diaz"));
+        for (id, category) in [
+            (12, ClientErrorCategory::Unsupported),
+            (13, ClientErrorCategory::NotFound),
+        ] {
+            assert!(
+                matches!(handle_command(&client,read(id)).await,Err(ClientRequestError::Backend(err)) if err.category==category)
+            );
+        }
+        assert!(matches!(
+            handle_command(
+                &client,
+                SidecarCommand::AcknowledgeMessage(AcknowledgeMessageRequest {
+                    chat_id,
+                    message_id: InlineId::new(11),
+                    clear: false,
+                    expected_revision: 3
+                })
+            )
+            .await,
+            Ok(SidecarResult::Empty)
+        ));
+    }
+
+    #[tokio::test]
     async fn bare_rpc_rejects_missing_old_and_future_protocol_before_native_work() {
         let creations = Arc::new(AtomicUsize::new(0));
         let factory_creations = creations.clone();
@@ -1534,6 +1758,8 @@ mod tests {
             "/rpc/chat/create-dm",
             "/rpc/chat/create-thread",
             "/rpc/chat/create-reply-thread",
+            "/rpc/message/acks",
+            "/rpc/message/acknowledge",
             "/rpc/chat/reply-thread-anchor",
             "/rpc/send",
             "/rpc/send_text",

@@ -18,7 +18,7 @@ use inline_client::{
 use serde::{Deserialize, Serialize};
 
 /// Current bridge adapter command/event protocol version.
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 
 /// Version metadata returned by health/status endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +231,10 @@ pub enum SidecarCommand {
     CreateReplyThread(CreateReplyThreadRequest),
     /// Find the message a reply thread hangs off, without opening the thread.
     ReplyThreadAnchor(ReplyThreadAnchorRequest),
+    /// Read explicit acknowledgements on one message.
+    MessageAcks(MessageAcksRequest),
+    /// Set or clear the caller's acknowledgement.
+    AcknowledgeMessage(AcknowledgeMessageRequest),
     /// Send a text message.
     SendText(SendTextRequest),
     /// Edit a message.
@@ -283,6 +287,8 @@ impl SidecarCommand {
             Self::CreateDm(_) => "create_dm",
             Self::CreateThread(_) => "create_thread",
             Self::CreateReplyThread(_) => "create_reply_thread",
+            Self::MessageAcks(_) => "message_acks",
+            Self::AcknowledgeMessage(_) => "acknowledge_message",
             Self::ReplyThreadAnchor(_) => "reply_thread_anchor",
             Self::SendText(_) => "send_text",
             Self::EditMessage(_) => "edit_message",
@@ -304,6 +310,48 @@ impl SidecarCommand {
 pub struct ChatStateRequest {
     /// Inline chat ID to inspect.
     pub chat_id: InlineId,
+}
+
+/// Read acknowledgements on one message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageAcksRequest {
+    /// Source chat, including a child thread.
+    pub chat_id: InlineId,
+    /// Message within that chat.
+    pub message_id: InlineId,
+}
+
+/// Change an acknowledgement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcknowledgeMessageRequest {
+    /// Source chat, including a child thread.
+    pub chat_id: InlineId,
+    /// Message within that chat.
+    pub message_id: InlineId,
+    /// Undo instead of setting.
+    pub clear: bool,
+    /// Last observed revision for this actor, or zero if absent.
+    pub expected_revision: i64,
+}
+
+/// One actor’s state on the requested message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageAck {
+    /// Actor.
+    pub user_id: InlineId,
+    /// Revision retained across clears.
+    pub revision: i64,
+    /// Whether the actor undid their acknowledgement.
+    pub cleared: bool,
+}
+
+/// Acknowledgement snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageAcksResult {
+    /// States for this message only.
+    pub acks: Vec<MessageAck>,
+    /// Profiles supplied with the snapshot.
+    pub users: Vec<inline_client::UserRecord>,
 }
 
 /// Adapter auth verify result.
@@ -371,6 +419,8 @@ pub enum SidecarResult {
     CreatedChat(CreatedChat),
     /// Where a reply thread hangs.
     ReplyThreadAnchor(ReplyThreadAnchorResult),
+    /// Explicit acknowledgements, including cleared revisions.
+    MessageAcks(MessageAcksResult),
     /// Message mutation acknowledgement.
     Message(MessageMutation),
     /// Upload handle.
