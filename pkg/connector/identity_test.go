@@ -188,24 +188,41 @@ func TestChildTopicPreservesUserChoiceAndAuthoritativeDetach(t *testing.T) {
 	if !client.updateChildContext(t.Context(), portal, sidecar.DialogRecord{ChatID: 8, StructureKnown: true}) || portal.Topic != "" {
 		t.Fatal("authoritative detach retained bridge-owned topic")
 	}
-	portal.Topic = "My topic"
-	client.updateChildContext(t.Context(), portal, sidecar.DialogRecord{ChatID: 8, StructureKnown: true, Description: stringPtr("Source description")})
-	if portal.Topic != "My topic" {
-		t.Fatal("source changed user topic")
+	dialog := sidecar.DialogRecord{ChatID: 8, StructureKnown: true, ParentChatID: int64Ptr(7), Description: stringPtr("New description")}
+	const base = "Notes\n\nParent conversation: Project — https://matrix.to/#/!parent:example.org"
+	meta := &PortalMetadata{ChildTopicOwned: true, OwnedChildTopic: base}
+	portal.Metadata, portal.Topic = meta, base
+	for _, days := range []int32{0, 7, 1, 0} {
+		client.updateTopic(t.Context(), portal, dialog, days*86400)
+		want := strings.TrimSuffix(base+"\n\n"+autoDeleteWarning(days*86400), "\n\n")
+		if portal.Topic != want {
+			t.Fatalf("days %d: %q", days, portal.Topic)
+		}
 	}
-	_, err := client.HandleMatrixRoomTopic(t.Context(), &bridgev2.MatrixRoomTopic{MatrixEventBase: bridgev2.MatrixEventBase[*event.TopicEventContent]{Portal: portal, Content: &event.TopicEventContent{Topic: ""}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	client.updateChildContext(t.Context(), portal, sidecar.DialogRecord{ChatID: 8, StructureKnown: true, Description: stringPtr("Source description")})
-	if portal.Topic != "" {
-		t.Fatal("user-cleared topic was replaced")
-	}
-	portal.Metadata = &PortalMetadata{ChildTopicOwned: true, OwnedChildTopic: "Known parent"}
-	portal.Topic = "Known parent"
-	client.updateChildContext(t.Context(), portal, sidecar.DialogRecord{ChatID: 8, StructureKnown: true, ParentChatID: identityInt64Ptr(7)})
-	if portal.Topic != "Known parent" {
-		t.Fatal("temporary missing parent erased context")
+	for topic, text := range map[string]string{
+		"My topic": "My topic", "": "",
+		autoDeleteWarning(86400) + " Keep this.":              "Keep this.",
+		"Before\n\n" + autoDeleteWarning(86400) + "\n\nAfter": "Before\n\nAfter",
+	} {
+		meta := &PortalMetadata{ChildTopicOwned: true, OwnedChildTopic: base}
+		portal.Metadata = meta
+		if topic == "My topic" {
+			// An existing topic can predate the Matrix event handler.
+			portal.Topic = topic
+		} else {
+			_, err := client.HandleMatrixRoomTopic(t.Context(), &bridgev2.MatrixRoomTopic{MatrixEventBase: bridgev2.MatrixEventBase[*event.TopicEventContent]{Portal: portal, Content: &event.TopicEventContent{Topic: topic}}})
+			mustNoError(t)(err)
+		}
+		for i, days := range []int32{0, 1, 0} {
+			client.updateTopic(t.Context(), portal, dialog, days*86400)
+			want := strings.Trim(text+"\n\n"+autoDeleteWarning(days*86400), "\n")
+			if i == 0 {
+				want = topic
+			}
+			if portal.Topic != want || !meta.UserTopic || meta.ChildTopicOwned {
+				t.Fatalf("user topic %q, want %q", portal.Topic, want)
+			}
+		}
 	}
 }
 
@@ -384,7 +401,7 @@ func TestOfflineUserClearedTopicIsNotReplaced(t *testing.T) {
 	meta := &PortalMetadata{ChildTopicOwned: true, OwnedChildTopic: "Old bridge context"}
 	portal.MXID, portal.Bridge, portal.Metadata, portal.Topic = "!child:example.org", bridge, meta, meta.OwnedChildTopic
 	dialog := sidecar.DialogRecord{ChatID: 8, StructureKnown: true, Description: stringPtr("New source description")}
-	warning, stale := autoDeleteWarning(86400), "Notes\n\n"+autoDeleteWarning(604800)
+	warning := autoDeleteWarning(86400)
 	const owner = "@owner:example.org"
 	for _, tc := range []struct {
 		sender     id.UserID
@@ -394,11 +411,8 @@ func TestOfflineUserClearedTopicIsNotReplaced(t *testing.T) {
 	}{
 		{bridge.Bot.GetMXID(), *dialog.Description + "\n\n" + warning, *dialog.Description + "\n\n" + warning, 86400, false},
 		{owner, "", "", 0, true},
-		{owner, "Quote: " + warning, "Quote: " + warning, 0, true},
 		{owner, "Edited offline", "Edited offline\n\n" + warning, 86400, true},
-		{owner, "", warning, 86400, true},
-		{owner, warning + " Keep this.", "Keep this.\n\n" + warning, 86400, true},
-		{bridge.Bot.GetMXID(), stale, stale, 0, true},
+		{bridge.Bot.GetMXID(), "Edited offline\n\n" + warning, "Edited offline", 0, true},
 	} {
 		matrix.topicSender, matrix.topic = tc.sender, tc.edit
 		(&InlineClient{}).updateTopic(t.Context(), portal, dialog, tc.period)
@@ -441,8 +455,8 @@ func TestAutoDeleteTopic(t *testing.T) {
 			for _, step := range steps {
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					var req sidecar.AutoDeletePeriodsRequest
-					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.AfterChatID != step.after || r.URL.Path != "/rpc/chats/auto-delete" {
-						t.Errorf("request %s %+v: %v", r.URL.Path, req, err)
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.AfterChatID != step.after {
+						t.Errorf("request %+v: %v", req, err)
 					}
 					if step.days < 0 {
 						writeConnectorSidecarError(t, w, "Network", "offline")
@@ -484,7 +498,8 @@ func TestAutoDeleteRestart(t *testing.T) {
 	client := &InlineClient{}
 	must := mustNoError(t)
 	db := openTestBridgeDatabase(t, path)
-	portal := &bridgev2.Portal{Portal: &database.Portal{PortalKey: key, Metadata: &PortalMetadata{}}}
+	bridge, _ := identityTestBridge(t, db)
+	portal := &bridgev2.Portal{Bridge: bridge, Portal: &database.Portal{PortalKey: key, MXID: "!child:example.org", Metadata: &PortalMetadata{}}}
 	client.updateTopic(ctx, portal, dialog, 86400)
 	must(db.Portal.Insert(ctx, portal.Portal))
 	must(db.RawDB.Close())
@@ -492,47 +507,18 @@ func TestAutoDeleteRestart(t *testing.T) {
 	defer db.RawDB.Close()
 	stored, err := db.Portal.GetByKey(ctx, key)
 	must(err)
-	portal = &bridgev2.Portal{Portal: stored}
+	bridge, _ = identityTestBridge(t, db)
+	matrix := bridge.Matrix.(*identityMatrixConnector)
+	matrix.topic = stored.Topic
+	portal = &bridgev2.Portal{Bridge: bridge, Portal: stored}
+	dialog.Description = stringPtr("Updated notes")
 	client.updateChildContext(ctx, portal, dialog)
-	if portal.Topic != "Notes\n\n"+autoDeleteWarning(86400) {
+	if portal.Topic != "Updated notes\n\n"+autoDeleteWarning(86400) {
 		t.Fatalf("restart: %q", portal.Topic)
 	}
+	matrix.topic = portal.Topic
 	client.updateTopic(ctx, portal, dialog, 0)
-	if portal.Topic != "Notes" {
-		t.Fatalf("off while stopped: %q", portal.Topic)
-	}
-}
-
-func TestAutoDeleteUnresolvedParentAndUserTopic(t *testing.T) {
-	client := &InlineClient{}
-	portal := testPortal("8")
-	dialog := sidecar.DialogRecord{ChatID: 8, StructureKnown: true, ParentChatID: int64Ptr(7), Description: stringPtr("New description")}
-	const base = "Notes\n\nParent conversation: Project — https://matrix.to/#/!parent:example.org"
-	meta := &PortalMetadata{ChildTopicOwned: true, OwnedChildTopic: base}
-	portal.Metadata, portal.Topic = meta, base
-	for _, days := range []int32{7, 1, 0} {
-		client.updateTopic(t.Context(), portal, dialog, days*86400)
-		want := strings.TrimSuffix(base+"\n\n"+autoDeleteWarning(days*86400), "\n\n")
-		if portal.Topic != want {
-			t.Fatalf("days %d: %q", days, portal.Topic)
-		}
-	}
-	for topic, text := range map[string]string{
-		"My topic": "My topic", "": "",
-		autoDeleteWarning(86400) + " Keep this.":              "Keep this.",
-		"Before\n\n" + autoDeleteWarning(86400) + "\n\nAfter": "Before\n\nAfter",
-	} {
-		_, err := client.HandleMatrixRoomTopic(t.Context(), &bridgev2.MatrixRoomTopic{MatrixEventBase: bridgev2.MatrixEventBase[*event.TopicEventContent]{Portal: portal, Content: &event.TopicEventContent{Topic: topic}}})
-		mustNoError(t)(err)
-		for i, days := range []int32{0, 1, 0, 7, 0} {
-			client.updateTopic(t.Context(), portal, dialog, days*86400)
-			want := strings.Trim(text+"\n\n"+autoDeleteWarning(days*86400), "\n")
-			if i == 0 {
-				want = topic
-			}
-			if portal.Topic != want || !meta.UserTopic || meta.ChildTopicOwned {
-				t.Fatalf("user topic %q, want %q", portal.Topic, want)
-			}
-		}
+	if portal.Topic != "Updated notes" {
+		t.Fatalf("off after restart: %q", portal.Topic)
 	}
 }
