@@ -81,12 +81,13 @@ type fakeInline struct {
 	anchors  map[int64]sidecar.ReplyThreadAnchor
 	deleted  map[int64]bool
 	// sendState answers sends. Completed sends get the next message ID.
-	sendState sidecar.TransactionState
-	calls     []string
-	sends     []sidecar.SendTextRequest
-	reads     []sidecar.ReadRequest
-	clears    []sidecar.ClearHistoryRequest
-	creates   int
+	sendState  sidecar.TransactionState
+	calls      []string
+	sends      []sidecar.SendTextRequest
+	reads      []sidecar.ReadRequest
+	clearError string
+	clears     []sidecar.ClearHistoryRequest
+	creates    int
 }
 
 func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -103,6 +104,10 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var request sidecar.ClearHistoryRequest
 		decode(&request)
 		f.clears = append(f.clears, request)
+		if f.clearError != "" {
+			writeConnectorSidecarError(f.t, w, f.clearError, "clear refused")
+			return
+		}
 		writeConnectorSidecarResult(f.t, w, "empty", nil)
 	case "/rpc/state/chat":
 		var request sidecar.ChatStateRequest
