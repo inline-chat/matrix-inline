@@ -102,6 +102,8 @@ turned off.
 
 - A topic written in Matrix gets the warning too, after its own text, which is
   kept. If someone removes the warning while auto-delete is on, it comes back.
+  Adding or removing the warning rewrites the topic as plain text, so its
+  formatting isn't kept.
 - The topic isn't updated at once. One check of up to 100 chats runs about every
   30 seconds, so accounts with more chats wait longer. A failed check changes
   nothing.
