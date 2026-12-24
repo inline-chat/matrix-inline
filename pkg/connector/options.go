@@ -260,14 +260,14 @@ func (ic *InlineClient) inheritedMute(ctx context.Context, chatID int64) (bool, 
 			break
 		}
 		portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(chatID))
-		if err != nil {
+		if err != nil || portal == nil {
 			return false, err
 		}
-		thread, _ := knownReplyThread(chatID, dialog, portal)
-		if thread == nil {
+		meta, _ := portal.Metadata.(*PortalMetadata)
+		if meta == nil || meta.InlineParentChatID == nil {
 			break
 		}
-		chatID = thread.ParentChatID
+		chatID = *meta.InlineParentChatID
 	}
 	return false, nil
 }

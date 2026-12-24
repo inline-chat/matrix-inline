@@ -735,12 +735,14 @@ func TestThreadRoomInheritsTheParentsMute(t *testing.T) {
 		{"muted parent, original deleted", deleted, sidecar.DialogRecord{NotificationMode: &none}, true},
 		{"own mute", muted, sidecar.DialogRecord{}, true},
 		{"stored all, cached without setting", child, sidecar.DialogRecord{NotificationMode: &none}, false},
+		{"refresh muted to all", muted, sidecar.DialogRecord{NotificationMode: &none}, false},
 		{"own all", loud, sidecar.DialogRecord{NotificationMode: &none}, false},
 		{"channel default", channel, sidecar.DialogRecord{NotificationMode: &none}, true},
 		{"stored grandparent", nested, sidecar.DialogRecord{ParentChatID: int64Ptr(8)}, true},
 		{"nearer all", nested, sidecar.DialogRecord{ParentChatID: int64Ptr(8), NotificationMode: &all}, false},
 		{"nearer mentions", nested, sidecar.DialogRecord{ParentChatID: int64Ptr(8), NotificationMode: &mentions}, false},
 		{"unopened parent", nested, sidecar.DialogRecord{}, false},
+		{"saved subthread", nested, sidecar.DialogRecord{}, true},
 		{"saved anchor", nested, sidecar.DialogRecord{}, true},
 		{"only ID", sidecar.DialogRecord{ChatID: 70}, sidecar.DialogRecord{NotificationMode: &none}, true},
 		{"missing parent", nested, sidecar.DialogRecord{}, false},
@@ -760,6 +762,11 @@ func TestThreadRoomInheritsTheParentsMute(t *testing.T) {
 			switch tc.name {
 			case "unopened parent":
 				b.inline.anchors[60] = sidecar.ReplyThreadAnchor{ChatID: 60, ParentChatID: 8, ParentMessageID: 9}
+			case "saved subthread":
+				portal, err := b.UserLogin.Bridge.GetPortalByKey(ctx, b.portalKeyForChat(60))
+				mustNoError(t)(err)
+				b.updateChildContext(ctx, portal, sidecar.DialogRecord{ChatID: 60, StructureKnown: true, ParentChatID: int64Ptr(8)})
+				mustNoError(t)(portal.Save(ctx))
 			case "saved anchor":
 				mustNoError(t)(b.rememberReplyThread(ctx, sidecar.ReplyThreadAnchor{ChatID: 60, ParentChatID: 8, ParentMessageID: 9}))
 			case "missing parent":
@@ -767,6 +774,13 @@ func TestThreadRoomInheritsTheParentsMute(t *testing.T) {
 				b.inline.dialogs[parent.ChatID] = parent
 			}
 			b.rememberDialog(tc.dialog)
+			if tc.name == "refresh muted to all" {
+				b.hiddenDialogsOverride = hiddenDialogsInclude
+				b.inline.dialogs[70] = loud
+				_, err := b.shouldProjectChat(ctx, 70, true)
+				mustNoError(t)(err)
+				tc.dialog, _ = b.cachedDialog(70)
+			}
 			if tc.name == "stored all, cached without setting" {
 				b.inline.dialogs[70] = loud
 			}

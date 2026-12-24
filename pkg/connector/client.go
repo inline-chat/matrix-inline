@@ -1238,7 +1238,7 @@ func (ic *InlineClient) shouldProjectChat(ctx context.Context, chatID int64, ref
 	if cached, ok := ic.cachedDialog(chatID); ok {
 		dialog = &cached
 	}
-	if (refresh || dialog == nil) && (ic.dmOnly || ic.effectiveHiddenDialogsPolicy() != hiddenDialogsInclude) {
+	if refresh || (dialog == nil && (ic.dmOnly || ic.effectiveHiddenDialogsPolicy() != hiddenDialogsInclude)) {
 		state, err := ic.Sidecar.ChatState(ctx, sidecar.ChatStateRequest{ChatID: chatID})
 		if err != nil {
 			return false, fmt.Errorf("fetch Inline chat %d visibility: %w", chatID, err)
