@@ -116,22 +116,22 @@ func (ic *InlineClient) ackNames(snapshot *sidecar.MessageAcksResult) string {
 			continue
 		}
 		if profile, ok := profiles[ack.UserID]; ok {
-			if rendered := ic.names.userName(profile); !strings.EqualFold(strings.TrimSpace(rendered), "you") {
-				name = rendered
-			}
+			name = ic.names.userName(profile)
 		}
 		names = append(names, name)
 	}
+	status := "You haven't acked this message."
 	if !ic.ownAck(snapshot).Cleared {
-		names = append(names, "you")
-	}
-	switch len(names) {
-	case 0:
+		status = "You acked this message."
+	} else if len(names) == 0 {
 		return "Nobody has acked this message."
-	case 1:
-		return "Ack by " + names[0] + "."
-	default:
-		last := len(names) - 1
-		return "Ack by " + strings.Join(names[:last], ", ") + " and " + names[last] + "."
 	}
+	if len(names) == 0 {
+		return status
+	}
+	others := names[0]
+	if last := len(names) - 1; last > 0 {
+		others = strings.Join(names[:last], ", ") + " and " + names[last]
+	}
+	return status + "\nAck by " + others + "."
 }

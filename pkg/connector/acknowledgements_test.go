@@ -54,8 +54,8 @@ func TestInlineAckThreadTargets(t *testing.T) {
 	}
 	b.inline.acks[first] = sidecar.MessageAcksResult{Acks: []sidecar.MessageAck{{UserID: 91, Revision: 18}}, Users: []sidecar.UserRecord{{UserID: 91, FirstName: stringPtr("**Ana**"), LastName: stringPtr("Diaz")}}}
 	b.inline.acks[second] = sidecar.MessageAcksResult{Acks: []sidecar.MessageAck{{UserID: 92, Revision: 8}}}
-	b.checkAck(ce, "Ack by **Ana** Diaz.", ackLink+"$first")
-	b.checkAck(ce, "Ack by 92.", ackLink+"$second")
+	b.checkAck(ce, "You haven't acked this message.\nAck by **Ana** Diaz.", ackLink+"$first")
+	b.checkAck(ce, "You haven't acked this message.\nAck by 92.", ackLink+"$second")
 	if calls := b.inline.takeCalls(); !reflect.DeepEqual(calls, []string{"/rpc/message/acks", "/rpc/message/acks"}) {
 		t.Fatalf("listing called %v", calls)
 	}
@@ -67,13 +67,13 @@ func TestInlineAckThreadTargets(t *testing.T) {
 	b.checkAck(ce, "You acked this message.", ackLink+"$second", "set")
 	b.checkAck(ce, "Nobody has acked this message.", ackLink+"$earlier")
 	b.checkAck(ce, "You acked this message.", ackLink+"$earlier", "set")
-	b.checkAck(ce, "Ack by **Ana** Diaz and you.", ackLink+"$first")
+	b.checkAck(ce, "You acked this message.\nAck by **Ana** Diaz.", ackLink+"$first")
 	b.checkAck(ce, "Your ack is cleared.", ackLink+"$first", "clear")
 	b.checkAck(ce, "You haven't acked this message.", ackLink+"$first", "clear")
-	b.inline.acks[first].Users[0] = sidecar.UserRecord{UserID: 91, FirstName: stringPtr(" YoU ")}
-	b.checkAck(ce, "Ack by 91.", ackLink+"$first")
-	b.checkAck(ce, "Ack by you.", "matrix:roomid/room:example.org/e/earlier")
-	b.checkAck(ce, "Ack by 92 and you.", ackLink+"$second")
+	b.inline.acks[first].Users[0] = sidecar.UserRecord{UserID: 91, FirstName: stringPtr("Ana and you")}
+	b.checkAck(ce, "You haven't acked this message.\nAck by Ana and you.", ackLink+"$first")
+	b.checkAck(ce, "You acked this message.", "matrix:roomid/room:example.org/e/earlier")
+	b.checkAck(ce, "You acked this message.\nAck by 92.", ackLink+"$second")
 	b.checkAck(ce, "You acked this message.", ackLink+"$first", "set")
 	b.inline.mu.Lock()
 	defer b.inline.mu.Unlock()
