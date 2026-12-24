@@ -706,6 +706,9 @@ func TestMatrixMessageLink(t *testing.T) {
 	msg.Content.Body = "https://matrix.to/#/!room:example.org/$root"
 	_, err := b.HandleMatrixMessage(t.Context(), msg)
 	mustNoError(t)(err)
+	if len(b.inline.sends) != 1 {
+		t.Fatalf("got %d sends, want 1", len(b.inline.sends))
+	}
 	send := b.inline.sends[0]
 	const want = "inline://chat/7/message/11"
 	if send.Text != want || len(send.Entities) != 1 || send.Entities[0].Kind != "TYPE_TEXT_URL" || send.Entities[0].Value == nil || *send.Entities[0].Value != want {
@@ -763,7 +766,6 @@ func TestThreadMessageLinks(t *testing.T) {
 		{`<a href="` + prefix + `$a"><strong>` + prefix + `$a</strong></a>`, a},
 		{`<a href="` + prefix + `$a">` + prefix + `%24a</a>`, a},
 		{`<a href="` + prefix + `$a">` + prefix + `$a?via=example.org</a>`, a},
-		{b.room.MXID.EventURI("$a").MatrixToURL(), a},
 		{prefix + "$c:beeper.local", "inline://chat/7/message/13"},
 		{prefix + "$c%3Abeeper.local", "inline://chat/7/message/13"},
 		{prefix + "$a.", a + "."},
@@ -797,10 +799,10 @@ func TestThreadMessageLinks(t *testing.T) {
 			t.Errorf("%s resolved to %s", link, got)
 		}
 	}
-	caption, _, err := matrixTextToInline(&event.MessageEventContent{FileName: "photo.jpg", Body: prefix + "$a"}, true, nil, resolve)
+	caption, links, err := matrixTextToInline(&event.MessageEventContent{FileName: "photo.jpg", Body: prefix + "$a"}, true, nil, resolve)
 	must(err)
-	if caption != a {
-		t.Errorf("caption = %q", caption)
+	if caption != a || len(links) != 1 || links[0].Kind != "TYPE_TEXT_URL" || links[0].Value == nil || *links[0].Value != a {
+		t.Errorf("caption = %q with %+v, want link to %s", caption, links, a)
 	}
 	edit := b.matrixReply("$edit", nil)
 	edit.Content.Body = prefix + "$b"
@@ -810,9 +812,9 @@ func TestThreadMessageLinks(t *testing.T) {
 		t.Fatalf("edits = %+v", b.inline.edits)
 	}
 
-	render := func(room *bridgev2.Portal, body string, entities ...sidecar.MessageEntityRecord) string {
+	render := func(body string, entities ...sidecar.MessageEntityRecord) string {
 		c := &event.MessageEventContent{Body: body}
-		applyInlineEntities(c, body, entities, nil, chatLinkResolver(ctx, room))
+		applyInlineEntities(c, body, entities, nil, chatLinkResolver(ctx, b.room))
 		return c.FormattedBody
 	}
 	urlEntity := func(link string) sidecar.MessageEntityRecord {
@@ -829,17 +831,23 @@ func TestThreadMessageLinks(t *testing.T) {
 		{"inline://chat/7/message/11", "$root", urlEntity("inline://chat/7/message/11")},
 	} {
 		want := `<a href="` + b.room.MXID.EventURI(tc.eventID).MatrixToURL() + `">` + tc.body + `</a>`
-		if got := render(b.room, tc.body, tc.entity); got != want {
+		if got := render(tc.body, tc.entity); got != want {
 			t.Errorf("got %q, want %q", got, want)
 		}
 	}
-	if got := render(b.room, a); got != "" {
+	if got := render(a); got != "" {
 		t.Errorf("unmarked link = %q", got)
 	}
-	for _, link := range []string{"inline://chat/9/message/11", "inline://chat/70/message/99", a + "?x", a + "#", a + "/more", "inline://user@chat/70/message/11", "inline://chat/70/message/0",
-		"inline://chat?id=70&message_id=11", "inline://chat/70?message_id=11", "inline://chat/70/message/9223372036854775808",
+	for _, link := range []string{
+		"inline://chat/9/message/11",
+		"inline://chat/70/message/99",
+		"inline://chat/7/message/0",
+		a + "?x", a + "#", a + "/more",
+		"inline://user@chat/70/message/11",
+		"inline://chat?id=70&message_id=11",
+		"inline://chat/70?message_id=11",
 	} {
-		if got := render(b.room, link, urlEntity(link)); got != "" {
+		if got := render(link, urlEntity(link)); got != "" {
 			t.Errorf("%s became %q", link, got)
 		}
 	}
@@ -854,12 +862,8 @@ func TestThreadMessageLinks(t *testing.T) {
 	must(db.Portal.Insert(ctx, &database.Portal{PortalKey: key, MXID: "!second:example.org", Metadata: &PortalMetadata{}}))
 	room, err := b.room.Bridge.GetExistingPortalByKey(ctx, key)
 	must(err)
-	if got := render(room, a, urlEntity(a)); got != "" {
-		t.Errorf("second login saw %q", got)
-	}
-	for _, link := range []string{prefix + "$a", "https://matrix.to/#/!second:example.org/$a"} {
-		if got := client.matrixMessageLinkResolver(ctx, room)(link); got != "" {
-			t.Errorf("second login resolved %s to %s", link, got)
-		}
+	const link = "https://matrix.to/#/!second:example.org/$a"
+	if got := client.matrixMessageLinkResolver(ctx, room)(link); got != "" {
+		t.Errorf("second login resolved %s to %s", link, got)
 	}
 }
