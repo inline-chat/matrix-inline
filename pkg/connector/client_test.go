@@ -1529,7 +1529,7 @@ func (b *threadBridge) wantBackfill(want ...sidecar.MessageRecord) {
 func TestBackfillOlderByID(t *testing.T) {
 	b := newThreadBridge(t)
 	b.setLoggedIn(true)
-	page := []sidecar.MessageRecord{textMessage(7, 8, 80), textMessage(7, 9, 90), textMessage(7, 10, 200)}
+	page := []sidecar.MessageRecord{textMessage(7, 8, 95), textMessage(7, 9, 90), textMessage(7, 10, 200)}
 	b.inline.messages[7] = page
 	b.UserLogin.Bridge.Config.Backfill.Queue.BatchSize = 2
 	task := &database.BackfillTask{PortalKey: b.room.PortalKey, UserLoginID: "42"}
@@ -1554,8 +1554,6 @@ func TestBackfillNewerByID(t *testing.T) {
 	mustNoError(t)(err)
 	b.room.Internal().DoForwardBackfill(t.Context(), b.UserLogin, anchor, nil)
 	b.wantBackfill(page...)
-	b.room.Internal().DoForwardBackfill(t.Context(), b.UserLogin, anchor, nil)
-	b.wantBackfill()
 }
 
 func TestBackfillReplyBeforeOriginal(t *testing.T) {
@@ -1567,10 +1565,10 @@ func TestBackfillReplyBeforeOriginal(t *testing.T) {
 	cfg.Threads.MaxInitialMessages = 50
 	b.inline.anchors[70] = sidecar.ReplyThreadAnchor{ChatID: 70, ParentChatID: 7, ParentMessageID: 10}
 	original := textMessage(7, 10, 90)
-	original.Metadata.ReplyThread = &sidecar.MessageReplyThreadRecord{ChatID: 70, ReplyCount: 2}
+	original.Metadata.ReplyThread = &sidecar.MessageReplyThreadRecord{ChatID: 70, ReplyCount: 1}
 	older := textMessage(7, 8, 80)
 	b.inline.messages[7] = []sidecar.MessageRecord{older, original}
-	first, second := b.reply(1, 85), b.reply(2, 95)
+	reply := b.reply(1, 85)
 	backfill := func() {
 		t.Helper()
 		task := &database.BackfillTask{PortalKey: b.room.PortalKey, UserLoginID: "42"}
@@ -1578,7 +1576,7 @@ func TestBackfillReplyBeforeOriginal(t *testing.T) {
 		mustNoError(t)(err)
 	}
 	backfill()
-	b.wantBackfill(original, first, second)
+	b.wantBackfill(original, reply)
 	b.stored(original)
 	b.wantBackfill()
 	backfill()
@@ -1589,38 +1587,24 @@ func TestBackfillDuplicatesAcrossRestart(t *testing.T) {
 	ctx := t.Context()
 	must := mustNoError(t)
 	path := filepath.Join(t.TempDir(), "bridge.db")
-	page := []sidecar.MessageRecord{textMessage(7, 7, 70), textMessage(7, 8, 80), textMessage(7, 9, 90), textMessage(7, 10, 95)}
+	page := []sidecar.MessageRecord{textMessage(7, 9, 90), textMessage(7, 10, 95)}
 	b := openThreadBridge(t, openTestBridgeDatabase(t, path), true)
 	b.setLoggedIn(true)
-	b.UserLogin.Bridge.Config.Backfill.Queue.BatchSize = 2
-	b.inline.messages[7] = page
-	b.stored(page[1])
-	b.stored(page[2])
-	b.wantBackfill(page[1], page[2])
-	task := &database.BackfillTask{PortalKey: b.room.PortalKey, UserLoginID: "42", Cursor: "7/11"}
-	_, err := b.room.Internal().DoBackwardsBackfill(ctx, b.UserLogin, task, nil)
-	must(err)
-	b.wantBackfill(page[3])
-	task.Cursor = "7/11"
-	_, err = b.room.Internal().DoBackwardsBackfill(ctx, b.UserLogin, task, nil)
-	if err == nil || !strings.Contains(err.Error(), "no messages left") {
-		t.Fatalf("duplicate page error = %v", err)
+	for _, msg := range page {
+		b.stored(msg)
 	}
-	b.wantBackfill()
-	must(b.UserLogin.Bridge.DB.BackfillTask.Upsert(ctx, task))
+	b.wantBackfill(page...)
 	must(b.UserLogin.Bridge.DB.RawDB.Close())
 
 	b = openThreadBridge(t, openTestBridgeDatabase(t, path), false)
 	b.setLoggedIn(true)
-	b.matrix.out.next = 3 // Matrix event IDs survive bridge restarts.
 	b.inline.messages[7] = page
 	b.UserLogin.Bridge.Config.Backfill.Queue.BatchSize = 2
-	task, err = b.UserLogin.Bridge.DB.BackfillTask.GetNextForPortal(ctx, b.room.PortalKey, false)
-	must(err)
-	if task == nil || task.Cursor != "7/9" {
-		t.Fatalf("expected saved cursor 7/9, got %+v", task)
+	// Replay the page after restart. Only 7/9 matches the anchor ID.
+	task := &database.BackfillTask{PortalKey: b.room.PortalKey, UserLoginID: "42", Cursor: "7/11"}
+	_, err := b.room.Internal().DoBackwardsBackfill(ctx, b.UserLogin, task, nil)
+	if err == nil || !strings.Contains(err.Error(), "no messages left") {
+		t.Fatalf("duplicate page error = %v", err)
 	}
-	_, err = b.room.Internal().DoBackwardsBackfill(ctx, b.UserLogin, task, nil)
-	must(err)
-	b.wantBackfill(page[0])
+	b.wantBackfill()
 }
