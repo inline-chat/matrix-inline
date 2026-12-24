@@ -37,7 +37,8 @@ chats into Matrix rooms, and send messages between Matrix/Beeper and Inline.
 - [x] Inline link previews, forwards, stickers, GIFs and voice waveforms
 - [x] Pinned and archived chats as Favourite and Low priority tags
 - [x] Workspace Space avatars and the account's own name and photo
-- [ ] Pinned messages
+- [x] Inline's pinned messages in Matrix rooms
+- [ ] Pinning messages from Matrix
 - [ ] Thread and channel room avatars
 - [ ] Room topic/description editing
 - [x] Account-scoped workspace Spaces and separate child-chat context

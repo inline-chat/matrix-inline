@@ -3,8 +3,8 @@
 ## Upgrading
 
 Upgrade the Go bridge and Rust adapter together: this source uses adapter
-protocol **5**. Bare `/rpc/*` requests require the
-`X-Inline-Protocol-Version: 7` header; `/rpc` validates its versioned envelope.
+protocol **8**. Bare `/rpc/*` requests require the
+`X-Inline-Protocol-Version: 8` header; `/rpc` validates its versioned envelope.
 `/health` and `/status` remain usable for diagnostics. Build the native client revision pinned in the CI workflows.
 Back up both databases before upgrading. Native client structure and directory
 state use additive SQLite changes; preserve the backup if rolling back binaries.
@@ -241,3 +241,15 @@ don't loop. Private marker writes do not
 clear the Matrix marked-unread flag. Explicit Matrix user unread/mute changes
 still reach Inline. The pinned framework forwards public Matrix receipts but
 not private user receipts; that direction remains a framework limitation.
+
+## Pinned messages
+
+Messages pinned in an Inline chat or DM are pinned in its Matrix room, including
+those pinned before the upgrade. A pin or unpin in Inline usually shows within
+about 30 seconds, or later while many chats are syncing. Pinning or unpinning in
+Matrix changes nothing in Inline.
+
+- An older pinned message appears once it has been bridged to the room.
+- Pins inside a reply thread aren't shown unless the thread has its own room.
+- Pins changed in Matrix stay that way until the Inline pins the room can show
+  change. The room's pins are then replaced with Inline's.
