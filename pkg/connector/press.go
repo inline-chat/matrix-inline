@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -21,13 +22,13 @@ var commandInlinePress = &commands.FullHandler{
 }
 
 func fnInlinePress(ce *commands.Event) {
-	if ce.Sudo {
-		ce.ReplyAdvanced("Buttons can't be pressed through sudo. Nothing was pressed.", false, false)
+	const usage = "In your private chat with the bridge bot, send: inline-press <message link> <label>"
+	if ce.OrigRoomID != ce.User.ManagementRoom || len(ce.Args) < 2 {
+		ce.ReplyAdvanced(usage, false, false)
 		return
 	}
-	const usage = "In your private chat with the bridge bot, send: inline-press <message link> <label>"
-	if ce.Portal != nil || len(ce.Args) < 2 {
-		ce.ReplyAdvanced(usage, false, false)
+	if ce.Sudo {
+		ce.ReplyAdvanced("Buttons can't be pressed through sudo. Nothing was pressed.", false, false)
 		return
 	}
 	link, err := id.ParseMatrixURIOrMatrixToURL(ce.Args[0])
@@ -61,7 +62,8 @@ func fnInlinePress(ce *commands.Event) {
 	result, err := ic.Sidecar.PressButton(ce.Ctx, sidecar.PressButtonRequest{ChatID: chatID, MessageID: messageID, Label: label})
 	if err != nil {
 		status := inlineMutationError(actionPress, err)
-		if !status.IsCertain {
+		var adapterErr *sidecar.Error
+		if !errors.As(err, &adapterErr) || adapterErr.Category == "CommitOutcomeUnknown" {
 			status.Message = "Inline didn't confirm this press. Check Inline before pressing it again."
 		}
 		ce.ReplyAdvanced(status.Message, false, false)

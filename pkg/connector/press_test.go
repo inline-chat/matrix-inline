@@ -51,6 +51,9 @@ func TestPressCommand(t *testing.T) {
 		case "Missing":
 			writeConnectorSidecarError(t, w, "InvalidInput", "private detail")
 			return
+		case "Network", "CommitOutcomeUnknown":
+			writeConnectorSidecarError(t, w, req.Label, "private detail")
+			return
 		case "Timeout":
 			http.Error(w, "unavailable", 503)
 			return
@@ -60,6 +63,7 @@ func TestPressCommand(t *testing.T) {
 	defer server.Close()
 	b.Sidecar = sidecar.NewClient(server.URL)
 	user, room := b.UserLogin.User, id.RoomID("!bot:example.org")
+	user.ManagementRoom = room
 	run := func(command, want string) {
 		t.Helper()
 		br.Commands.Handle(t.Context(), room, "$cmd", user, command, "")
@@ -92,6 +96,8 @@ func TestPressCommand(t *testing.T) {
 	expect(70, 71, "Approve")
 	for _, tc := range []struct{ label, notice string }{
 		{"Delete", "“Delete” asks for confirmation. Press it in Inline."},
+		{"Network", "Couldn't reach Inline. Try again."},
+		{"CommitOutcomeUnknown", "Inline didn't confirm this press. Check Inline before pressing it again."},
 		{"Timeout", "Inline didn't confirm this press. Check Inline before pressing it again."},
 		{"Missing", "Nothing was pressed: the label must match exactly one button, and Matrix must be able to press it. Check the listed labels, or use Inline."},
 	} {
@@ -109,9 +115,14 @@ func TestPressCommand(t *testing.T) {
 	admin, err := br.GetUserByMXID(t.Context(), "@admin:example.org")
 	mustNoError(t)(err)
 	admin.Permissions.Admin = true
+	room = "!admin:example.org"
+	admin.ManagementRoom = room
 	user = admin
 	run(press+"Approve", unavailable)
+	room = b.UserLogin.User.ManagementRoom
 	run("sudo "+b.UserLogin.UserMXID.String()+" "+press+"Approve", "Buttons can't be pressed through sudo. Nothing was pressed.")
+	user, room = b.UserLogin.User, "!group:example.org"
+	run(press+"Approve", usage)
 	user, room = b.UserLogin.User, b.room.MXID
 	run(press+"Approve", usage)
 	if len(requests) != 0 {

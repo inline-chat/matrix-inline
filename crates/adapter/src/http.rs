@@ -1086,13 +1086,27 @@ async fn press_button(
         .await;
     match response {
         Ok(Output::InvokeMessageAction(_)) => Ok(result),
-        Ok(_) => Err(BackendError::new(Category::Internal, "unexpected invoke result").into()),
+        Ok(_) => Err(
+            BackendError::new(Category::CommitOutcomeUnknown, "unexpected invoke result").into(),
+        ),
+        Err(ClientRequestError::Command(ClientCommandError::ResponseDropped)) => {
+            Err(BackendError::new(Category::CommitOutcomeUnknown, "invoke response dropped").into())
+        }
         Err(ClientRequestError::Backend(mut err))
             if err.category == Category::Internal
                 && err.server_message.as_deref()
                     == Some("You don't have access to this agent action") =>
         {
             err.category = Category::PermissionDenied;
+            Err(err.into())
+        }
+        Err(ClientRequestError::Backend(mut err))
+            if matches!(
+                err.category,
+                Category::Network | Category::Timeout | Category::Internal
+            ) =>
+        {
+            err.category = Category::CommitOutcomeUnknown;
             Err(err.into())
         }
         Err(err) => Err(err),
@@ -1610,6 +1624,9 @@ mod tests {
                     Input::GetMessages(get) => {
                         assert_eq!(method, proto::Method::GetMessages);
                         assert_eq!(get.peer_id, peer_id);
+                        if get.message_ids == [12] {
+                            return Err(BackendError::new(Category::Network, "lookup failed"));
+                        }
                         assert_eq!(get.message_ids, vec![11]);
                         let callback = |id: &str, name: &str| proto::MessageAction {
                             action_id: id.into(),
@@ -1675,16 +1692,21 @@ mod tests {
             })
         });
         let client = InlineClient::builder().backend(backend).build().spawn();
-        let press = |label: &str| {
+        let request = |message_id, label: &str| {
             press_button(
                 &client,
                 PressButtonRequest {
                     chat_id: InlineId::new(7),
-                    message_id: InlineId::new(11),
+                    message_id: InlineId::new(message_id),
                     label: label.into(),
                 },
             )
         };
+        assert!(
+            matches!(request(12, "Approve now ✅").await, Err(ClientRequestError::Backend(e)) if e.category == Category::Network)
+        );
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+        let press = |label: &str| request(11, label);
         for label in ["Copy", "Repeat", "Mixed", "approve now ✅"] {
             assert!(
                 matches!(press(label).await, Err(ClientRequestError::Backend(e)) if e.category == Category::InvalidInput)
@@ -1697,7 +1719,7 @@ mod tests {
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
         assert!(!press("Approve now ✅").await.unwrap().requires_confirmation);
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
-        for category in [Category::PermissionDenied, Category::Internal] {
+        for category in [Category::PermissionDenied, Category::CommitOutcomeUnknown] {
             assert!(
                 matches!(press("Approve now ✅").await,Err(ClientRequestError::Backend(e)) if e.category==category)
             );
