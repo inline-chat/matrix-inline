@@ -209,14 +209,14 @@ per type. Malformed events still stall the stream.
 Source read intents are stored durably per login and account namespace. With the
 supported double-puppet transport, the bridge sends private read/fully-read
 markers only for a verified prefix of the Matrix timeline. An unread or unmapped
-event is a barrier, including unknown message types. Inspection is limited to
-20 pages of 500 events and a five-second deadline; unproven work remains pending
-and retries during dialog scans. Large or partially mapped timelines can delay
-read projection.
+event is a barrier, including unknown message types. Unmapped events are skipped
+if they were deleted (redacted) or sent by the bridge bot. Inspection is limited
+to 20 pages of 500 events and a five-second deadline; unproven work remains
+pending and retries during dialog scans. Large or partially mapped timelines can
+delay read projection.
 
 Verified plaintext edits by the original sender can be traversed. Encrypted or
-unverifiable edits, and redacted events whose durable mapping has been removed,
-remain barriers.
+unverifiable edits remain barriers.
 
 In the other direction, an explicit public Matrix receipt needs a real mapped
 event, completed source history coverage through that message, and verified
@@ -246,10 +246,18 @@ not private user receipts; that direction remains a framework limitation.
 
 Messages pinned in an Inline chat or DM are pinned in its Matrix room, including
 those pinned before the upgrade. A pin or unpin in Inline usually shows within
-about 30 seconds, or later while many chats are syncing. Pinning or unpinning in
-Matrix changes nothing in Inline.
+about 30 seconds, or later while many chats are syncing.
+
+To pin or unpin from Matrix, reply to the message with `!inline inline-pin` or
+`!inline inline-unpin`. This uses your own Inline account and changes the pin for
+everyone in the chat. The bridge bot deletes the command message if you're logged
+in and leaves a reply with the result, and the room's pins follow as above. A
+Matrix app's own pin button changes nothing in Inline.
 
 - An older pinned message appears once it has been bridged to the room.
 - Pins inside a reply thread aren't shown unless the thread has its own room.
-- Pins changed in Matrix stay that way until the Inline pins the room can show
-  change. The room's pins are then replaced with Inline's.
+- The commands refuse messages inside a Matrix thread. A command typed in a
+  thread without choosing Reply may act on the thread's original message,
+  depending on the Matrix app.
+- Pins changed with a Matrix app's pin button stay that way until the Inline pins
+  the room can show change. The room's pins are then replaced with Inline's.
