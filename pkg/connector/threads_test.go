@@ -786,6 +786,29 @@ func TestThreadRoomInheritsTheParentsMute(t *testing.T) {
 	}
 }
 
+func TestThreadMutePerLogin(t *testing.T) {
+	ctx, must := t.Context(), mustNoError(t)
+	b := newThreadBridge(t)
+	br := b.UserLogin.Bridge
+	must(br.DB.UserLogin.Insert(ctx, &database.UserLogin{ID: "43", UserMXID: b.UserLogin.UserMXID, Metadata: &UserLoginMetadata{}}))
+	login, err := br.GetExistingUserLoginByID(ctx, "43")
+	must(err)
+	t.Cleanup(login.BridgeState.Destroy)
+	other := &InlineClient{UserLogin: login, AccountID: "43", Sidecar: b.Sidecar}
+
+	b.inline.dialogs[7] = sidecar.DialogRecord{ChatID: 7, NotificationMode: stringPtr("none")}
+	must(br.DB.Portal.Insert(ctx, &database.Portal{PortalKey: b.portalKeyForChat(60), Metadata: &PortalMetadata{InlineParentChatID: int64Ptr(7)}}))
+	child := sidecar.DialogRecord{ChatID: 70, StructureKnown: true, ParentChatID: int64Ptr(60)}
+	for _, ic := range []*InlineClient{b.InlineClient, other} {
+		ic.rememberDialog(child)
+		info, err := ic.chatInfoForPortal(ctx, optionsTestPortal("70", ""), ic.chatInfoForDialog(ctx, child, nil))
+		must(err)
+		if muted := info.UserLocal != nil && info.UserLocal.MutedUntil != nil; muted != (ic == b.InlineClient) {
+			t.Errorf("login %s starts muted = %v", ic.AccountID, muted)
+		}
+	}
+}
+
 func TestThreadMuteReadFailure(t *testing.T) {
 	for _, path := range []string{"guarded", "GetChatInfo", "cached fallback"} {
 		t.Run(path, func(t *testing.T) {
