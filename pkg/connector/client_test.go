@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -1503,4 +1504,122 @@ func mustConnectorJSON(t *testing.T, value any) json.RawMessage {
 
 func stringPtr(value string) *string {
 	return &value
+}
+
+func (b *threadBridge) wantBackfill(want ...sidecar.MessageRecord) {
+	b.t.Helper()
+	sent := b.matrix.out.take()
+	if len(sent) != len(want) {
+		b.t.Fatalf("posted %d events, want %d", len(sent), len(want))
+	}
+	ctx := b.t.Context()
+	for i, msg := range want {
+		mustNoError(b.t)(b.verifyMessageDelivery(ctx, msg.ChatID, msg.MessageID))
+		row, err := b.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, "42", makeMessageID(msg.ChatID, msg.MessageID))
+		mustNoError(b.t)(err)
+		if sent[i].message.Body != msg.Content.Text || row.MXID != sent[i].id || row.Timestamp.Unix() != msg.Timestamp {
+			b.t.Fatalf("posted %s as %s, want %s mapped to %s at %d, got %v", sent[i].message.Body, sent[i].id, msg.Content.Text, row.MXID, msg.Timestamp, row.Timestamp)
+		}
+		if msg.ChatID == 70 && sent[i].message.RelatesTo.GetThreadParent() != sent[0].id {
+			b.t.Fatalf("%s was not posted under %s", msg.Content.Text, sent[0].id)
+		}
+	}
+}
+
+func TestBackfillOlderByID(t *testing.T) {
+	b := newThreadBridge(t)
+	b.setLoggedIn(true)
+	page := []sidecar.MessageRecord{textMessage(7, 8, 80), textMessage(7, 9, 90), textMessage(7, 10, 200)}
+	b.inline.messages[7] = page
+	b.UserLogin.Bridge.Config.Backfill.Queue.BatchSize = 2
+	task := &database.BackfillTask{PortalKey: b.room.PortalKey, UserLoginID: "42"}
+	_, err := b.room.Internal().DoBackwardsBackfill(t.Context(), b.UserLogin, task, nil)
+	mustNoError(t)(err)
+	b.wantBackfill(page[1:]...)
+	if task.Cursor != "7/9" || task.IsDone {
+		t.Fatalf("expected more history before 7/9, got %+v", task)
+	}
+	_, err = b.room.Internal().DoBackwardsBackfill(t.Context(), b.UserLogin, task, nil)
+	mustNoError(t)(err)
+	b.wantBackfill(page[0])
+}
+
+func TestBackfillNewerByID(t *testing.T) {
+	b := newThreadBridge(t)
+	b.setLoggedIn(true)
+	b.UserLogin.Bridge.Config.Backfill.MaxCatchupMessages = 2
+	page := []sidecar.MessageRecord{textMessage(7, 21, 50), textMessage(7, 22, 150)}
+	b.inline.messages[7] = page
+	anchor, err := b.UserLogin.Bridge.DB.Message.GetFirstPartByID(t.Context(), "42", "7/11")
+	mustNoError(t)(err)
+	b.room.Internal().DoForwardBackfill(t.Context(), b.UserLogin, anchor, nil)
+	b.wantBackfill(page...)
+	b.room.Internal().DoForwardBackfill(t.Context(), b.UserLogin, anchor, nil)
+	b.wantBackfill()
+}
+
+func TestBackfillReplyBeforeOriginal(t *testing.T) {
+	b := newThreadBridge(t)
+	b.setLoggedIn(true)
+	cfg := &b.UserLogin.Bridge.Config.Backfill
+	cfg.Queue.BatchSize = 1
+	cfg.Threads.MaxInitialMessages = 50
+	b.inline.anchors[70] = sidecar.ReplyThreadAnchor{ChatID: 70, ParentChatID: 7, ParentMessageID: 10}
+	original := textMessage(7, 10, 90)
+	original.Metadata.ReplyThread = &sidecar.MessageReplyThreadRecord{ChatID: 70, ReplyCount: 2}
+	older := textMessage(7, 8, 80)
+	b.inline.messages[7] = []sidecar.MessageRecord{older, original}
+	first, second := b.reply(1, 85), b.reply(2, 95)
+	backfill := func() {
+		t.Helper()
+		task := &database.BackfillTask{PortalKey: b.room.PortalKey, UserLoginID: "42"}
+		_, err := b.room.Internal().DoBackwardsBackfill(t.Context(), b.UserLogin, task, nil)
+		mustNoError(t)(err)
+	}
+	backfill()
+	b.wantBackfill(original, first, second)
+	b.stored(original)
+	b.wantBackfill()
+	backfill()
+	b.wantBackfill(older)
+}
+
+func TestBackfillDuplicatesAcrossRestart(t *testing.T) {
+	ctx := t.Context()
+	must := mustNoError(t)
+	path := filepath.Join(t.TempDir(), "bridge.db")
+	page := []sidecar.MessageRecord{textMessage(7, 7, 70), textMessage(7, 8, 80), textMessage(7, 9, 90), textMessage(7, 10, 95)}
+	b := openThreadBridge(t, openTestBridgeDatabase(t, path), true)
+	b.setLoggedIn(true)
+	b.UserLogin.Bridge.Config.Backfill.Queue.BatchSize = 2
+	b.inline.messages[7] = page
+	b.stored(page[1])
+	b.stored(page[2])
+	b.wantBackfill(page[1], page[2])
+	task := &database.BackfillTask{PortalKey: b.room.PortalKey, UserLoginID: "42", Cursor: "7/11"}
+	_, err := b.room.Internal().DoBackwardsBackfill(ctx, b.UserLogin, task, nil)
+	must(err)
+	b.wantBackfill(page[3])
+	task.Cursor = "7/11"
+	_, err = b.room.Internal().DoBackwardsBackfill(ctx, b.UserLogin, task, nil)
+	if err == nil || !strings.Contains(err.Error(), "no messages left") {
+		t.Fatalf("duplicate page error = %v", err)
+	}
+	b.wantBackfill()
+	must(b.UserLogin.Bridge.DB.BackfillTask.Upsert(ctx, task))
+	must(b.UserLogin.Bridge.DB.RawDB.Close())
+
+	b = openThreadBridge(t, openTestBridgeDatabase(t, path), false)
+	b.setLoggedIn(true)
+	b.matrix.out.next = 3 // Matrix event IDs survive bridge restarts.
+	b.inline.messages[7] = page
+	b.UserLogin.Bridge.Config.Backfill.Queue.BatchSize = 2
+	task, err = b.UserLogin.Bridge.DB.BackfillTask.GetNextForPortal(ctx, b.room.PortalKey, false)
+	must(err)
+	if task == nil || task.Cursor != "7/9" {
+		t.Fatalf("expected saved cursor 7/9, got %+v", task)
+	}
+	_, err = b.room.Internal().DoBackwardsBackfill(ctx, b.UserLogin, task, nil)
+	must(err)
+	b.wantBackfill(page[0])
 }

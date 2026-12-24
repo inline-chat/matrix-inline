@@ -1818,12 +1818,29 @@ func (ic *InlineClient) FetchMessages(ctx context.Context, params bridgev2.Fetch
 	}
 	hasMore := page.HasMore && cursor != ""
 	return &bridgev2.FetchMessagesResponse{
-		Messages: messages,
-		Cursor:   cursor,
-		HasMore:  hasMore,
-		Forward:  params.Forward,
-		MarkRead: false,
+		Messages:                withBackfillAnchor(messages, params),
+		AggressiveDeduplication: true,
+		Cursor:                  cursor,
+		HasMore:                 hasMore,
+		Forward:                 params.Forward,
+		MarkRead:                false,
 	}, nil
+}
+
+// Inline selects pages by ID, so sender clocks can put messages past the
+// anchor time. Put the anchor at the edge mautrix v0.33.0 scans first.
+// This temporarily breaks time order, but cutoffMessages stops trimming
+// at the anchor and removes it by ID before the page is used.
+func withBackfillAnchor(messages []*bridgev2.BackfillMessage, params bridgev2.FetchMessagesParams) []*bridgev2.BackfillMessage {
+	anchor := params.AnchorMessage
+	if anchor == nil || len(messages) == 0 {
+		return messages
+	}
+	msg := &bridgev2.BackfillMessage{ID: anchor.ID, Timestamp: anchor.Timestamp}
+	if params.Forward {
+		return append([]*bridgev2.BackfillMessage{msg}, messages...)
+	}
+	return append(messages, msg)
 }
 
 func historyRequestForBackfill(params bridgev2.FetchMessagesParams) (sidecar.HistoryRequest, error) {
@@ -1856,7 +1873,7 @@ func historyRequestForBackfill(params bridgev2.FetchMessagesParams) (sidecar.His
 		return request, nil
 	}
 	if params.AnchorMessage != nil && params.AnchorMessage.ID != "" {
-		_, messageID, err := parseBackfillAnchor(chatID, params.AnchorMessage.ID)
+		_, messageID, err := parseBackfillAnchor(chatID, threadRootID(params.AnchorMessage))
 		if err != nil {
 			return sidecar.HistoryRequest{}, err
 		}
