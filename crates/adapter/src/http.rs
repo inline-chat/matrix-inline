@@ -1041,22 +1041,14 @@ fn ack_error(category: ClientErrorCategory, message: &str) -> ClientRequestError
     ClientRequestError::Backend(inline_client::BackendError::new(category, message))
 }
 
-// The same rule as inline-client's private `user_display_name_from_proto`.
+// Ack profiles are minimal and omit bot avatars. Prefer the full name, then the username.
 fn display_name(user: &proto::User) -> Option<String> {
     let trimmed = |value: &Option<String>| value.as_deref().unwrap_or_default().trim().to_owned();
-    let bot = user
-        .bot_avatar
-        .as_ref()
-        .map(|avatar| avatar.display_name.trim());
     let full = [trimmed(&user.first_name), trimmed(&user.last_name)].join(" ");
-    [
-        bot.unwrap_or_default(),
-        full.trim(),
-        &trimmed(&user.username),
-    ]
-    .into_iter()
-    .find(|name| !name.is_empty())
-    .map(ToOwned::to_owned)
+    [full.trim(), &trimmed(&user.username)]
+        .into_iter()
+        .find(|name| !name.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 async fn message_acks(
@@ -1661,9 +1653,16 @@ mod tests {
                         };
                         assert_eq!(req.peer_id, peer_id);
                         let [id] = req.message_ids[..] else { panic!() };
+                        if id == 13 {
+                            return Ok(Output::GetMessages(proto::GetMessagesResult {
+                                messages: vec![],
+                                message_acks: Some(proto::MessageAcks::default()),
+                                seq: None,
+                            }));
+                        }
                         Ok(Output::GetMessages(proto::GetMessagesResult {
                             messages: vec![proto::Message {
-                                id: if id == 13 { 11 } else { id },
+                                id,
                                 ..Default::default()
                             }],
                             message_acks: (id != 12).then(|| proto::MessageAcks {
@@ -1679,10 +1678,6 @@ mod tests {
                                         first_name: Some("Ana".into()),
                                         last_name: Some("Diaz".into()),
                                         bot: Some(true),
-                                        bot_avatar: Some(proto::BotAvatar {
-                                            display_name: "Atlas".into(),
-                                            ..Default::default()
-                                        }),
                                         ..Default::default()
                                     },
                                     proto::User {
@@ -1722,6 +1717,7 @@ mod tests {
                         if id != 14 {
                             let cursor = proto::ChatAcknowledgement {
                                 message_ack: Some(proto::MessageAck {
+                                    // An unrelated update must never confirm this write.
                                     message_id: if id == 13 { 11 } else { id },
                                     cleared: if id == 12 { !clear } else { clear },
                                     user_id: 42,
@@ -1768,7 +1764,7 @@ mod tests {
                 .iter()
                 .map(|user| user.display_name.as_deref())
                 .collect::<Vec<_>>(),
-            [Some("Atlas"), Some("Sam Lee"), Some("river")]
+            [Some("Ana Diaz"), Some("Sam Lee"), Some("river")]
         );
         for (id, category) in [
             (12, ClientErrorCategory::Unsupported),

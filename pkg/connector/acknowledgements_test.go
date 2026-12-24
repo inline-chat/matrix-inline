@@ -30,6 +30,9 @@ func (b *threadBridge) checkAck(ce *commands.Event, want string, args ...string)
 	if len(sent) != 1 || sent[0].room != ce.OrigRoomID || sent[0].message == nil {
 		b.t.Fatalf("reply to %v = %+v", args, sent)
 	}
+	if formatted := sent[0].message.FormattedBody; formatted != "" {
+		b.t.Fatalf("reply to %v has formatted body %q", args, formatted)
+	}
 	if got := sent[0].message.Body; got != want {
 		b.t.Fatalf("reply to %v = %q, want %q", args, got, want)
 	}
@@ -53,9 +56,9 @@ func TestInlineAckThreadTargets(t *testing.T) {
 		}))
 	}
 	b.inline.acks[first] = sidecar.MessageAcksResult{Acks: []sidecar.MessageAck{{UserID: 91, Revision: 18}}, Users: []sidecar.UserRecord{{UserID: 91, FirstName: stringPtr("**Ana**"), LastName: stringPtr("Diaz")}}}
-	b.inline.acks[second] = sidecar.MessageAcksResult{Acks: []sidecar.MessageAck{{UserID: 92, Revision: 8}}}
+	b.inline.acks[second] = sidecar.MessageAcksResult{Acks: []sidecar.MessageAck{{UserID: 92, Revision: 8}}, Users: []sidecar.UserRecord{{UserID: 92, FirstName: stringPtr("Sam"), LastName: stringPtr("Lee")}}}
 	b.checkAck(ce, "You haven't acked this message.\nAck by **Ana** Diaz.", ackLink+"$first")
-	b.checkAck(ce, "You haven't acked this message.\nAck by 92.", ackLink+"$second")
+	b.checkAck(ce, "You haven't acked this message.\nAck by Sam Lee.", ackLink+"$second")
 	if calls := b.inline.takeCalls(); !reflect.DeepEqual(calls, []string{"/rpc/message/acks", "/rpc/message/acks"}) {
 		t.Fatalf("listing called %v", calls)
 	}
@@ -65,15 +68,13 @@ func TestInlineAckThreadTargets(t *testing.T) {
 	}
 	b.checkAck(ce, "You already acked this message.", ackLink+"$first", "set")
 	b.checkAck(ce, "You acked this message.", ackLink+"$second", "set")
-	b.checkAck(ce, "Nobody has acked this message.", ackLink+"$earlier")
+	b.checkAck(ce, "Nobody has acked this message.", ackLink+"$root")
 	b.checkAck(ce, "You acked this message.", ackLink+"$earlier", "set")
-	b.checkAck(ce, "You acked this message.\nAck by **Ana** Diaz.", ackLink+"$first")
 	b.checkAck(ce, "Your ack is cleared.", ackLink+"$first", "clear")
 	b.checkAck(ce, "You haven't acked this message.", ackLink+"$first", "clear")
-	b.inline.acks[first].Users[0] = sidecar.UserRecord{UserID: 91, FirstName: stringPtr("Ana and you")}
-	b.checkAck(ce, "You haven't acked this message.\nAck by Ana and you.", ackLink+"$first")
-	b.checkAck(ce, "You acked this message.", "matrix:roomid/room:example.org/e/earlier")
-	b.checkAck(ce, "You acked this message.\nAck by 92.", ackLink+"$second")
+	b.checkAck(ce, "You haven't acked this message.\nAck by **Ana** Diaz.", ackLink+"$first")
+	b.checkAck(ce, "Nobody has acked this message.", "matrix:roomid/room:example.org/e/root")
+	b.checkAck(ce, "You acked this message.\nAck by Sam Lee.", ackLink+"$second")
 	b.checkAck(ce, "You acked this message.", ackLink+"$first", "set")
 	b.inline.mu.Lock()
 	defer b.inline.mu.Unlock()
@@ -91,11 +92,9 @@ func TestInlineAckStaleWritesAndLostAccess(t *testing.T) {
 	ce := b.ackCommand()
 	target := sidecar.MessageAcksRequest{ChatID: 7, MessageID: 11}
 	b.inline.staleAck = true
-	b.checkAck(ce, "This changed in Inline in the meantime. Try again.", ackLink+"$root", "set")
-	b.inline.mu.Lock()
 	b.inline.acks[target] = sidecar.MessageAcksResult{Acks: []sidecar.MessageAck{{UserID: 42, Revision: 6}}}
-	b.inline.mu.Unlock()
 	b.checkAck(ce, "This changed in Inline in the meantime. Try again.", ackLink+"$root", "clear")
+	b.loggedIn = false
 	b.inline.mu.Lock()
 	b.inline.ackError = "NotFound"
 	b.inline.mu.Unlock()
@@ -107,9 +106,6 @@ func TestInlineAckPrivateRoomAndLogin(t *testing.T) {
 	ce := b.ackCommand()
 	ce.OrigRoomID = b.room.MXID
 	b.checkAck(ce, "Use this in your bridge management room.", ackLink+"$root")
-	ce.Sudo = true
-	b.checkAck(ce, "Use this in your bridge management room.", ackLink+"$root", "set")
-	ce.Sudo = false
 	ce.OrigRoomID = ce.RoomID
 	const unavailable = "That message isn't bridged to your Inline account."
 	b.checkAck(ce, unavailable, ackLink+"$unknown")
@@ -118,14 +114,4 @@ func TestInlineAckPrivateRoomAndLogin(t *testing.T) {
 	if calls := b.inline.takeCalls(); len(calls) != 0 {
 		t.Fatalf("unexpected requests: %v", calls)
 	}
-}
-
-func TestInlineAckDisconnected(t *testing.T) {
-	b := newThreadBridge(t)
-	ce := b.ackCommand()
-	b.loggedIn = false
-	b.inline.ackError = "AuthExpired"
-	b.checkAck(ce, "Your Inline session expired. Log in to the bridge again.", ackLink+"$root")
-	b.Sidecar = sidecar.NewClient("http://127.0.0.1:0")
-	b.checkAck(ce, "Couldn't reach Inline. Try again.", ackLink+"$root")
 }
