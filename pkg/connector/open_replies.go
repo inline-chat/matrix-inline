@@ -38,9 +38,13 @@ func fnInlineOpenReplies(ce *commands.Event) {
 	const retry = "Couldn't open the replies. Try again later."
 	unavailable := "That message isn't bridged to your Inline account."
 	portal, target := ce.Portal, ce.ReplyTo
+	if ce.User.GetDefaultLogin() == nil {
+		unavailable = "You aren't logged in to Inline. Log in through the bridge bot first."
+	} else if portal != nil {
+		unavailable += " Reply to a bridged message in a chat your Inline account can access."
+	}
 	if portal != nil {
 		ce.Redact()
-		unavailable += " Reply to a bridged message in a chat your Inline account can access."
 		if target == "" || len(ce.Args) != 0 || ce.OrigRoomID != portal.MXID {
 			ce.Reply("Reply to an Inline message with `$cmdprefix inline-open-replies`.")
 			return
@@ -73,7 +77,7 @@ func fnInlineOpenReplies(ce *commands.Event) {
 		}
 	}
 	login := ce.Bridge.GetCachedUserLoginByID(portal.Receiver)
-	if login == nil || login.UserMXID != ce.User.MXID {
+	if login == nil {
 		ce.Reply(unavailable)
 		return
 	}
@@ -93,12 +97,15 @@ func fnInlineOpenReplies(ce *commands.Event) {
 		ce.Reply(unavailable)
 		return
 	}
-	answer, err := ic.openReplies(ce.Ctx, portal.MXID, row, parent, messageID)
-	if isFinalInlineError(err) {
-		answer = noReplies
-	} else if err != nil {
-		ce.Log.Err(err).Msg("Failed to open Inline replies")
-		answer = retry
+	answer := unavailable
+	if login.UserMXID == ce.User.MXID {
+		answer, err = ic.openReplies(ce.Ctx, portal.MXID, row, parent, messageID)
+		if isFinalInlineError(err) {
+			answer = noReplies
+		} else if err != nil {
+			ce.Log.Err(err).Msg("Failed to open Inline replies")
+			answer = retry
+		}
 	}
 	if ce.Portal == nil {
 		ce.Reply("%s", answer)
@@ -213,14 +220,11 @@ func (ic *InlineClient) deliverReplyHistory(ctx context.Context, child int64, re
 		return err
 	}
 	newest := replies[len(replies)-1].MessageID
-	if checkpoint == 0 {
+	if !exists || checkpoint == 0 {
 		for _, reply := range replies {
 			if err := eventHandlingResultError("reply", ic.queueInlineMessage(ctx, reply)); err != nil {
 				return err
 			}
-		}
-		if exists {
-			return nil
 		}
 		if err := ic.persistHistoryCheckpoint(ctx, child, newest); err != nil {
 			return err

@@ -83,7 +83,12 @@ func (b *threadBridge) runOpenCommand(user *bridgev2.User, room id.RoomID, comma
 func (b *threadBridge) openByReply(target, root id.EventID, want string) []sentEvent {
 	b.t.Helper()
 	b.setLoggedIn(true)
-	sent := b.runOpenCommand(b.UserLogin.User, b.room.MXID, "inline-open-replies", target)
+	return b.openByReplyAs(b.UserLogin.User, target, root, want)
+}
+
+func (b *threadBridge) openByReplyAs(user *bridgev2.User, target, root id.EventID, want string) []sentEvent {
+	b.t.Helper()
+	sent := b.runOpenCommand(user, b.room.MXID, "inline-open-replies", target)
 	if len(sent) < 2 || sent[0].redacts != "$cmd" || sent[0].room != b.room.MXID {
 		b.t.Fatalf("expected command redaction first, got %+v", sent)
 	}
@@ -136,9 +141,17 @@ func TestOpenRepliesLoggedOut(t *testing.T) {
 }
 
 func TestOpenRepliesOnlySelectedChat(t *testing.T) {
-	for _, name := range []string{"hidden", "ID only", "by reply"} {
+	for _, name := range []string{"hidden", "ID only", "by reply", "old checkpoint", "retry delivery"} {
 		t.Run(name, func(t *testing.T) {
 			b := nestedReplies(t)
+			if name == "old checkpoint" {
+				b.rememberHistoryDelivered(80, 1)
+			}
+			if name == "retry delivery" {
+				b.matrix.out.failRoom = "!80:example.org"
+				b.wantNotice(b.openReplies(managementRoom, "$sent1"), managementRoom, "Couldn't open the replies. Try again later.")
+				b.matrix.out.failRoom = ""
+			}
 			if name == "ID only" {
 				for _, child := range []int64{80, 81} {
 					b.inline.dialogs[child] = sidecar.DialogRecord{ChatID: child}
@@ -166,6 +179,11 @@ func TestOpenRepliesOnlySelectedChat(t *testing.T) {
 			}
 			if len(sent) != 1 || sent[0].room != "!80:example.org" || sent[0].message.Body != "80/1" {
 				t.Fatalf("unexpected events: %+v", sent)
+			}
+			saved, err := b.UserLogin.Bridge.DB.Portal.GetByKey(t.Context(), b.portalKeyForChat(80))
+			mustNoError(t)(err)
+			if checkpoint := saved.Metadata.(*PortalMetadata).HistoryCheckpoint; checkpoint != 1 {
+				t.Fatalf("saved checkpoint %d, want 1", checkpoint)
 			}
 			room := sent[0].room
 			if exists, err := b.hasMatrixRoom(t.Context(), 81); err != nil || exists {
@@ -202,8 +220,8 @@ func TestOpenRepliesExistingRoomWithoutCheckpoint(t *testing.T) {
 	}
 	saved, err := b.UserLogin.Bridge.DB.Portal.GetByKey(t.Context(), key)
 	mustNoError(t)(err)
-	if checkpoint := saved.Metadata.(*PortalMetadata).HistoryCheckpoint; checkpoint != 0 {
-		t.Fatalf("saved checkpoint %d after delivering only the latest 20 replies", checkpoint)
+	if checkpoint := saved.Metadata.(*PortalMetadata).HistoryCheckpoint; checkpoint != 45 {
+		t.Fatalf("saved checkpoint %d, want 45", checkpoint)
 	}
 }
 
@@ -370,12 +388,15 @@ func TestOpenRepliesRefused(t *testing.T) {
 	must := mustNoError(t)
 	guest, err := br.GetUserByMXID(t.Context(), "@other:example.org")
 	must(err)
-	check(guest, b.room.MXID, "inline-open-replies", "$sent1", unavailable+hint)
+	const noLogin = "You aren't logged in to Inline. Log in through the bridge bot first."
+	b.wantNotice(b.openAs(guest, managementRoom, "$sent1"), managementRoom, noLogin)
+	b.openByReplyAs(guest, "$sent1", "$root", noLogin)
 	must(br.DB.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "43", UserMXID: "@other:example.org", Metadata: &UserLoginMetadata{}}))
 	other, err := br.GetExistingUserLoginByID(t.Context(), "43")
 	must(err)
 	t.Cleanup(other.BridgeState.Destroy)
 	other.Client.(*InlineClient).setLoggedIn(true)
+	b.openByReplyAs(other.User, "$sent1", "$root", unavailable+hint)
 	b.wantNotice(b.openAs(other.User, managementRoom, "$sent1"), managementRoom, unavailable)
 	if calls := b.inline.takeCalls(); len(calls) > 0 {
 		t.Fatalf("unexpected Inline lookup: %v", calls)

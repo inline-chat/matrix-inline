@@ -51,6 +51,7 @@ type threadIntent struct {
 	next        int
 	sent        []sentEvent
 	createErr   error
+	failRoom    id.RoomID
 	invitedRoom id.RoomID
 	invitedUser id.UserID
 }
@@ -62,6 +63,9 @@ func (i *threadIntent) GetEvent(context.Context, id.RoomID, id.EventID) (*event.
 func (i *threadIntent) SendMessage(_ context.Context, room id.RoomID, kind event.Type, content *event.Content, _ *bridgev2.MatrixSendExtra) (*mautrix.RespSendEvent, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if room == i.failRoom && room != "" {
+		return nil, errors.New("delivery failed")
+	}
 	i.next++
 	sent := sentEvent{id: id.EventID(fmt.Sprintf("$sent%d", i.next)), room: room, kind: kind}
 	switch parsed := content.Parsed.(type) {
