@@ -119,7 +119,10 @@ func TestMatrixReceiptRequiresExplicitMappedTarget(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/rpc/read" {
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"chunk":[{"event_id":"$read","type":"m.room.message","content":{"msgtype":"m.text","body":"x"}}]}`)
+			fmt.Fprint(w, `{"chunk":[
+				{"event_id":"$read","type":"m.room.message","content":{"msgtype":"m.text","body":"x"}},
+				{"event_id":"$notice","type":"m.room.message","sender":"@bridge:example.org","content":{"msgtype":"m.notice","body":"Pinned in Inline."}}
+			]}`)
 			return
 		}
 		calls.Add(1)
@@ -139,7 +142,7 @@ func TestMatrixReceiptRequiresExplicitMappedTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bridge.Bot = &fakeAppserviceIntent{api: &appservice.IntentAPI{Client: matrixClient}}
+	bridge.Bot = &fakeAppserviceIntent{MatrixAPI: bridge.Bot, api: &appservice.IntentAPI{Client: matrixClient}}
 	client := &InlineClient{UserLogin: &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: "42"}, Bridge: bridge}, Sidecar: sidecar.NewClient(server.URL), history: map[int64]int64{7: 10}, historyLoaded: map[int64]struct{}{7: {}}}
 	portal := testPortal("7")
 	portal.Receiver = "42"

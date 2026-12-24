@@ -18,6 +18,7 @@ const (
 	actionSend   inlineAction = "send"
 	actionEdit   inlineAction = "edit"
 	actionDelete inlineAction = "delete"
+	actionPin    inlineAction = "pin"
 	actionReact  inlineAction = "react"
 	actionChat   inlineAction = "change chat"
 )
@@ -51,10 +52,14 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 			actionSend:   "Inline doesn't accept this message.",
 			actionEdit:   "Inline doesn't accept this edit.",
 			actionDelete: "Inline can't delete this message.",
+			actionPin:    "Inline can't pin or unpin this message.",
 			actionReact:  "Inline doesn't accept this reaction.",
 			actionChat:   "Inline doesn't accept this change.",
 		}[action])
 	case "NotFound":
+		if action == actionPin {
+			return final(event.MessageStatusGenericError, "This message or chat is no longer available to you in Inline.")
+		}
 		if action == actionSend || action == actionChat {
 			return final(event.MessageStatusGenericError, "This chat is no longer available in Inline.")
 		}
@@ -72,7 +77,11 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 		}
 		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(true).WithErrorReason(event.MessageStatusNetworkError).WithMessage(message)
 	case "CommitOutcomeUnknown":
-		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(false).WithErrorReason(event.MessageStatusNetworkError).WithMessage(unconfirmedSendMessage)
+		message := unconfirmedSendMessage
+		if action == actionPin {
+			message = "Inline didn't confirm the change. Check the message's pin in Inline before trying again."
+		}
+		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(false).WithErrorReason(event.MessageStatusNetworkError).WithMessage(message)
 	default:
 		// Network, timeout, internal and transport failures.
 		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(false).WithErrorReason(event.MessageStatusNetworkError).WithMessage("Couldn't reach Inline. Try again.")

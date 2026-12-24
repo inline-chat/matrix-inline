@@ -336,6 +336,12 @@ func TestClientParticipantsAndChatCreation(t *testing.T) {
 				ParentChatID:    int64Ptr(7),
 				ParentMessageID: int64Ptr(11),
 			})
+		case "/rpc/pin":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["chat_id"] != float64(7) || body["message_id"] != float64(11) || body["unpin"] != true {
+				t.Errorf("pin request = %+v, error = %v", body, err)
+			}
+			writeRPCResult(t, w, "empty", struct{}{})
 		case "/rpc/chat/pins":
 			var request ChatStateRequest
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.ChatID != 7 {
@@ -415,6 +421,9 @@ func TestClientParticipantsAndChatCreation(t *testing.T) {
 		t.Fatalf("reply thread = %#v, want chat 101 parent message 11", reply)
 	}
 
+	if err := client.PinMessage(t.Context(), PinMessageRequest{ChatID: 7, MessageID: 11, Unpin: true}); err != nil {
+		t.Fatalf("PinMessage: %v", err)
+	}
 	pins, err := client.ChatPins(context.Background(), ChatStateRequest{ChatID: 7})
 	if err != nil || len(pins) != 2 || pins[0] != 12 || pins[1] != 11 {
 		t.Fatalf("ChatPins() = %v, %v", pins, err)

@@ -142,10 +142,15 @@ func (ic *InlineClient) projectReadState(ctx context.Context, state *sidecar.Rea
 // readScope is one Inline chat in a Matrix room: the room's own chat, or a
 // thread in it. Inline tracks reads per chat; Matrix has one timeline for both.
 type readScope struct {
+	bot    id.UserID
 	key    networkid.PortalKey
 	chatID int64
 	// threadRoot is the event a thread hangs off. It's empty for the room's own chat.
 	threadRoot id.EventID
+}
+
+func (ic *InlineClient) newReadScope(key networkid.PortalKey, chatID int64, threadRoot id.EventID) readScope {
+	return readScope{bot: ic.UserLogin.Bridge.Bot.GetMXID(), key: key, chatID: chatID, threadRoot: threadRoot}
 }
 
 func (ic *InlineClient) readScopeForChat(ctx context.Context, chatID int64) (readScope, id.RoomID, error) {
@@ -155,7 +160,7 @@ func (ic *InlineClient) readScopeForChat(ctx context.Context, chatID int64) (rea
 		return readScope{}, "", err
 	}
 	if portal != nil && portal.MXID != "" {
-		return readScope{key: key, chatID: chatID}, portal.MXID, nil
+		return ic.newReadScope(key, chatID, ""), portal.MXID, nil
 	}
 	place, threaded, err := ic.savedThreadPlace(ctx, chatID)
 	if err != nil {
@@ -183,7 +188,7 @@ func (ic *InlineClient) threadReadScope(ctx context.Context, key networkid.Porta
 	if root == "" {
 		return readScope{}, errors.New("the thread's original message isn't in Matrix")
 	}
-	return readScope{key: key, chatID: chatID, threadRoot: root}, nil
+	return ic.newReadScope(key, chatID, root), nil
 }
 
 func (ic *InlineClient) matrixEventForMessage(ctx context.Context, key networkid.PortalKey, messageID networkid.MessageID) (id.EventID, error) {
@@ -336,6 +341,9 @@ func verifiedSourceReadReceipt(ctx context.Context, timeline []*event.Event, sco
 			return 0, false, err
 		}
 		if mapped == nil {
+			if scope.skipUnmapped(evt) {
+				continue
+			}
 			transparent, err := verifiedTimelineEdit(ctx, evt, scope.key, seenSenders, lookup)
 			if err != nil {
 				return 0, false, err
@@ -370,6 +378,12 @@ func verifiedSourceReadReceipt(ctx context.Context, timeline []*event.Event, sco
 		}
 	}
 	return readTo, found, nil
+}
+
+// Pin commands are redacted and their replies come from the bot. Both
+// markers survive encryption, where the command text isn't available.
+func (scope readScope) skipUnmapped(evt *event.Event) bool {
+	return evt.Unsigned.RedactedBecause != nil || (scope.bot != "" && evt.Sender == scope.bot)
 }
 
 // An authenticated plaintext replacement from the original Matrix sender does
@@ -447,6 +461,9 @@ func verifiedReadPrefix(ctx context.Context, timeline []*event.Event, scope read
 			return "", err
 		}
 		if mapped == nil {
+			if scope.skipUnmapped(evt) {
+				continue
+			}
 			transparent, err := verifiedTimelineEdit(ctx, evt, scope.key, seenSenders, lookup)
 			if err != nil {
 				return "", err

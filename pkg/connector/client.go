@@ -807,7 +807,7 @@ func (ic *InlineClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridge
 	if err != nil {
 		return fmt.Errorf("invalid Inline read receipt target: %w", err)
 	}
-	room := readScope{key: msg.Portal.PortalKey, chatID: portalChatID(msg.Portal.PortalKey)}
+	room := ic.newReadScope(msg.Portal.PortalKey, portalChatID(msg.Portal.PortalKey), "")
 	if chatID == room.chatID {
 		if msg.Receipt.IsThread() {
 			// Opening a thread shows its original message, not the rest of the chat.

@@ -322,6 +322,10 @@ func (c *Client) DeleteMessage(ctx context.Context, request DeleteMessageRequest
 	return c.doRPC(ctx, http.MethodPost, "/rpc/delete", request, "empty", nil)
 }
 
+func (c *Client) PinMessage(ctx context.Context, request PinMessageRequest) error {
+	return c.doRPC(ctx, http.MethodPost, "/rpc/pin", request, "empty", nil)
+}
+
 func (c *Client) React(ctx context.Context, request ReactRequest) error {
 	return c.doRPC(ctx, http.MethodPost, "/rpc/react", request, "empty", nil)
 }

@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/bridgev2/commands"
+	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
@@ -213,5 +215,88 @@ func TestChatPinsLeaveHistoryBudget(t *testing.T) {
 	mustNoError(t)(b.syncDeferredDialogWork(t.Context(), dialogs, 2))
 	if calls := b.inline.takeCalls(); !slices.Equal(calls, []string{"/rpc/chat/pins", "/rpc/history"}) {
 		t.Fatalf("expected pins then history, got %v", calls)
+	}
+}
+
+func TestInlinePinCommands(t *testing.T) {
+	b := newThreadBridge(t)
+	b.setLoggedIn(true)
+	b.reply(71, 2000)
+	b.stored(b.original())
+	b.wantReplies(71)
+	br := b.room.Bridge
+	br.Config.CommandPrefix = "!inline"
+	br.Commands = commands.NewProcessor(br)
+	registerInlineCommands(br)
+	user := b.UserLogin.User
+	run := func(command string, target id.EventID, notice string, want ...sidecar.PinMessageRequest) {
+		t.Helper()
+		br.Commands.Handle(t.Context(), b.room.MXID, "$command", user, command, target)
+		sent := b.matrix.out.take()
+		if len(sent) != 2 || sent[0].redacts != "$command" || sent[1].message == nil || sent[1].message.MsgType != event.MsgNotice {
+			t.Fatalf("got %+v, want command redaction and one notice", sent)
+		}
+		if got := sent[1].message.Body; got != notice {
+			t.Fatalf("notice = %q, want %q", got, notice)
+		}
+		b.wantPins()
+		b.inline.mu.Lock()
+		defer b.inline.mu.Unlock()
+		if !reflect.DeepEqual(b.inline.pinRequests, want) {
+			t.Fatalf("pin requests = %+v, want %+v", b.inline.pinRequests, want)
+		}
+		b.inline.pinRequests = nil
+	}
+	pin := sidecar.PinMessageRequest{ChatID: 7, MessageID: 11}
+	run("inline-pin", "$root", "Pinned in Inline.", pin)
+	run("inline-unpin", "$root", "Unpinned in Inline.", sidecar.PinMessageRequest{ChatID: 7, MessageID: 11, Unpin: true})
+	run("inline-pin", "", "Reply to the message you want to pin with `!inline inline-pin`.")
+	run("inline-pin $other", "$root", "Reply to the message you want to pin with `!inline inline-pin`.")
+	run("inline-unpin", "", "Reply to the message you want to unpin with `!inline inline-unpin`.")
+	run("inline-pin", "$unknown", "That message isn't bridged to Inline.")
+	run("inline-pin", "$sent1", "Messages inside a Matrix thread can't be pinned or unpinned from here. Use Inline instead.")
+	b.inline.mu.Lock()
+	b.inline.pinError = "InvalidInput"
+	b.inline.mu.Unlock()
+	run("inline-pin", "$root", "Inline can't pin or unpin this message.", pin)
+	br.Commands.Handle(t.Context(), "!unbridged:example.org", "$command", user, "inline-unpin", "$root")
+	if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].message == nil || sent[0].message.Body != "That command can only be ran in portal rooms." {
+		t.Fatalf("expected portal requirement, got %+v", sent)
+	}
+	other, err := br.GetUserByMXID(t.Context(), "@other:example.org")
+	mustNoError(t)(err)
+	br.Commands.Handle(t.Context(), b.room.MXID, "$command", other, "inline-pin", "$root")
+	if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].message == nil || sent[0].message.Body != "That command requires you to be logged in." {
+		t.Fatalf("expected login requirement, got %+v", sent)
+	}
+	mustNoError(t)(br.DB.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "43", UserMXID: other.MXID, Metadata: &UserLoginMetadata{}}))
+	login, err := br.GetExistingUserLoginByID(t.Context(), "43")
+	mustNoError(t)(err)
+	t.Cleanup(login.BridgeState.Destroy)
+	user = other
+	run("inline-pin", "$root", "Your Inline account isn't connected to this room. Check that you're logged in to the bridge and that your account is in this chat.")
+}
+
+func TestReadsAcrossPinCommand(t *testing.T) {
+	b := newThreadBridge(t)
+	ctx := t.Context()
+	scope, _, err := b.readScopeForChat(ctx, 7)
+	mustNoError(t)(err)
+	messages := b.room.Bridge.DB.Message
+	mustNoError(t)(messages.Insert(ctx, &database.Message{ID: makeMessageID(7, 12), Room: scope.key, SenderID: "7", MXID: "$next", Timestamp: time.Unix(101, 0), Metadata: &MessageMetadata{}}))
+	bot := b.matrix.out.GetMXID()
+	timeline := []*event.Event{
+		{ID: "$root", Type: event.EventEncrypted},
+		{ID: "$command", Type: event.EventEncrypted, Sender: b.UserLogin.UserMXID, Unsigned: event.Unsigned{RedactedBecause: &event.Event{Type: event.EventRedaction, Sender: bot}}},
+		{ID: "$notice", Type: event.EventEncrypted, Sender: bot},
+		{ID: "$next", Type: event.EventEncrypted},
+	}
+	prefix, err := verifiedReadPrefix(ctx, timeline, scope, 12, messages.GetPartByMXID)
+	if err != nil || prefix != "$next" {
+		t.Errorf("read prefix = %s, %v; want $next", prefix, err)
+	}
+	readTo, safe, err := verifiedSourceReadReceipt(ctx, timeline, scope, "$next", 12, messages.GetPartByMXID)
+	if err != nil || !safe || readTo != 12 {
+		t.Errorf("source receipt = %d, %v, %v; want 12, true, nil", readTo, safe, err)
 	}
 }

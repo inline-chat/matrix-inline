@@ -8,12 +8,12 @@ use inline_client::{
     ChatStateSnapshot, ClientErrorCategory, ClientEvent, ClientFailure, ClientStatus,
     ConnectRequest, CreateDmRequest, CreateReplyThreadRequest, CreateThreadRequest, CreatedChat,
     DeleteChatRequest, DeleteMessageRequest, DialogsPage, DialogsRequest, EditMessageRequest,
-    EventReliability, HistoryPage, HistoryRequest, InlineId, MessageMutation, ReactRequest,
-    ReadRequest, RemoveChatParticipantRequest, ReplyThreadAnchorRequest, ReplyThreadAnchorResult,
-    SearchUsersRequest, SendTextRequest, SetDialogArchivedRequest, SetDialogPinnedRequest,
-    SetMarkedUnreadRequest, SpaceMembersPage, SpaceMembersRequest, TypingRequest,
-    UpdateChatInfoRequest, UpdateDialogNotificationsRequest, UploadHandle, UploadRequest,
-    UsersPage, UsersRequest,
+    EventReliability, HistoryPage, HistoryRequest, InlineId, MessageMutation, PinMessageRequest,
+    ReactRequest, ReadRequest, RemoveChatParticipantRequest, ReplyThreadAnchorRequest,
+    ReplyThreadAnchorResult, SearchUsersRequest, SendTextRequest, SetDialogArchivedRequest,
+    SetDialogPinnedRequest, SetMarkedUnreadRequest, SpaceMembersPage, SpaceMembersRequest,
+    TypingRequest, UpdateChatInfoRequest, UpdateDialogNotificationsRequest, UploadHandle,
+    UploadRequest, UsersPage, UsersRequest,
 };
 use serde::{Deserialize, Serialize};
 
@@ -239,6 +239,8 @@ pub enum SidecarCommand {
     EditMessage(EditMessageRequest),
     /// Delete or unsend a message.
     DeleteMessage(DeleteMessageRequest),
+    /// Pin or unpin a message for everyone.
+    PinMessage(PinMessageRequest),
     /// Add or remove a reaction.
     React(ReactRequest),
     /// Mark messages read.
@@ -290,6 +292,7 @@ impl SidecarCommand {
             Self::SendText(_) => "send_text",
             Self::EditMessage(_) => "edit_message",
             Self::DeleteMessage(_) => "delete_message",
+            Self::PinMessage(_) => "pin_message",
             Self::React(_) => "react",
             Self::Read(_) => "read",
             Self::SetMarkedUnread(_) => "set_marked_unread",

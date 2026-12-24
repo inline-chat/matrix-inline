@@ -28,7 +28,7 @@ use inline_client::{
     AuthStartRequest, AuthVerifyRequest, ChatParticipantsRequest, ClientCommandError,
     ClientErrorCategory, ClientRequestError, ClientStatus, ConnectRequest, CreateDmRequest,
     CreateReplyThreadRequest, CreateThreadRequest, DeleteMessageRequest, DialogsRequest,
-    EditMessageRequest, HistoryRequest, InlineClient, ReactRequest, ReadRequest,
+    EditMessageRequest, HistoryRequest, InlineClient, PinMessageRequest, ReactRequest, ReadRequest,
     ReplyThreadAnchorRequest, SearchUsersRequest, SendTextRequest, SpaceMembersRequest,
     TypingRequest, UploadRequest, UsersRequest,
 };
@@ -454,6 +454,7 @@ pub fn sidecar_router_with_state(state: AdapterHttpState) -> Router {
         .route("/rpc/send_text", post(rpc_send_text))
         .route("/rpc/edit", post(rpc_edit_message))
         .route("/rpc/delete", post(rpc_delete_message))
+        .route("/rpc/pin", post(rpc_pin))
         .route("/rpc/react", post(rpc_react))
         .route("/rpc/read", post(rpc_read))
         .route("/rpc/marked-unread", post(rpc_set_marked_unread))
@@ -838,6 +839,14 @@ async fn rpc_delete_message(
     dispatch_command(state, client, SidecarCommand::DeleteMessage(request)).await
 }
 
+async fn rpc_pin(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<PinMessageRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::PinMessage(request)).await
+}
+
 async fn rpc_react(
     AdapterRequestClient(client): AdapterRequestClient,
     State(state): State<AdapterHttpState>,
@@ -1163,6 +1172,10 @@ async fn handle_command(
         }
         SidecarCommand::DeleteMessage(delete) => {
             client.delete_message(delete).await?;
+            Ok(SidecarResult::Empty)
+        }
+        SidecarCommand::PinMessage(pin) => {
+            client.pin_message(pin).await?;
             Ok(SidecarResult::Empty)
         }
         SidecarCommand::React(react) => {
@@ -2495,6 +2508,15 @@ mod tests {
             .unwrap();
 
         let requests = [
+            (
+                "/rpc/pin",
+                serde_json::to_vec(&PinMessageRequest {
+                    chat_id: InlineId::new(7),
+                    message_id: InlineId::new(11),
+                    unpin: false,
+                })
+                .unwrap(),
+            ),
             (
                 "/rpc/chat/participants/add",
                 serde_json::to_vec(&inline_client::AddChatParticipantRequest {

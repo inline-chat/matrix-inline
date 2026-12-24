@@ -578,6 +578,12 @@ type DeleteMessageRequest struct {
 	ExternalID *ExternalID `json:"external_id,omitempty"`
 }
 
+type PinMessageRequest struct {
+	ChatID    int64 `json:"chat_id"`
+	MessageID int64 `json:"message_id"`
+	Unpin     bool  `json:"unpin"`
+}
+
 type ReactRequest struct {
 	ChatID     int64       `json:"chat_id"`
 	MessageID  int64       `json:"message_id"`

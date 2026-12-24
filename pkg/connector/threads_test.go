@@ -78,6 +78,7 @@ func (i *threadIntent) take() []sentEvent {
 type fakeInline struct {
 	t            *testing.T
 	mu           sync.Mutex
+	pinRequests  []sidecar.PinMessageRequest
 	pins         map[int64][]int64
 	historyError string
 	pinError     string
@@ -103,6 +104,15 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	switch r.URL.Path {
+	case "/rpc/pin":
+		var request sidecar.PinMessageRequest
+		decode(&request)
+		f.pinRequests = append(f.pinRequests, request)
+		if f.pinError != "" {
+			writeConnectorSidecarError(f.t, w, f.pinError, "pin refused")
+			return
+		}
+		writeConnectorSidecarResult(f.t, w, "empty", struct{}{})
 	case "/rpc/chat/pins":
 		var request sidecar.ChatStateRequest
 		decode(&request)
