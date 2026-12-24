@@ -21,12 +21,10 @@ legacy source structure is refreshed before assigning a type. A child
 conversation that isn't a [reply thread](#reply-threads) keeps a separate room
 and its own history and audience. Its topic
 can show parent context and a backlink when the parent is accessible and already
-mapped for that login. If Inline confirms loss of access, the bridge removes
-the parent line and keeps the child description. Removal can lag until the
-next refresh, and the bridge skips hidden children by default and non-DM
-children under `dm_only`. A failed check leaves the
-topic unchanged. The bridge respects topics you edit or clear.
-Private child details are never written into the parent.
+mapped for that login. Private child details are never written into the parent.
+If Inline refuses access to the parent, a later refresh removes the parent line;
+a failed check keeps it. Hidden children (by default) and non-DM children under
+`dm_only` aren't refreshed.
 Hidden dialogs remain excluded by default.
 
 User-authored Matrix topics are preserved. Pending child context and workspace

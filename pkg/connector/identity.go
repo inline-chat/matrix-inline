@@ -141,24 +141,19 @@ func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2
 		if current != nil {
 			_ = current.Content.ParseRaw(event.StateTopic)
 			topic := current.Content.AsTopic().Topic
-			switch current.Sender {
-			case portal.Bridge.Bot.GetMXID():
-				// Matrix may have accepted a write before the portal was saved.
-				if !meta.ChildTopicOwned || meta.OwnedChildTopic != topic {
-					meta.ChildTopicOwned, meta.OwnedChildTopic = true, topic
-					changed = true
-				}
-			default:
+			if current.Sender != portal.Bridge.Bot.GetMXID() {
 				meta.UserTopic, meta.ChildTopicOwned, meta.OwnedChildTopic = true, false, ""
 				portal.Topic, portal.TopicSet = topic, true
 				return true
 			}
+			// Matrix may have accepted a write before the portal was saved.
+			if !meta.ChildTopicOwned || meta.OwnedChildTopic != topic {
+				meta.ChildTopicOwned, meta.OwnedChildTopic = true, topic
+				changed = true
+			}
 			if topic != portal.Topic {
 				portal.Topic, portal.TopicSet = topic, true
 				changed = true
-				if topic != "" && (!meta.ChildTopicOwned || topic != meta.OwnedChildTopic) {
-					return changed
-				}
 			}
 		}
 	}
