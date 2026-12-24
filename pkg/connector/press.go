@@ -36,8 +36,7 @@ func fnInlinePress(ce *commands.Event) {
 		reply(body)
 	}
 	evt, err := ce.Bot.GetEvent(ce.Ctx, ce.OrigRoomID, ce.EventID)
-	if err != nil || evt == nil || evt.Type != event.EventMessage ||
-		(evt.Content.Parsed == nil && evt.Content.ParseRaw(evt.Type) != nil) {
+	if err != nil {
 		fail("Couldn't read your command. Nothing was pressed.")
 		return
 	}
@@ -58,7 +57,7 @@ func fnInlinePress(ce *commands.Event) {
 	const unavailable = "That message isn't bridged to your Inline account."
 	login, _, err := ce.Portal.FindPreferredLogin(ce.Ctx, ce.User, false)
 	var ic *InlineClient
-	if err == nil && login != nil && login.UserMXID == evt.Sender {
+	if err == nil && login.UserMXID == evt.Sender {
 		ic, _ = login.Client.(*InlineClient)
 	}
 	if ic == nil {

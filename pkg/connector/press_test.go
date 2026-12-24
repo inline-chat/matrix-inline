@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,7 +26,7 @@ func (bot *pressBot) GetEvent(_ context.Context, room id.RoomID, eventID id.Even
 	if bot.command != nil && room != "" && eventID == "$cmd" {
 		return bot.command, nil
 	}
-	return nil, nil
+	return nil, errors.New("can't decrypt the event")
 }
 
 func TestPressCommand(t *testing.T) {

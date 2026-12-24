@@ -375,15 +375,15 @@ func verifiedSourceReadReceipt(ctx context.Context, timeline []*event.Event, sco
 // Commands and bot notices never get Inline message rows.
 func (scope readScope) isBridgeEvent(ctx context.Context, evt *event.Event) bool {
 	br := scope.bridge
-	if br == nil || br.Bot == nil {
+	if br == nil {
 		return false
 	}
-	if evt.Sender != "" && evt.Sender == br.Bot.GetMXID() {
+	if evt.Sender == br.Bot.GetMXID() {
 		return true
 	}
 	if evt.Type == event.EventEncrypted {
 		decrypted, err := br.Bot.GetEvent(ctx, scope.room, evt.ID)
-		if err != nil || decrypted == nil || decrypted.ID != evt.ID {
+		if err != nil {
 			return false
 		}
 		evt = decrypted

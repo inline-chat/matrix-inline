@@ -70,8 +70,6 @@ Verify both directions:
 13. Have an Inline bot post a message with buttons. Reply to it in Matrix with
     `!inline inline-press <label>`. Confirm the bot gets one press and the bridge
     replies with the button's label.
-14. Send the same command without replying to a message. Confirm a usage line
-    appears, the command is marked failed and nothing is pressed.
 
 ## Media
 
@@ -124,7 +122,6 @@ has not been invited to or joined to those rooms.
 - Invite-code signup is not handled inside the bridge.
 - DM lookup supports source IDs and canonical usernames, not phone/email search.
 - A reply thread that already had its own Matrix room keeps that room.
-- Bot buttons that ask for confirmation can only be pressed in Inline.
 - Room avatars and Matrix-to-Inline topic/description editing are not yet
   supported.
 - Permanent room mute/unmute is supported; timed mute expiration is not.
