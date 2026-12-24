@@ -2,7 +2,6 @@ package connector
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -57,10 +56,14 @@ func (m *recordingMatrix) recordedStatuses() []bridgev2.MessageStatus {
 	return append([]bridgev2.MessageStatus(nil), m.statuses...)
 }
 
-type recordingIntent struct{ deliveryTestIntent }
+type recordingIntent struct {
+	deliveryTestIntent
+	uploaded []byte
+}
 
-func (*recordingIntent) UploadMedia(context.Context, id.RoomID, []byte, string, string) (id.ContentURIString, *event.EncryptedFileInfo, error) {
-	return "", nil, errors.New("no media uploads in tests")
+func (m *recordingIntent) UploadMedia(_ context.Context, _ id.RoomID, data []byte, _, _ string) (id.ContentURIString, *event.EncryptedFileInfo, error) {
+	m.uploaded = data
+	return "mxc://test/upload", nil, nil
 }
 
 func testBridgeLogin(t *testing.T) (*bridgev2.Bridge, *bridgev2.UserLogin, *recordingMatrix) {
@@ -69,17 +72,7 @@ func testBridgeLogin(t *testing.T) (*bridgev2.Bridge, *bridgev2.UserLogin, *reco
 	matrix := &recordingMatrix{}
 	br := bridgev2.NewBridge(db.BridgeID, db.Database, zerolog.Nop(), &bridgeconfig.BridgeConfig{SplitPortals: true}, matrix, &deliveryTestNetwork{}, func(*bridgev2.Bridge) bridgev2.CommandProcessor { return nil })
 	br.BackgroundCtx = t.Context()
-	if err := db.User.Insert(t.Context(), &database.User{MXID: "@test:example.org"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "42", UserMXID: "@test:example.org", Metadata: &UserLoginMetadata{}}); err != nil {
-		t.Fatal(err)
-	}
-	login, err := br.GetExistingUserLoginByID(t.Context(), "42")
-	if err != nil || login == nil {
-		t.Fatalf("load login: %v", err)
-	}
-	t.Cleanup(login.BridgeState.Destroy)
+	login := insertTestLogin(t, br, &UserLoginMetadata{})
 	return br, login, matrix
 }
 

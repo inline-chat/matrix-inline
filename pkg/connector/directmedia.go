@@ -2,6 +2,8 @@ package connector
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -16,8 +18,7 @@ import (
 func (ic *InlineConnector) SetUseDirectMedia() { ic.useDirectMedia = true }
 
 func directMediaID(portal *bridgev2.Portal, message sidecar.MessageRecord) networkid.MediaID {
-	// Without a file ID inlineMediaIdentity would put the signed URL in the MXC.
-	if portal.Bridge == nil || portal.Receiver == "" || message.Content.FileID == "" {
+	if portal.Bridge == nil {
 		return nil
 	}
 	network, ok := portal.Bridge.Network.(*InlineConnector)
@@ -33,7 +34,7 @@ func (ic *InlineConnector) Download(ctx context.Context, mediaID networkid.Media
 		return nil, mautrix.MNotFound
 	}
 	chatID, messageID, err := parseMessageID(networkid.MessageID(parts[1] + "/" + parts[2]))
-	if err != nil || messageID <= 0 || parts[3] == "" {
+	if err != nil {
 		return nil, mautrix.MNotFound
 	}
 	login := ic.br.GetCachedUserLoginByID(networkid.UserLoginID(parts[0]))
@@ -46,13 +47,16 @@ func (ic *InlineConnector) Download(ctx context.Context, mediaID networkid.Media
 	}
 	message, err := client.inlineMessage(ctx, chatID, messageID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", mediaproxy.ErrNetworkError, err)
 	}
 	if message == nil || inlineMediaIdentity(message.Content) != parts[3] || strings.TrimSpace(message.Content.URL) == "" {
 		return nil, mautrix.MNotFound
 	}
 	return &mediaproxy.GetMediaResponseFile{Callback: func(w *os.File) (*mediaproxy.FileMeta, error) {
-		if err := copyInlineURL(ctx, w, message.Content.URL, maxInlineMediaDownload, "media"); err != nil {
+		err := readInlineURL(ctx, message.Content.URL, maxInlineMediaDownload, "media", func(r io.Reader) (int64, error) {
+			return io.Copy(w, r)
+		})
+		if err != nil {
 			return nil, err
 		}
 		return &mediaproxy.FileMeta{ContentType: inlineMediaMimeType(message.Content)}, nil

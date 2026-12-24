@@ -3,21 +3,21 @@ package connector
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
+
 	"sync/atomic"
 	"testing"
 
-	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/crypto/attachment"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/federation"
 	"maunium.net/go/mautrix/id"
 	"maunium.net/go/mautrix/mediaproxy"
 
@@ -26,16 +26,6 @@ import (
 
 func (*identityMatrixConnector) GenerateContentURI(_ context.Context, mediaID networkid.MediaID) (id.ContentURIString, error) {
 	return id.ContentURIString("mxc://direct/" + string(mediaID)), nil
-}
-
-type mediaIntent struct {
-	bridgev2.MatrixAPI
-	uploaded []byte
-}
-
-func (m *mediaIntent) UploadMedia(_ context.Context, _ id.RoomID, data []byte, _, _ string) (id.ContentURIString, *event.EncryptedFileInfo, error) {
-	m.uploaded = data
-	return "mxc://test/upload", nil, nil
 }
 
 func TestDirectMediaConversion(t *testing.T) {
@@ -50,7 +40,7 @@ func TestDirectMediaConversion(t *testing.T) {
 	size, width, height := uint64(5), uint32(30), uint32(20)
 	message := sidecar.MessageRecord{ChatID: 7, MessageID: 11, Content: sidecar.MessageContent{Type: "media", Kind: "photo", FileID: "123", URL: server.URL, SizeBytes: &size, Width: &width, Height: &height}}
 	for _, direct := range []bool{false, true} {
-		intent := &mediaIntent{}
+		intent := &recordingIntent{}
 		downloads.Store(0)
 		if direct {
 			br.Network.(*InlineConnector).SetUseDirectMedia()
@@ -75,6 +65,10 @@ func TestDirectMediaConversion(t *testing.T) {
 
 func TestDirectMediaDownload(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/failed" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		if r.URL.Path == "/fresh" {
 			_, _ = io.WriteString(w, "photo")
 			return
@@ -92,52 +86,61 @@ func TestDirectMediaDownload(t *testing.T) {
 			writeConnectorSidecarError(t, w, "PermissionDenied", "refused")
 			return
 		}
-		if req.ChatID != 7 || (*req.BeforeMessageID != 2 && *req.BeforeMessageID != 3) {
+		if req.ChatID == 9 {
+			writeConnectorSidecarError(t, w, "Network", "offline")
+			return
+		}
+		if req.ChatID != 7 || (*req.BeforeMessageID != 2 && *req.BeforeMessageID != 3 && *req.BeforeMessageID != 4) {
 			t.Errorf("history = %+v", req)
 		}
 		message := sidecar.MessageRecord{ChatID: 7, MessageID: 1, Content: sidecar.MessageContent{Type: "media", Kind: "photo", FileID: "123", URL: "http://" + r.Host + "/fresh"}}
+		if *req.BeforeMessageID == 4 {
+			message.MessageID = 3
+			message.Content.URL = "http://" + r.Host + "/failed"
+		}
 		writeConnectorSidecarResult(t, w, "history", sidecar.HistoryPage{Messages: []sidecar.MessageRecord{message}})
 	}))
 	defer server.Close()
 	db := testBridgeDatabase(t)
 	br, _ := identityTestBridge(t, db)
-	if err := db.User.Insert(t.Context(), &database.User{MXID: "@test:example.org"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "42", UserMXID: "@test:example.org", Metadata: &UserLoginMetadata{SidecarURL: server.URL}}); err != nil {
-		t.Fatal(err)
-	}
-	login, err := br.GetExistingUserLoginByID(t.Context(), "42")
-	if err != nil || login == nil {
-		t.Fatalf("load login: %v", err)
-	}
-	t.Cleanup(login.BridgeState.Destroy)
+	insertTestLogin(t, br, &UserLoginMetadata{SidecarURL: server.URL})
 	network := br.Network.(*InlineConnector)
-	response, err := network.Download(t.Context(), networkid.MediaID("42/7/1/photo/123"), nil)
+	proxy, err := mediaproxy.New("direct", federation.GenerateSigningKey().SynapseString(), func(ctx context.Context, key string, params map[string]string) (mediaproxy.GetMediaResponse, error) {
+		mediaID, err := base64.RawURLEncoding.DecodeString(key)
+		if err != nil {
+			return nil, err
+		}
+		return network.Download(ctx, mediaID, params)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	file, err := os.CreateTemp(t.TempDir(), "download")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	meta, err := response.(*mediaproxy.GetMediaResponseFile).Callback(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(file.Name())
-	if err != nil || string(data) != "photo" || meta.ContentType != "image/jpeg" {
-		t.Fatalf("download = %q, %+v, %v", data, meta, err)
-	}
-	for _, key := range []string{"43/7/1/photo/123", "bad", "42/x/1/photo/123", "42/7/2/photo/123", "42/7/1/photo/124", "42/8/1/photo/123"} {
-		if _, err := network.Download(t.Context(), networkid.MediaID(key), nil); !errors.Is(err, mautrix.MNotFound) {
-			t.Errorf("%s: %v", key, err)
+	for _, tc := range []struct {
+		key    string
+		status int
+	}{
+		{"42/7/1/photo/123", http.StatusOK},
+		{"43/7/1/photo/123", http.StatusNotFound},
+		{"bad", http.StatusNotFound},
+		{"42/x/1/photo/123", http.StatusNotFound},
+		{"42/7/2/photo/123", http.StatusNotFound},
+		{"42/7/1/photo/124", http.StatusNotFound},
+		{"42/8/1/photo/123", http.StatusNotFound},
+		{"42/9/1/photo/123", http.StatusBadGateway},
+		{"42/7/3/photo/123", http.StatusInternalServerError},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/download/direct/"+base64.RawURLEncoding.EncodeToString([]byte(tc.key)), nil)
+		res := httptest.NewRecorder()
+		proxy.ClientMediaRouter.ServeHTTP(res, req)
+		if res.Code != tc.status {
+			t.Errorf("%s: got %d (%s), want %d", tc.key, res.Code, res.Body, tc.status)
+		} else if res.Code == http.StatusOK && (res.Body.String() != "photo" || res.Header().Get("Content-Type") != "image/jpeg") {
+			t.Errorf("%s: got %q, %s", tc.key, res.Body, res.Header())
 		}
 	}
 }
 
-func TestCopyInlineURLLimit(t *testing.T) {
+func TestReadInlineURLLimit(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/chunked" {
 			w.(http.Flusher).Flush()
@@ -148,7 +151,7 @@ func TestCopyInlineURLLimit(t *testing.T) {
 	}))
 	defer server.Close()
 	for _, path := range []string{"/chunked", "/known"} {
-		if err := copyInlineURL(t.Context(), io.Discard, server.URL+path, 4, "media"); !isPermanentMediaFailure(err) {
+		if _, err := downloadInlineURL(t.Context(), server.URL+path, 4, "media"); !isPermanentMediaFailure(err) {
 			t.Errorf("%s: %v", path, err)
 		}
 	}

@@ -203,11 +203,7 @@ func newThreadBridge(t *testing.T) *threadBridge {
 	server := httptest.NewServer(inline)
 	t.Cleanup(server.Close)
 	must := mustNoError(t)
-	must(db.User.Insert(t.Context(), &database.User{MXID: "@test:example.org"}))
-	must(db.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "42", UserMXID: "@test:example.org", Metadata: &UserLoginMetadata{ThreadsSince: 1000}}))
-	login, err := br.GetExistingUserLoginByID(t.Context(), "42")
-	must(err)
-	t.Cleanup(login.BridgeState.Destroy)
+	login := insertTestLogin(t, br, &UserLoginMetadata{ThreadsSince: 1000})
 	ic := &InlineClient{UserLogin: login, AccountID: "42", Sidecar: sidecar.NewClient(server.URL), dialogs: map[int64]sidecar.DialogRecord{7: inline.dialogs[7]}}
 	login.Client = ic
 	key := ic.portalKeyForChat(7)

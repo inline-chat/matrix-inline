@@ -1,7 +1,6 @@
 package connector
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -3902,14 +3901,19 @@ func downloadInlineAvatar(ctx context.Context, rawURL string) ([]byte, error) {
 }
 
 func downloadInlineURL(ctx context.Context, rawURL string, maxBytes int64, label string) ([]byte, error) {
-	var buf bytes.Buffer
-	if err := copyInlineURL(ctx, &buf, rawURL, maxBytes, label); err != nil {
+	var data []byte
+	err := readInlineURL(ctx, rawURL, maxBytes, label, func(r io.Reader) (int64, error) {
+		var err error
+		data, err = io.ReadAll(r)
+		return int64(len(data)), err
+	})
+	if err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	return data, nil
 }
 
-func copyInlineURL(ctx context.Context, dst io.Writer, rawURL string, maxBytes int64, label string) error {
+func readInlineURL(ctx context.Context, rawURL string, maxBytes int64, label string, read func(io.Reader) (int64, error)) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return permanentMediaFailure(fmt.Errorf("parse %s URL: %w", label, err))
@@ -3942,7 +3946,7 @@ func copyInlineURL(ctx context.Context, dst io.Writer, rawURL string, maxBytes i
 	if resp.ContentLength > maxBytes {
 		return permanentMediaFailure(fmt.Errorf("%s Content-Length exceeds %d byte bridge download limit", label, maxBytes))
 	}
-	n, err := io.Copy(dst, io.LimitReader(resp.Body, maxBytes+1))
+	n, err := read(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return fmt.Errorf("read %s response: %w", label, err)
 	}
