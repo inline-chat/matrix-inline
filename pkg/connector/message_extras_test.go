@@ -75,8 +75,8 @@ func TestVCardCaptionIsReadable(t *testing.T) {
 
 func TestBotButtonsAreListed(t *testing.T) {
 	converted := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: &event.MessageEventContent{MsgType: event.MsgText, Body: "Deploy?"}}}}
-	appendInlineActionsNotice(converted, []sidecar.MessageActionRecord{{ActionID: "a", Label: "Approve"}, {ActionID: "b", Label: "Deny"}})
-	if converted.Parts[0].Content.Body != "Deploy?\n\nButtons: Approve, Deny. Open Inline to use them." {
+	appendInlineActionsNotice(nil, converted, []sidecar.MessageActionRecord{{Kind: "callback", ActionID: "a", Label: "Approve"}, {Kind: "callback", ActionID: "b", Label: "Deny"}})
+	if converted.Parts[0].Content.Body != "Deploy?\n\nButtons: 1. Approve, 2. Deny. Reply to this message with !inline inline-press <number>." {
 		t.Fatalf("body = %q", converted.Parts[0].Content.Body)
 	}
 }

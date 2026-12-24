@@ -76,3 +76,18 @@ func TestDirectoryRPCsSendCurrentProtocolAndAccountNamespace(t *testing.T) {
 		t.Fatalf("got %d calls", calls)
 	}
 }
+
+func TestPressButtonRPC(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req PressButtonRequest
+		if r.Method != "POST" || r.URL.Path != "/rpc/message/press" || r.Header.Get("X-Inline-Protocol-Version") != "8" || r.Header.Get("X-Inline-Session-Namespace") != "account-a" || json.NewDecoder(r.Body).Decode(&req) != nil || req != (PressButtonRequest{ChatID: 7, MessageID: 11, Number: 2}) {
+			t.Errorf("unexpected press %s %+v", r.URL.Path, req)
+		}
+		writeJSON(t, w, Response{ProtocolVersion: ProtocolVersion, Outcome: ResponseOutcome{Status: "ok", Data: json.RawMessage(`{"type":"press_button","data":{"label":"Approve","interaction_id":0}}`)}})
+	}))
+	defer server.Close()
+	got, err := NewClient(server.URL).WithSessionNamespace("account-a").PressButton(t.Context(), PressButtonRequest{ChatID: 7, MessageID: 11, Number: 2})
+	if err != nil || got.Label != "Approve" || got.InteractionID == nil || *got.InteractionID != 0 {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+}

@@ -111,6 +111,9 @@ type InlineClient struct {
 	readProjectionCursor   int64
 	readProjectionAttempts map[int64]time.Time
 
+	pressMu sync.Mutex
+	presses map[int64]pendingPress
+
 	pendingSendsMu sync.Mutex
 	pendingSends   map[networkid.TransactionID]pendingSend
 
@@ -2726,7 +2729,7 @@ func (ic *InlineClient) handleSidecarEvent(ctx context.Context, envelope *sideca
 		if envelope.Event.MessageActionAnswered == nil {
 			return errors.New("malformed MessageActionAnswered sidecar event")
 		}
-		ic.UserLogin.Bridge.Log.Debug().Msg("Handled Inline message action response with no Matrix projection")
+		ic.answerPress(ctx, envelope.Event.MessageActionAnswered)
 		return nil
 	case "MessageUpserted":
 		if envelope.Event.MessageUpserted == nil {
@@ -3721,7 +3724,7 @@ func convertInlineMessage(ctx context.Context, portal *bridgev2.Portal, intent b
 	applyInlineMediaPresentation(converted, data, true)
 	applyInlineRecordEntities(ctx, portal, converted, data)
 	applyInlineForwardNotice(ctx, portal, converted, data.Metadata.Forward)
-	appendInlineActionsNotice(converted, data.Metadata.Actions)
+	appendInlineActionsNotice(portal, converted, data.Metadata.Actions)
 	applyInlineLinkPreviews(ctx, portal, intent, converted, data.Metadata.Attachments)
 	fitInlineTextForMatrix(converted)
 	setInlineMessageFingerprint(converted, data)
@@ -3752,7 +3755,7 @@ func convertInlineMessageEdit(ctx context.Context, portal *bridgev2.Portal, inte
 	}
 	applyInlineRecordEntities(ctx, portal, converted, data)
 	applyInlineForwardNotice(ctx, portal, converted, data.Metadata.Forward)
-	appendInlineActionsNotice(converted, data.Metadata.Actions)
+	appendInlineActionsNotice(portal, converted, data.Metadata.Actions)
 	applyInlineLinkPreviews(ctx, portal, intent, converted, data.Metadata.Attachments)
 	fitInlineTextForMatrix(converted)
 	setInlineMessageFingerprint(converted, data)

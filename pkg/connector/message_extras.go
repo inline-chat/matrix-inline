@@ -108,19 +108,21 @@ func vCardCaption(data []byte) string {
 	return caption
 }
 
-// appendInlineActionsNotice lists a bot message's buttons, which Matrix can't
-// show or press, so the message doesn't read as a dead end. Buttons that open
-// a web page become links.
-func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, actions []sidecar.MessageActionRecord) {
+// Number only callbacks, in the same row order used by the adapter.
+func appendInlineActionsNotice(portal *bridgev2.Portal, converted *bridgev2.ConvertedMessage, actions []sidecar.MessageActionRecord) {
 	if converted == nil || len(converted.Parts) == 0 || converted.Parts[0].Content == nil {
 		return
 	}
 	plain := make([]string, 0, len(actions))
 	rich := make([]string, 0, len(actions))
-	pressable, linked := false, false
+	callbacks := 0
+	other, linked := false, false
 	for _, action := range actions {
 		label := strings.TrimSpace(action.Label)
-		if label == "" {
+		if action.Kind == "callback" {
+			callbacks++
+			label = fmt.Sprintf("%d. %s", callbacks, label)
+		} else if label == "" {
 			continue
 		}
 		href := ""
@@ -130,7 +132,7 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, actions []s
 			}
 		}
 		if href == "" {
-			pressable = true
+			other = other || action.Kind != "callback"
 			plain = append(plain, label)
 			rich = append(rich, html.EscapeString(label))
 			continue
@@ -144,7 +146,16 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, actions []s
 		return
 	}
 	prefix, suffix := "Links: ", ""
-	if pressable {
+	if callbacks > 0 {
+		commandPrefix := defaultCommandPrefix
+		if portal != nil && portal.Bridge != nil && portal.Bridge.Config != nil && portal.Bridge.Config.CommandPrefix != "" {
+			commandPrefix = portal.Bridge.Config.CommandPrefix
+		}
+		prefix, suffix = "Buttons: ", ". Reply to this message with "+commandPrefix+" inline-press <number>."
+		if other {
+			suffix += " Open Inline for the others."
+		}
+	} else if other {
 		prefix, suffix = "Buttons: ", ". Open Inline to use them."
 	}
 	if content.Format != event.FormatHTML && linked {

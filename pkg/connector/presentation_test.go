@@ -216,7 +216,7 @@ func TestStableMediaURLDropsOnlySignatures(t *testing.T) {
 
 func TestURLButtonsBecomeLinks(t *testing.T) {
 	converted := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: &event.MessageEventContent{MsgType: event.MsgText, Body: "Ready"}}}}
-	appendInlineActionsNotice(converted, []sidecar.MessageActionRecord{{Label: "Docs", Kind: "open_url", URL: stringPtr("https://inline.chat/docs")}, {Label: "Bad", Kind: "open_url", URL: stringPtr("javascript:x")}})
+	appendInlineActionsNotice(nil, converted, []sidecar.MessageActionRecord{{Label: "Docs", Kind: "open_url", URL: stringPtr("https://inline.chat/docs")}, {Label: "Bad", Kind: "open_url", URL: stringPtr("javascript:x")}})
 	content := converted.Parts[0].Content
 	if content.Body != "Ready\n\nButtons: Docs (https://inline.chat/docs), Bad. Open Inline to use them." {
 		t.Fatalf("body = %q", content.Body)
@@ -225,7 +225,7 @@ func TestURLButtonsBecomeLinks(t *testing.T) {
 		t.Fatalf("formatted = %q", content.FormattedBody)
 	}
 	links := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: &event.MessageEventContent{MsgType: event.MsgText, Body: "Ready"}}}}
-	appendInlineActionsNotice(links, []sidecar.MessageActionRecord{{Label: "Docs", URL: stringPtr("https://inline.chat/docs")}})
+	appendInlineActionsNotice(nil, links, []sidecar.MessageActionRecord{{Label: "Docs", URL: stringPtr("https://inline.chat/docs")}})
 	if links.Parts[0].Content.Body != "Ready\n\nLinks: Docs (https://inline.chat/docs)" {
 		t.Fatalf("links-only body = %q", links.Parts[0].Content.Body)
 	}

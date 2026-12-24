@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
@@ -129,6 +130,7 @@ func (ic *InlineClient) projectReadState(ctx context.Context, state *sidecar.Rea
 	if err != nil {
 		return err
 	}
+	scope.bridge, scope.room = ic.UserLogin.Bridge, room
 	target, err := verifiedReadPrefix(ctx, timeline, scope, *state.ReadMaxID, ic.UserLogin.Bridge.DB.Message.GetPartByMXID)
 	if err != nil || target == "" {
 		return err
@@ -142,6 +144,8 @@ func (ic *InlineClient) projectReadState(ctx context.Context, state *sidecar.Rea
 // readScope is one Inline chat in a Matrix room: the room's own chat, or a
 // thread in it. Inline tracks reads per chat; Matrix has one timeline for both.
 type readScope struct {
+	bridge *bridgev2.Bridge
+	room   id.RoomID
 	key    networkid.PortalKey
 	chatID int64
 	// threadRoot is the event a thread hangs off. It's empty for the room's own chat.
@@ -295,6 +299,7 @@ func (ic *InlineClient) verifySourceReadReceipt(ctx context.Context, msg *bridge
 	if err != nil {
 		return 0, fmt.Errorf("inspect Matrix source read order: %w", err)
 	}
+	scope.bridge, scope.room = ic.UserLogin.Bridge, msg.Portal.MXID
 	readTo, safe, err := verifiedSourceReadReceipt(ctx, timeline, scope, msg.EventID, messageID, ic.UserLogin.Bridge.DB.Message.GetPartByMXID)
 	if err != nil {
 		return 0, err
@@ -328,6 +333,9 @@ func verifiedSourceReadReceipt(ctx context.Context, timeline []*event.Event, sco
 			return 0, false, err
 		}
 		if mapped == nil {
+			if scope.isBridgeEvent(ctx, evt) {
+				continue
+			}
 			transparent, err := verifiedTimelineEdit(ctx, evt, scope.key, seenSenders, lookup)
 			if err != nil {
 				return 0, false, err
@@ -362,6 +370,35 @@ func verifiedSourceReadReceipt(ctx context.Context, timeline []*event.Event, sco
 		}
 	}
 	return readTo, found, nil
+}
+
+// Commands and bot notices never get Inline message rows.
+func (scope readScope) isBridgeEvent(ctx context.Context, evt *event.Event) bool {
+	br := scope.bridge
+	if br == nil || br.Bot == nil {
+		return false
+	}
+	if evt.Sender != "" && evt.Sender == br.Bot.GetMXID() {
+		return true
+	}
+	if evt.Type == event.EventEncrypted {
+		decrypted, err := br.Bot.GetEvent(ctx, scope.room, evt.ID)
+		if err != nil || decrypted == nil || decrypted.ID != evt.ID {
+			return false
+		}
+		evt = decrypted
+	}
+	if evt.Type != event.EventMessage || br.Config.CommandPrefix == "" {
+		return false
+	}
+	if evt.Content.Parsed == nil && evt.Content.ParseRaw(evt.Type) != nil {
+		return false
+	}
+	// Match bridgev2's command routing, including quoted replies.
+	msg := evt.Content.AsMessage()
+	msg.RemoveReplyFallback()
+	msg.RemovePerMessageProfileFallback()
+	return strings.HasPrefix(msg.Body, br.Config.CommandPrefix)
 }
 
 // An authenticated plaintext replacement from the original Matrix sender does
@@ -439,6 +476,9 @@ func verifiedReadPrefix(ctx context.Context, timeline []*event.Event, scope read
 			return "", err
 		}
 		if mapped == nil {
+			if scope.isBridgeEvent(ctx, evt) {
+				continue
+			}
 			transparent, err := verifiedTimelineEdit(ctx, evt, scope.key, seenSenders, lookup)
 			if err != nil {
 				return "", err

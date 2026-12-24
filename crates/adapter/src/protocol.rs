@@ -18,7 +18,7 @@ use inline_client::{
 use serde::{Deserialize, Serialize};
 
 /// Current bridge adapter command/event protocol version.
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 
 /// Version metadata returned by health/status endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +237,8 @@ pub enum SidecarCommand {
     EditMessage(EditMessageRequest),
     /// Delete or unsend a message.
     DeleteMessage(DeleteMessageRequest),
+    /// Press a callback on the current message.
+    PressButton(PressButtonRequest),
     /// Add or remove a reaction.
     React(ReactRequest),
     /// Mark messages read.
@@ -286,6 +288,7 @@ impl SidecarCommand {
             Self::ReplyThreadAnchor(_) => "reply_thread_anchor",
             Self::SendText(_) => "send_text",
             Self::EditMessage(_) => "edit_message",
+            Self::PressButton(_) => "press_button",
             Self::DeleteMessage(_) => "delete_message",
             Self::React(_) => "react",
             Self::Read(_) => "read",
@@ -304,6 +307,26 @@ impl SidecarCommand {
 pub struct ChatStateRequest {
     /// Inline chat ID to inspect.
     pub chat_id: InlineId,
+}
+
+/// A one-based callback number on an Inline message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PressButtonRequest {
+    /// Inline chat.
+    pub chat_id: InlineId,
+    /// Message in the chat.
+    pub message_id: InlineId,
+    /// Position among callbacks in row order.
+    pub number: usize,
+}
+
+/// The current button and its delivery status.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PressButtonResult {
+    /// Current button text.
+    pub label: String,
+    /// Absent for confirmation, zero when the bot has left.
+    pub interaction_id: Option<i64>,
 }
 
 /// Adapter auth verify result.
@@ -373,6 +396,8 @@ pub enum SidecarResult {
     ReplyThreadAnchor(ReplyThreadAnchorResult),
     /// Message mutation acknowledgement.
     Message(MessageMutation),
+    /// Outcome of a callback press.
+    PressButton(PressButtonResult),
     /// Upload handle.
     Upload(UploadHandle),
 }
