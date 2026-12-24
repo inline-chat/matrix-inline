@@ -1560,6 +1560,7 @@ func TestBackfillNewerByID(t *testing.T) {
 
 func TestBackfillReplyBeforeOriginal(t *testing.T) {
 	b := newThreadBridge(t)
+	b.matrix.caps.BatchSending = true
 	b.setLoggedIn(true)
 	cfg := &b.UserLogin.Bridge.Config.Backfill
 	cfg.Queue.BatchSize = 1

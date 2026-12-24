@@ -27,7 +27,23 @@ import (
 // threadMatrix records every message event the bridge sends.
 type threadMatrix struct {
 	redactingMatrix
-	out threadIntent
+	out  threadIntent
+	caps bridgev2.MatrixCapabilities
+}
+
+func (m *threadMatrix) GetCapabilities() *bridgev2.MatrixCapabilities { return &m.caps }
+
+func (*threadMatrix) GenerateDeterministicEventID(_ id.RoomID, _ networkid.PortalKey, msg networkid.MessageID, part networkid.PartID) id.EventID {
+	return id.EventID(fmt.Sprintf("$%s:%s", msg, part))
+}
+
+func (m *threadMatrix) BatchSend(_ context.Context, room id.RoomID, req *mautrix.ReqBeeperBatchSend, _ []*bridgev2.MatrixSendExtra) (*mautrix.RespBeeperBatchSend, error) {
+	m.out.mu.Lock()
+	defer m.out.mu.Unlock()
+	for _, evt := range req.Events {
+		m.out.sent = append(m.out.sent, sentEvent{id: evt.ID, room: room, kind: evt.Type, message: evt.Content.AsMessage()})
+	}
+	return &mautrix.RespBeeperBatchSend{}, nil
 }
 
 func (m *threadMatrix) BotIntent() bridgev2.MatrixAPI { return &m.out }
