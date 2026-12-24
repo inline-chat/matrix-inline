@@ -32,6 +32,7 @@ chats into Matrix rooms, and send messages between Matrix/Beeper and Inline.
 - [x] Management commands for status and reconnect
 - [ ] New Inline account signup or invite-code onboarding
 - [x] Inline reply threads as Matrix threads, both ways
+- [x] Inline auto-delete period shown in the room topic
 - [x] Bounded source-account people search for DM creation
 - [x] Supported rich text, verified user mentions, and attachment caption edits
 - [x] Inline link previews, forwards, stickers, GIFs and voice waveforms

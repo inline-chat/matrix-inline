@@ -328,5 +328,5 @@ message, so later messages wait behind it.
 - Run:
 
 ```sh
-curl -fsS -H "X-Inline-Protocol-Version: 7" -X POST http://127.0.0.1:29342/rpc/resume | jq .
+curl -fsS -H "X-Inline-Protocol-Version: 8" -X POST http://127.0.0.1:29342/rpc/resume | jq .
 ```
