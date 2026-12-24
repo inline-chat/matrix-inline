@@ -378,32 +378,32 @@ func TestCreateChannelPreservesWorkspaceVisibilityAndValidatesBeforeMutation(t *
 func identityInt64Ptr(value int64) *int64 { return &value }
 
 func TestOfflineUserClearedTopicIsNotReplaced(t *testing.T) {
-	db := testBridgeDatabase(t)
-	bridge, _ := identityTestBridge(t, db)
+	bridge, _ := identityTestBridge(t, testBridgeDatabase(t))
 	matrix := bridge.Matrix.(*identityMatrixConnector)
-	matrix.topicSender = "@owner:example.org"
 	portal := testPortal("8")
-	portal.MXID = "!child:example.org"
-	portal.Bridge = bridge
-	portal.Topic = "Old bridge context"
-	portal.Metadata = &PortalMetadata{ChildTopicOwned: true, OwnedChildTopic: portal.Topic}
-	client := &InlineClient{}
-	client.updateChildContext(t.Context(), portal, sidecar.DialogRecord{ChatID: 8, StructureKnown: true, Description: stringPtr("New source description")})
-	if portal.Topic != "" || !portal.Metadata.(*PortalMetadata).UserTopic {
-		t.Fatal("offline user-cleared topic was overwritten")
-	}
-	meta := portal.Metadata.(*PortalMetadata)
-	meta.UserTopic, meta.AutoDeletePeriod = false, 86400
-	dialog := sidecar.DialogRecord{ChatID: 8, StructureKnown: true}
-	for _, edit := range []string{"Edited offline", "", autoDeleteWarning(86400) + " Keep this."} {
-		matrix.topic = edit
-		client.updateChildContext(t.Context(), portal, dialog)
-		want := autoDeleteWarning(86400)
-		if edit != "" {
-			want = edit + "\n\n" + want
-		}
-		if portal.Topic != want || !meta.UserTopic {
-			t.Fatalf("offline edit %q: got %q, want %q", edit, portal.Topic, want)
+	portal.MXID, portal.Bridge = "!child:example.org", bridge
+	meta := &PortalMetadata{ChildTopicOwned: true, OwnedChildTopic: "Old bridge context"}
+	portal.Metadata, portal.Topic = meta, meta.OwnedChildTopic
+	dialog := sidecar.DialogRecord{ChatID: 8, StructureKnown: true, Description: stringPtr("New source description")}
+	warning := autoDeleteWarning(86400)
+	const owner = "@owner:example.org"
+	for _, tc := range []struct {
+		sender     id.UserID
+		edit, want string
+		period     int32
+		user       bool
+	}{
+		{bridge.Bot.GetMXID(), *dialog.Description + "\n\n" + warning, *dialog.Description + "\n\n" + warning, 86400, false},
+		{owner, "", "", 0, true},
+		{owner, "Edited offline", "Edited offline\n\n" + warning, 86400, true},
+		{owner, "", warning, 86400, true},
+		{owner, warning + " Keep this.", "Keep this.\n\n" + warning, 86400, true},
+		{bridge.Bot.GetMXID(), "Notes\n\n" + autoDeleteWarning(604800), "Notes", 0, true},
+	} {
+		matrix.topicSender, matrix.topic = tc.sender, tc.edit
+		(&InlineClient{}).updateTopic(t.Context(), portal, dialog, tc.period)
+		if portal.Topic != tc.want || meta.UserTopic != tc.user {
+			t.Errorf("offline edit %q: got %q (user %t), want %q", tc.edit, portal.Topic, meta.UserTopic, tc.want)
 		}
 	}
 }
@@ -512,25 +512,23 @@ func TestAutoDeleteUnresolvedParentAndUserTopic(t *testing.T) {
 	portal.Metadata, portal.Topic = meta, base
 	for _, days := range []int32{7, 1, 0} {
 		client.updateTopic(t.Context(), portal, dialog, days*86400)
-		want := base
-		if days > 0 {
-			want += "\n\n" + autoDeleteWarning(days*86400)
-		}
+		want := strings.TrimSuffix(base+"\n\n"+autoDeleteWarning(days*86400), "\n\n")
 		if portal.Topic != want {
 			t.Fatalf("days %d: %q", days, portal.Topic)
 		}
 	}
-	for _, topic := range []string{"My topic", "", autoDeleteWarning(86400) + " Keep this."} {
+	for topic, text := range map[string]string{
+		"My topic": "My topic", "": "",
+		autoDeleteWarning(86400) + " Keep this.":              "Keep this.",
+		"Before\n\n" + autoDeleteWarning(86400) + "\n\nAfter": "Before\n\nAfter",
+	} {
 		_, err := client.HandleMatrixRoomTopic(t.Context(), &bridgev2.MatrixRoomTopic{MatrixEventBase: bridgev2.MatrixEventBase[*event.TopicEventContent]{Portal: portal, Content: &event.TopicEventContent{Topic: topic}}})
 		mustNoError(t)(err)
 		for _, days := range []int32{0, 1, 0, 7, 0} {
 			client.updateTopic(t.Context(), portal, dialog, days*86400)
-			want := topic
+			want := text
 			if days > 0 {
-				if topic != "" {
-					want += "\n\n"
-				}
-				want += autoDeleteWarning(days * 86400)
+				want = strings.TrimPrefix(text+"\n\n"+autoDeleteWarning(days*86400), "\n\n")
 			}
 			if portal.Topic != want || !meta.UserTopic || meta.ChildTopicOwned {
 				t.Fatalf("user topic %q, want %q", portal.Topic, want)

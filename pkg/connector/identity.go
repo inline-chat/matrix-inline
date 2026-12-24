@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -79,25 +80,27 @@ func portalIdentityMetadata(portal *bridgev2.Portal) *PortalMetadata {
 	return meta
 }
 
-const autoDeleteOpening = "Auto-delete is on: Inline deletes messages here for everyone after "
+const (
+	autoDeleteOpening = "Auto-delete is on: Inline deletes messages here for everyone after "
+	autoDeleteClosing = ". Reply threads under a deleted message are deleted too, even if they have recent replies."
+)
+
+var autoDeletePattern = regexp.MustCompile(`(\n\n)?` + regexp.QuoteMeta(autoDeleteOpening) + `[^.\n]+` + regexp.QuoteMeta(autoDeleteClosing))
 
 func autoDeleteWarning(period int32) string {
 	if period > 0 {
 		days := exfmt.DurationCustom(time.Duration(period)*time.Second, nil, exfmt.Day)
-		return autoDeleteOpening + days + ". Reply threads under a deleted message are deleted too, even if they have recent replies."
+		return autoDeleteOpening + days + autoDeleteClosing
 	}
 	return ""
 }
 
-func withoutAutoDeleteWarning(topic string, period int32) string {
-	if period == 0 {
-		return topic
+func withoutAutoDeleteWarning(topic string) string {
+	text := autoDeletePattern.ReplaceAllString(topic, "")
+	if strings.HasPrefix(topic, autoDeleteOpening) && text != topic {
+		return strings.TrimLeft(text, " \n")
 	}
-	warning := autoDeleteWarning(period)
-	if topic == warning {
-		return ""
-	}
-	return strings.TrimSuffix(topic, "\n\n"+warning)
+	return text
 }
 
 func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2.Portal, dialog sidecar.DialogRecord) bool {
@@ -116,9 +119,7 @@ func (ic *InlineClient) updateTopic(ctx context.Context, portal *bridgev2.Portal
 	changed := !int64PtrEqual(meta.InlineParentChatID, dialog.ParentChatID) || !int64PtrEqual(meta.InlineParentMessageID, dialog.ParentMessageID)
 	meta.InlineParentChatID, meta.InlineParentMessageID = dialog.ParentChatID, dialog.ParentMessageID
 	if portal.MXID != "" {
-		// Offline edits (including an intentionally empty topic) may precede
-		// this bridge version or its local state. Inspect Matrix ownership before
-		// replacing a topic; a failed read leaves the pending context intact.
+		// Check Matrix for offline edits and bot writes whose reply was lost.
 		if portal.Bridge == nil || portal.Bridge.Bot == nil {
 			return changed
 		}
@@ -133,14 +134,17 @@ func (ic *InlineClient) updateTopic(ctx context.Context, portal *bridgev2.Portal
 		if current != nil {
 			_ = current.Content.ParseRaw(event.StateTopic)
 			topic := current.Content.AsTopic().Topic
-			userEdit := current.Sender != "" && current.Sender != portal.Bridge.Bot.GetMXID()
-			if userEdit && !meta.UserTopic {
+			botEdit := current.Sender == portal.Bridge.Bot.GetMXID()
+			userEdit := current.Sender != "" && !botEdit
+			if botEdit && !meta.UserTopic {
+				changed = changed || !meta.ChildTopicOwned || meta.OwnedChildTopic != topic
+				meta.ChildTopicOwned, meta.OwnedChildTopic = true, topic
+			} else if userEdit && !meta.UserTopic {
 				meta.UserTopic, meta.ChildTopicOwned, meta.OwnedChildTopic = true, false, ""
 				changed = true
 			}
 			if topic != portal.Topic || (userEdit && !portal.TopicSet) {
-				portal.Topic, portal.TopicSet = topic, true
-				changed = true
+				portal.Topic, portal.TopicSet, changed = topic, true, true
 			}
 		}
 	}
@@ -150,7 +154,7 @@ func (ic *InlineClient) updateTopic(ctx context.Context, portal *bridgev2.Portal
 	}
 	topic := ""
 	if meta.UserTopic {
-		topic = withoutAutoDeleteWarning(portal.Topic, meta.AutoDeletePeriod)
+		topic = withoutAutoDeleteWarning(portal.Topic)
 	} else {
 		if dialog.Description != nil {
 			topic = strings.TrimSpace(*dialog.Description)
@@ -164,7 +168,7 @@ func (ic *InlineClient) updateTopic(ctx context.Context, portal *bridgev2.Portal
 					return changed
 				}
 				if meta.OwnedChildTopic != "" {
-					topic = withoutAutoDeleteWarning(meta.OwnedChildTopic, meta.AutoDeletePeriod)
+					topic = withoutAutoDeleteWarning(meta.OwnedChildTopic)
 				}
 			} else {
 				link := "https://matrix.to/#/" + string(parent.MXID)
@@ -202,8 +206,7 @@ func (ic *InlineClient) updateTopic(ctx context.Context, portal *bridgev2.Portal
 		changed = true
 	}
 	if meta.AutoDeletePeriod != period {
-		meta.AutoDeletePeriod = period
-		changed = true
+		meta.AutoDeletePeriod, changed = period, true
 	}
 	if !meta.UserTopic && (!meta.ChildTopicOwned || meta.OwnedChildTopic != topic) {
 		meta.ChildTopicOwned, meta.OwnedChildTopic = true, topic
