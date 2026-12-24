@@ -2,6 +2,8 @@ package connector
 
 import (
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,6 +11,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/commands"
 	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
 
@@ -113,5 +116,34 @@ func TestInlineAckPrivateRoomAndLogin(t *testing.T) {
 	b.checkAck(ce, unavailable, ackLink+"$root", "clear")
 	if calls := b.inline.takeCalls(); len(calls) != 0 {
 		t.Fatalf("unexpected requests: %v", calls)
+	}
+}
+
+func TestInlineAckLargeListFitsMatrixNotice(t *testing.T) {
+	b := newThreadBridge(t)
+	ce := b.ackCommand()
+	snapshot := sidecar.MessageAcksResult{Acks: []sidecar.MessageAck{{UserID: 42, Revision: 1}}}
+	for uid := int64(100); uid < 600; uid++ {
+		name := strings.Repeat("林", 45) + strconv.FormatInt(uid, 10)
+		snapshot.Acks = append(snapshot.Acks, sidecar.MessageAck{UserID: uid, Revision: 1})
+		snapshot.Users = append(snapshot.Users, sidecar.UserRecord{UserID: uid, FirstName: stringPtr(name)})
+	}
+	b.inline.acks[sidecar.MessageAcksRequest{ChatID: 7, MessageID: 11}] = snapshot
+
+	ce.Args = []string{ackLink + "$root"}
+	fnInlineAck(ce)
+	sent := b.matrix.out.take()
+	if len(sent) != 1 || sent[0].message == nil || sent[0].message.MsgType != event.MsgNotice {
+		t.Fatalf("expected one notice, got %+v", sent)
+	}
+	msg := sent[0].message
+	if size := jsonStringLen(msg.Body) + jsonStringLen(msg.FormattedBody); size > maxMatrixTextBytes {
+		t.Errorf("notice uses %d encoded text bytes, limit is %d", size, maxMatrixTextBytes)
+	}
+	if !strings.HasPrefix(msg.Body, "You acked this message.\n") {
+		t.Error("notice lost the caller's ack status line")
+	}
+	if !strings.HasSuffix(msg.Body, matrixTextCutOffNotice) {
+		t.Error("notice is missing the cut-off notice")
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/commands"
+	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
 
@@ -66,7 +67,13 @@ func fnInlineAck(ce *commands.Event) {
 	if err != nil {
 		reply = inlineMutationError(actionAck, err).Message
 	}
-	ce.ReplyAdvanced(reply, false, false)
+	ce.ReplyAdvanced(fitPlainText(reply), false, false)
+}
+
+func fitPlainText(text string) string {
+	content := event.MessageEventContent{Body: text}
+	fitMatrixContentText(&content)
+	return content.Body
 }
 
 func (ic *InlineClient) ownAck(snapshot *sidecar.MessageAcksResult) sidecar.MessageAck {
