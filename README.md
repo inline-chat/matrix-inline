@@ -204,8 +204,9 @@ network:
 
 Changing the policy does not delete Matrix rooms that were already created.
 
-`inline-clear-history`, sent in a bridged room, deletes that chat's history in
-Inline for everyone. See
+`!inline inline-clear-history <days|all> [--threads]`, sent in a bridged room,
+deletes that chat's history in Inline for everyone. The room requires the prefix
+(`!inline` by default, set by `command_prefix`). See
 [clearing a chat's history](docs/bridge-semantics.md#clearing-a-chats-history)
 for who may use it and what happens to reply threads.
 

@@ -111,8 +111,11 @@ Send this in the bridged room to delete its chat's messages in Inline for
 everyone:
 
 ```text
-inline-clear-history <days|all> [--threads]
+!inline inline-clear-history <days|all> [--threads]
 ```
+
+A bridged room requires the prefix (`!inline` by default, set by
+`command_prefix`). Without it, the command is sent to the chat as a message.
 
 `<days>` keeps the last 1 to 36500 days; `all` keeps nothing. Either person can
 clear a DM. A thread or channel can be cleared by its creator or, in a
@@ -120,7 +123,9 @@ workspace, by an admin or owner. Anyone else gets a reply saying who can.
 
 - `--threads` also deletes the reply threads on the deleted messages, including
   any recent replies in them. Without it, those threads and their replies stay
-  in Inline and Matrix, without their original message.
+  in Inline, and replies already in Matrix stay where they are. A thread the
+  account has opened then gets a room of its own, as in
+  [Reply threads](#reply-threads).
 - Sent inside a Matrix thread, the command still clears the room's whole chat,
   not just that thread.
 - The bridge replies once Inline accepts the clear. The room's copies disappear
