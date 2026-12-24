@@ -195,7 +195,7 @@ bridge icon.
 
 ## Direct Media
 
-By default the bridge copies every file from Inline into your homeserver's media
+By default the bridge copies files from Inline into your homeserver's media
 store. With direct media on, it posts links that point at the bridge, which
 fetches a file from Inline when someone opens it. Set these in the existing
 `direct_media` section of `config.yaml`:
@@ -207,11 +207,12 @@ direct_media:
 ```
 
 Use a domain of its own for `server_name`, not your homeserver's. Homeservers
-fetch the files from it over federation, so it needs HTTPS: point a reverse proxy
-for the whole domain at the bridge's port 29343. If another host serves the
-domain, have its `/.well-known/matrix/server` name an HTTPS address that reaches
-the bridge. A bridge connected by websocket, as with Beeper, doesn't open that
-port, so these steps are for self-hosted Matrix.
+fetch the files from it over federation, so it needs HTTPS: have a reverse proxy
+forward only `/_matrix/federation/`, `/_matrix/key/` and
+`/.well-known/matrix/server` to the bridge's port 29343. If another host serves
+the domain, have its `/.well-known/matrix/server` name an HTTPS address that
+forwards those paths. A bridge connected by websocket, as with Beeper, doesn't
+open that port, so these steps are for self-hosted Matrix.
 
 The bridge writes a signing key to `server_key` on first start. Keep that key and
 `server_name` unchanged, or old links stop working. See
