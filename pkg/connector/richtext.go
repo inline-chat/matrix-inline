@@ -107,15 +107,14 @@ func (ic *InlineClient) matrixMentionResolver(mxid id.UserID) *int64 {
 	return &userID
 }
 
-const server = `[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*(?:(?::|%3A)[0-9]+)?`
+const server = `(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|%5B(?:[0-9A-Fa-f.]|%3A)+%5D)(?:(?::|%3A)[0-9]+)?`
 
 // Only group 1, the link itself, is replaced.
 var matrixEventLinks = regexp.MustCompile(`(?:^|[\s\p{Z}\p{Ps}\p{Pi}<"'])` +
 	`(https://matrix\.to/#/(?:!|%21)[^/?\s<>"]+/(?:\$|%24)(?:[A-Za-z0-9_+=-]|%2F)+(?:(?::|%3A)` + server + `)?` +
 	`(?:\?via=` + server + `(?:&via=` + server + `)*)?)`)
 
-// Matches text after a link that is still part of the same URL.
-var linkContinues = regexp.MustCompile(`^[?.:]*[A-Za-z0-9_+=/#&%~-]`)
+var linkEnds = regexp.MustCompile(`^[?.:;,!]*(?:$|[\s\p{Z}\p{Pe}\p{Pf}>"'。、！？，])`)
 
 // Inline detects visible web URLs even over explicit link entities, so a label
 // that is itself a link to the same message is rewritten too.
@@ -175,9 +174,10 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		if node.Type == xhtml.TextNode {
 			last := 0
 			if !skipLinks && messageLink != nil {
-				for _, match := range matrixEventLinks.FindAllStringSubmatchIndex(node.Data, -1) {
+				// inline-client refuses more than 1,024 entities.
+				for _, match := range matrixEventLinks.FindAllStringSubmatchIndex(node.Data, max(0, 1024-len(entities))) {
 					start, end := match[2], match[3]
-					if href := messageLink(node.Data[start:end]); href != "" && !linkContinues.MatchString(node.Data[end:]) {
+					if href := messageLink(node.Data[start:end]); href != "" && linkEnds.MatchString(node.Data[end:]) {
 						write(node.Data[last:start])
 						offset := units
 						write(href)
@@ -187,9 +187,6 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 				}
 			}
 			write(node.Data[last:])
-			if len(entities) > 2048 {
-				return fmt.Errorf("Matrix formatted text has too many entities")
-			}
 			return nil
 		}
 		if node.Type != xhtml.ElementNode {

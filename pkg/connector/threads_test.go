@@ -716,6 +716,22 @@ func TestMatrixMessageLink(t *testing.T) {
 	}
 }
 
+func checkThreadLinkRanges(t *testing.T, text string, entities []sidecar.MessageEntityRecord, a, second string) {
+	t.Helper()
+	if text != "😀 first "+second+" "+a+"." || len(entities) != 3 {
+		t.Fatalf("got %q with %+v", text, entities)
+	}
+	for i, want := range []string{a, second, a} {
+		e := entities[i]
+		if e.Kind != "TYPE_TEXT_URL" || e.Value == nil || *e.Value != want {
+			t.Errorf("entity %d = %+v, want %s", i, e, want)
+		}
+	}
+	if entities[0].Offset != 3 || entities[0].Length != 5 || entities[2].Offset+entities[2].Length != int64(utf16Length(text)-1) {
+		t.Errorf("ranges = %+v", entities)
+	}
+}
+
 func TestThreadMessageLinks(t *testing.T) {
 	b := newThreadBridge(t)
 	ctx := t.Context()
@@ -741,23 +757,19 @@ func TestThreadMessageLinks(t *testing.T) {
 	content := &event.MessageEventContent{Format: event.FormatHTML, FormattedBody: `😀 <a href="` + prefix + `$a">first</a> <a href="` + prefix + `$b">` + prefix + `$b</a> ` + prefix + "$a."}
 	text, entities, err := matrixTextToInline(content, false, nil, resolve)
 	must(err)
-	if text != "😀 first "+second+" "+a+"." || len(entities) != 3 {
-		t.Fatalf("got %q with %+v", text, entities)
-	}
-	for i, want := range []string{a, second, a} {
-		e := entities[i]
-		if e.Kind != "TYPE_TEXT_URL" || e.Value == nil || *e.Value != want {
-			t.Errorf("entity %d = %+v, want %s", i, e, want)
-		}
-	}
-	if entities[0].Offset != 3 || entities[0].Length != 5 || entities[2].Offset+entities[2].Length != int64(utf16Length(text)-1) {
-		t.Errorf("ranges = %+v", entities)
-	}
+	checkThreadLinkRanges(t, text, entities, a, second)
+	const lastLink = prefix + "$a"
+	atLimit := strings.Repeat("<b>word</b> ", 1000) + strings.Repeat(lastLink+" ", 24) + lastLink
 	const extra = prefix + "$root?via=example.org&x=1"
 	const embedded = "https://example.org/#" + prefix + "$a"
 	const label = prefix + "$a? see this"
 	for _, tc := range []struct{ body, want string }{
 		{embedded, embedded},
+		{atLimit,
+			strings.Repeat("word ", 1000) + strings.Repeat(a+" ", 24) + lastLink},
+		{prefix + "$a;extra", prefix + "$a;extra"},
+		{prefix + "$a。", a + "。"},
+		{b.room.MXID.EventURI("$a", "[2001:db8::1]").MatrixToURL(), a},
 		{prefix + "$root/extra", prefix + "$root/extra"},
 		{extra, extra},
 		{`<a href="` + extra + `">see</a>`, "see"},
@@ -781,6 +793,9 @@ func TestThreadMessageLinks(t *testing.T) {
 		content.FormattedBody = tc.body
 		got, links, err := matrixTextToInline(content, false, nil, resolve)
 		must(err)
+		if tc.body == atLimit && len(links) != 1024 {
+			t.Errorf("got %d entities, want 1024", len(links))
+		}
 		if tc.want == "see" && (len(links) != 1 || links[0].Kind != "TYPE_TEXT_URL" || links[0].Value == nil || *links[0].Value != extra) {
 			t.Errorf("entities = %+v, want link to %s", links, extra)
 		}
