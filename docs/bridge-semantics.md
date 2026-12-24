@@ -3,8 +3,8 @@
 ## Upgrading
 
 Upgrade the Go bridge and Rust adapter together: this source uses adapter
-protocol **5**. Bare `/rpc/*` requests require the
-`X-Inline-Protocol-Version: 7` header; `/rpc` validates its versioned envelope.
+protocol **8**. Bare `/rpc/*` requests require the
+`X-Inline-Protocol-Version: 8` header; `/rpc` validates its versioned envelope.
 `/health` and `/status` remain usable for diagnostics. Build the native client revision pinned in the CI workflows.
 Back up both databases before upgrading. Native client structure and directory
 state use additive SQLite changes; preserve the backup if rolling back binaries.
@@ -128,8 +128,8 @@ Blockquotes bridge both ways. Matrix lists become written markers (`•`, `1.`)
 indented by nesting, and headings become bold lines. A Matrix location is sent
 as an Apple Maps link with its description; a contact card keeps its file and
 gets a caption with the name, phone numbers and emails. Reactions use the
-fully-qualified emoji form. A bot message's buttons are listed under its text,
-since Matrix can't show or press them; buttons that open a web page are links.
+fully-qualified emoji form. A bot message's buttons are listed under its text;
+[bot buttons](#bot-buttons) covers pressing them.
 A forwarded Inline message starts with "↷ Forwarded from <name>" (marked
 `data-mx-forwarded-notice`, linked to the original when it is bridged), and the
 line isn't sent back when the message is edited in Matrix. Inline link preview
@@ -186,6 +186,31 @@ be told apart. Ghost avatars are keyed on the photo URL without its signature,
 which Inline renews, so they upload only when the photo changes; existing
 ghosts re-upload once.
 
+## Bot buttons
+
+The list under a bot's message numbers the buttons that send the bot an answer.
+Reply to that message with `!inline inline-press <number>`, or `ipress` for
+short, to press one. If the bridge has another command prefix, the list shows it.
+Buttons that open a web page are links; other kinds only work in Inline.
+
+The bridge replies to the command with "Pressed “Approve”." or the reason it
+didn't work, then with the bot's short answer if it sends one. Buttons stay
+until the bot changes them, so they can be pressed again. If Inline didn't
+confirm a press, check Inline before pressing again.
+
+- The command must be a reply to the bot's message, inside a thread too. It
+  presses as your own Inline account, and Inline decides whether you may.
+- A button that asks for confirmation has a number but can only be pressed in
+  Inline.
+- Numbers follow the buttons the message has in Inline at that moment. The
+  reply names the button that was pressed.
+- Only a bot's short text answers are shown, not alerts or links it opens. An
+  answer that arrives after a bridge restart is dropped.
+- Everyone in the Matrix room can see the command and the replies to it.
+- A bot's photo or file message doesn't list its buttons. Messages bridged
+  before this keep their unnumbered list until the bot edits them, but the
+  command works on them, counting only the buttons that send an answer.
+
 ## Delivery and read state
 
 The bridge waits for completed framework handling and verifies durable message
@@ -209,14 +234,17 @@ per type. Malformed events still stall the stream.
 Source read intents are stored durably per login and account namespace. With the
 supported double-puppet transport, the bridge sends private read/fully-read
 markers only for a verified prefix of the Matrix timeline. An unread or unmapped
-event is a barrier, including unknown message types. Inspection is limited to
+event is a barrier, including unknown message types. Bridge commands and the
+bridge bot's own messages are not barriers, but a message that failed to bridge
+still is, even with an error notice after it. Inspection is limited to
 20 pages of 500 events and a five-second deadline; unproven work remains pending
 and retries during dialog scans. Large or partially mapped timelines can delay
 read projection.
 
 Verified plaintext edits by the original sender can be traversed. Encrypted or
 unverifiable edits, and redacted events whose durable mapping has been removed,
-remain barriers.
+remain barriers. So does an encrypted command the bridge can't decrypt again, as
+with `delete_keys.ratchet_on_decrypt`.
 
 In the other direction, an explicit public Matrix receipt needs a real mapped
 event, completed source history coverage through that message, and verified

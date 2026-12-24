@@ -93,7 +93,7 @@ Adapter event cursors are `(generation, sequence)` pairs. If the adapter SQLite
 database is restored behind the Matrix database, the adapter rotates to a new
 generation and returns a structured reset. The Go bridge then performs
 authoritative reconciliation and atomically replaces its saved cursor before
-resuming replay. Protocol v6 requires the Go bridge and Rust sidecar to be
+resuming replay. Protocol v8 requires the Go bridge and Rust sidecar to be
 upgraded together. Events an older sidecar stored replay under the current
 version, since protocol changes only add optional fields.
 
@@ -110,7 +110,7 @@ or the configured size ceiling) produce a stable Matrix unavailable notice and
 allow the lossless cursor to continue. Timeouts, 429, and 5xx remain retryable.
 
 See [bridge semantics](bridge-semantics.md) for workspace navigation, room repair,
-rich messages, read projection and protocol-v5 upgrade details.
+rich messages, bot buttons, read projection and protocol upgrade details.
 
 ### Hidden Inline dialogs
 
@@ -269,6 +269,15 @@ istatus
 ireconnect
 ```
 
+In a bridged room, as a reply to a bot's message:
+
+```text
+!inline inline-press <number>
+```
+
+The short alias is `ipress`. It presses the button with that number in the list
+under the message; see [bot buttons](bridge-semantics.md#bot-buttons).
+
 ## Troubleshooting
 
 ### Adapter Unreachable
@@ -304,6 +313,20 @@ down:
 - Check whether the message contains unsupported media.
 - Run `inline-reconnect` and try again.
 
+### Bot Buttons Do Not Press
+
+The bridge replies to the command with the reason.
+
+- A usage line means the command wasn't a reply to the bot's message, or the
+  number wasn't valid.
+- "That message isn't bridged to your Inline account." means the message has no
+  Inline copy for the login of the person who sent the command.
+- "Couldn't read your command. Nothing was pressed." in an encrypted room can
+  mean `delete_keys.ratchet_on_decrypt` is on. The bridge then can't read a
+  command a second time, and read sync stops at it.
+- "Inline didn't confirm this press." means it may have gone through. Check
+  Inline before pressing again.
+
 ### Messages Stop Arriving From Inline
 
 Events from Inline are delivered in order and never skipped. If one keeps
@@ -328,5 +351,5 @@ message, so later messages wait behind it.
 - Run:
 
 ```sh
-curl -fsS -H "X-Inline-Protocol-Version: 7" -X POST http://127.0.0.1:29342/rpc/resume | jq .
+curl -fsS -H "X-Inline-Protocol-Version: 8" -X POST http://127.0.0.1:29342/rpc/resume | jq .
 ```

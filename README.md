@@ -34,6 +34,7 @@ chats into Matrix rooms, and send messages between Matrix/Beeper and Inline.
 - [x] Inline reply threads as Matrix threads, both ways
 - [x] Bounded source-account people search for DM creation
 - [x] Supported rich text, verified user mentions, and attachment caption edits
+- [x] Press a bot's buttons from Matrix with a reply command
 - [x] Inline link previews, forwards, stickers, GIFs and voice waveforms
 - [x] Pinned and archived chats as Favourite and Low priority tags
 - [x] Workspace Space avatars and the account's own name and photo
@@ -189,6 +190,10 @@ ireconnect
 isettings
 ihidden
 ```
+
+To press a bot's button, reply to its message in the bridged room with
+`!inline inline-press <number>` (or `ipress`). The numbers are listed under the
+message. See [bot buttons](docs/bridge-semantics.md#bot-buttons) for the limits.
 
 Hidden Inline dialogs are excluded from Matrix by default. These are dialogs
 whose Inline state has `showInChatList: false`; excluding them prevents new
