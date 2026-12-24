@@ -7,7 +7,7 @@ import (
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 	"maunium.net/go/mautrix/bridgev2/commands"
-	"maunium.net/go/mautrix/id"
+	"maunium.net/go/mautrix/bridgev2/networkid"
 )
 
 var commandInlinePress = &commands.FullHandler{
@@ -16,13 +16,13 @@ var commandInlinePress = &commands.FullHandler{
 	Aliases: []string{"ipress"},
 	Help: commands.HelpMeta{
 		Section:     commands.HelpSectionMisc,
-		Description: "Press a bot button by message link and label",
-		Args:        "<message link> <label>",
+		Description: "In your private chat with the bridge bot, send the line shown under the button's message",
+		Args:        "<account/chat/message> <label>",
 	},
 }
 
 func fnInlinePress(ce *commands.Event) {
-	const usage = "In your private chat with the bridge bot, send: inline-press <message link> <label>"
+	const usage = "In your private chat with the bridge bot, send the line shown under the button's message: inline-press <account/chat/message> <label>"
 	if ce.OrigRoomID != ce.User.ManagementRoom || len(ce.Args) < 2 {
 		ce.ReplyAdvanced(usage, false, false)
 		return
@@ -31,13 +31,19 @@ func fnInlinePress(ce *commands.Event) {
 		ce.ReplyAdvanced("Buttons can't be pressed through sudo. Nothing was pressed.", false, false)
 		return
 	}
-	link, err := id.ParseMatrixURIOrMatrixToURL(ce.Args[0])
-	if err != nil || link.RoomID() == "" || link.EventID() == "" {
+	account, ref, ok := strings.Cut(ce.Args[0], "/")
+	chat, message, err := parseMessageID(networkid.MessageID(ref))
+	if !ok || account == "" || err != nil {
 		ce.ReplyAdvanced(usage, false, false)
 		return
 	}
 	const unavailable = "That message isn't bridged to your Inline account."
-	portal, err := ce.Bridge.GetPortalByMXID(ce.Ctx, link.RoomID())
+	row, err := ce.Bridge.DB.Message.GetFirstPartByID(ce.Ctx, networkid.UserLoginID(account), makeMessageID(chat, message))
+	if err != nil || row == nil {
+		ce.ReplyAdvanced(unavailable, false, false)
+		return
+	}
+	portal, err := ce.Bridge.GetExistingPortalByKey(ce.Ctx, row.Room)
 	if err != nil || portal == nil {
 		ce.ReplyAdvanced(unavailable, false, false)
 		return
@@ -51,9 +57,8 @@ func fnInlinePress(ce *commands.Event) {
 		ce.ReplyAdvanced(unavailable, false, false)
 		return
 	}
-	row, err := ce.Bridge.DB.Message.GetPartByMXID(ce.Ctx, link.EventID())
 	chatID, messageID, invalid := ic.validatedTarget(portal, row)
-	if err != nil || invalid != nil {
+	if invalid != nil {
 		ce.ReplyAdvanced(unavailable, false, false)
 		return
 	}

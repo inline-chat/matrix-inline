@@ -9,6 +9,7 @@ import (
 
 	"go.mau.fi/util/variationselector"
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
@@ -110,7 +111,7 @@ func vCardCaption(data []byte) string {
 
 // appendInlineActionsNotice lists a bot message's buttons and explains how
 // to press callbacks. Buttons that open a web page become links.
-func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, actions []sidecar.MessageActionRecord) {
+func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, receiver networkid.UserLoginID, chatID, messageID int64, actions []sidecar.MessageActionRecord) {
 	if converted == nil || len(converted.Parts) == 0 || converted.Parts[0].Content == nil {
 		return
 	}
@@ -122,9 +123,11 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, actions []s
 		if label == "" {
 			continue
 		}
-		callback = callback || action.Kind == "callback"
 		href := ""
-		if action.URL != nil {
+		if action.Kind == "callback" {
+			callback = true
+			label = fmt.Sprintf("inline-press %s/%s %s", receiver, makeMessageID(chatID, messageID), label)
+		} else if action.URL != nil {
 			if href = safeEntityURL(*action.URL); !strings.HasPrefix(href, "http") {
 				href = ""
 			}
@@ -151,7 +154,7 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, actions []s
 	prefix, suffix := "Links: ", ""
 	sep := ", "
 	if callback {
-		prefix, suffix = "Buttons:\n", "\nTo press one, send the bridge bot: inline-press <message link> <label>"
+		prefix = "Buttons (to press one, send the bridge bot its line):\n"
 		sep = "\n"
 	} else if pressable {
 		prefix, suffix = "Buttons: ", ". Open Inline to use them."

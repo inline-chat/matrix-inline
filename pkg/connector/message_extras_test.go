@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/event"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
@@ -74,23 +75,35 @@ func TestVCardCaptionIsReadable(t *testing.T) {
 }
 
 func TestBotButtonsAreListed(t *testing.T) {
-	const hint = "\nTo press one, send the bridge bot: inline-press <message link> <label>"
-	content := &event.MessageEventContent{MsgType: event.MsgText, Body: "Deploy?"}
-	converted := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: content}}}
-	appendInlineActionsNotice(converted, []sidecar.MessageActionRecord{
+	const heading = "Buttons (to press one, send the bridge bot its line):"
+	b := newThreadBridge(t)
+	data := b.original()
+	data.Content.Text = "Deploy?"
+	data.Metadata.Actions = []sidecar.MessageActionRecord{
 		{Kind: "callback", Label: "Yes, proceed"}, {Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")}, {Kind: "copy_text", Label: "Copy"}, {Kind: "callback", Label: "Deny"},
-	})
-	if content.Body != "Deploy?\n\nButtons:\nYes, proceed\nDocs (https://example.org/)\nCopy\nDeny"+hint ||
-		content.FormattedBody != `Deploy?<br><br><em>Buttons:<br>Yes, proceed<br><a href="https://example.org/">Docs</a><br>Copy<br>Deny<br>To press one, send the bridge bot: inline-press &lt;message link&gt; &lt;label&gt;</em>` {
+	}
+	original, err := convertInlineMessage(t.Context(), b.room, &b.matrix.out, data)
+	mustNoError(t)(err)
+	content := original.Parts[0].Content
+	if content.Body != "Deploy?\n\n"+heading+"\ninline-press 42/7/11 Yes, proceed\nDocs (https://example.org/)\nCopy\ninline-press 42/7/11 Deny" ||
+		content.FormattedBody != `Deploy?<br><br><em>`+heading+`<br>inline-press 42/7/11 Yes, proceed<br><a href="https://example.org/">Docs</a><br>Copy<br>inline-press 42/7/11 Deny</em>` {
 		t.Fatalf("%+v", content)
 	}
 
 	for _, kind := range []event.MessageType{event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile} {
 		content := &event.MessageEventContent{MsgType: kind, URL: "mxc://test/file", Body: "file.bin", FileName: "file.bin"}
 		converted := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: content}}}
-		appendInlineActionsNotice(converted, []sidecar.MessageActionRecord{{Kind: "callback", Label: "Yes, proceed"}, {Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")}})
-		if content.Body != "file.bin\n\nButtons:\nYes, proceed\nDocs (https://example.org/)"+hint || !strings.HasPrefix(content.FormattedBody, `file.bin<br><br><em>Buttons:<br>Yes, proceed<br><a href="https://example.org/">Docs</a>`) {
+		appendInlineActionsNotice(converted, "42", 7, 11, []sidecar.MessageActionRecord{{Kind: "callback", Label: "Yes, proceed"}, {Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")}})
+		if content.Body != "file.bin\n\n"+heading+"\ninline-press 42/7/11 Yes, proceed\nDocs (https://example.org/)" || !strings.HasPrefix(content.FormattedBody, `file.bin<br><br><em>`+heading+`<br>inline-press 42/7/11 Yes, proceed<br><a href="https://example.org/">Docs</a>`) {
 			t.Errorf("%s: %+v", kind, content)
 		}
+	}
+
+	row := &database.Message{Room: b.room.PortalKey, ID: makeMessageID(7, 11), Metadata: original.Parts[0].DBMetadata}
+	data.Metadata.Actions = []sidecar.MessageActionRecord{{Kind: "callback", Label: "Retry"}}
+	edit, err := convertInlineMessageEdit(t.Context(), b.room, &b.matrix.out, []*database.Message{row}, data)
+	mustNoError(t)(err)
+	if len(edit.ModifiedParts) != 1 || edit.ModifiedParts[0].Content.Body != "Deploy?\n\n"+heading+"\ninline-press 42/7/11 Retry" {
+		t.Fatalf("unexpected edit: %+v", edit)
 	}
 }

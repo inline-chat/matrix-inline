@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
@@ -88,43 +89,54 @@ func TestPressCommand(t *testing.T) {
 			t.Fatalf("press %+v", got)
 		}
 	}
-	root := b.room.MXID.EventURI("$root").MatrixToURL()
-	press := "ipress " + root + " "
-	run("Inline-press "+root+" Yes,  proceed ✅", "Pressed “Yes,  proceed ✅”.")
-	expect(7, 11, "Yes,  proceed ✅")
-	run("ipress "+b.room.MXID.EventURI("$sent1").MatrixToURL()+" Approve", "Pressed “Approve”.")
+	line := func(chat, msg int64, label string) string {
+		t.Helper()
+		data := textMessage(chat, msg, 100)
+		data.Metadata.Actions = []sidecar.MessageActionRecord{{Kind: "callback", Label: label}}
+		listed, err := convertInlineMessage(t.Context(), b.room, bot, data)
+		mustNoError(t)(err)
+		lines := strings.Split(listed.Parts[0].Content.Body, "\n")
+		return lines[len(lines)-1]
+	}
+	run(line(70, 71, "Approve"), "Pressed “Approve”.")
 	expect(70, 71, "Approve")
 	for _, tc := range []struct{ label, notice string }{
+		{"Yes,  proceed ✅", "Pressed “Yes,  proceed ✅”."},
 		{"Delete", "“Delete” asks for confirmation. Press it in Inline."},
 		{"Network", "Couldn't reach Inline. Try again."},
 		{"CommitOutcomeUnknown", "Inline didn't confirm this press. Check Inline before pressing it again."},
 		{"Timeout", "Inline didn't confirm this press. Check Inline before pressing it again."},
 		{"Missing", "Nothing was pressed: the label must match exactly one button, and Matrix must be able to press it. Check the listed labels, or use Inline."},
 	} {
-		run(press+tc.label, tc.notice)
+		run(line(7, 11, tc.label), tc.notice)
 		expect(7, 11, tc.label)
 	}
-	const usage = "In your private chat with the bridge bot, send: inline-press <message link> <label>"
+	const usage = "In your private chat with the bridge bot, send the line shown under the button's message: inline-press <account/chat/message> <label>"
 	const unavailable = "That message isn't bridged to your Inline account."
-	run("ipress Approve", usage)
-	run("ipress "+root, usage)
-	run("ipress nonsense Approve", usage)
-	run("ipress "+b.room.MXID.URI().MatrixToURL()+" Approve", usage)
-	run("ipress "+b.room.MXID.EventURI("$other").MatrixToURL()+" Approve", unavailable)
-	run("ipress https://matrix.to/#/!unknown:example.org/$root Approve", unavailable)
+	for _, tc := range []struct{ command, notice string }{
+		{"ipress Approve", usage},
+		{"ipress 42/7/11", usage},
+		{"ipress nonsense Approve", usage},
+		{"ipress 42/7/bad Approve", usage},
+		{"ipress 42/7/999 Approve", unavailable},
+		{"ipress 43/7/11 Approve", unavailable},
+	} {
+		run(tc.command, tc.notice)
+	}
+	press := line(7, 11, "Approve")
 	admin, err := br.GetUserByMXID(t.Context(), "@admin:example.org")
 	mustNoError(t)(err)
 	admin.Permissions.Admin = true
 	room = "!admin:example.org"
 	admin.ManagementRoom = room
 	user = admin
-	run(press+"Approve", unavailable)
+	run(press, unavailable)
 	room = b.UserLogin.User.ManagementRoom
-	run("sudo "+b.UserLogin.UserMXID.String()+" "+press+"Approve", "Buttons can't be pressed through sudo. Nothing was pressed.")
+	run("sudo "+b.UserLogin.UserMXID.String()+" "+press, "Buttons can't be pressed through sudo. Nothing was pressed.")
 	user, room = b.UserLogin.User, "!group:example.org"
-	run(press+"Approve", usage)
+	run(press, usage)
 	user, room = b.UserLogin.User, b.room.MXID
-	run(press+"Approve", usage)
+	run(press, usage)
 	if len(requests) != 0 {
 		t.Fatal("unexpected press")
 	}
