@@ -76,15 +76,15 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 			message = fmt.Sprintf("Inline is limiting requests. Try again in %d seconds.", *retryAfter)
 		}
 		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(true).WithErrorReason(event.MessageStatusNetworkError).WithMessage(message)
-	case "CommitOutcomeUnknown":
-		message := unconfirmedSendMessage
+	default:
+		message := "Couldn't reach Inline. Try again."
+		if category == "CommitOutcomeUnknown" {
+			message = unconfirmedSendMessage
+		}
 		if action == actionClear {
 			message = "Inline didn't confirm the history clear. Check Inline before trying again."
 		}
 		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(false).WithErrorReason(event.MessageStatusNetworkError).WithMessage(message)
-	default:
-		// Network, timeout, internal and transport failures.
-		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(false).WithErrorReason(event.MessageStatusNetworkError).WithMessage("Couldn't reach Inline. Try again.")
 	}
 }
 

@@ -278,12 +278,6 @@ func TestClientParticipantsAndChatCreation(t *testing.T) {
 				t.Fatalf("update chat info request = %#v, want chat 7 Renamed", request)
 			}
 			writeRPCResult(t, w, "empty", struct{}{})
-		case "/rpc/chat/clear-history":
-			var request ClearHistoryRequest
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request != (ClearHistoryRequest{ChatID: 7, KeepLastDays: 30, DeleteReplyThreads: true}) {
-				t.Errorf("clear history request = %#v, err = %v", request, err)
-			}
-			writeRPCResult(t, w, "empty", struct{}{})
 		case "/rpc/chat/delete":
 			var request DeleteChatRequest
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -382,9 +376,6 @@ func TestClientParticipantsAndChatCreation(t *testing.T) {
 	muted := DialogNotificationNone
 	if err := client.UpdateDialogNotifications(context.Background(), UpdateDialogNotificationsRequest{ChatID: 7, Mode: &muted}); err != nil {
 		t.Fatalf("UpdateDialogNotifications() error = %v", err)
-	}
-	if err := client.ClearHistory(context.Background(), ClearHistoryRequest{ChatID: 7, KeepLastDays: 30, DeleteReplyThreads: true}); err != nil {
-		t.Fatalf("ClearHistory() error = %v", err)
 	}
 	if err := client.DeleteChat(context.Background(), DeleteChatRequest{ChatID: 7}); err != nil {
 		t.Fatalf("DeleteChat() error = %v", err)

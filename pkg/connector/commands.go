@@ -97,11 +97,11 @@ func fnInlineClearHistory(ce *commands.Event) {
 	}
 	request.ChatID = portalChatID(ce.Portal.PortalKey)
 	if request.ChatID == 0 {
-		ce.Reply("This chat is no longer available in Inline.")
+		ce.Reply("This room isn't an Inline chat.")
 		return
 	}
 	login, _, err := ce.Portal.FindPreferredLogin(ce.Ctx, ce.User, false)
-	if err != nil || login == nil {
+	if err != nil {
 		ce.Reply("You aren't logged in to Inline in this room.")
 		return
 	}
