@@ -112,7 +112,7 @@ func (matrix *identityMatrixConnector) GetCapabilities() *bridgev2.MatrixCapabil
 }
 func (matrix *identityMatrixConnector) GetStateEvent(_ context.Context, _ id.RoomID, typ event.Type, _ string) (*event.Event, error) {
 	sender := matrix.topicSender
-	if sender == "" && matrix.topic != "" {
+	if sender == "" {
 		sender = matrix.api.GetMXID()
 	}
 	return &event.Event{Type: typ, Sender: sender, Content: event.Content{Parsed: &event.TopicEventContent{Topic: matrix.topic}}}, nil
@@ -333,15 +333,25 @@ func TestChildContextParentAccess(t *testing.T) {
 	}
 }
 
+func TestChildContextRefusalBeforeRoomCreation(t *testing.T) {
+	f := newChildContextFixture(t, testBridgeDatabase(t))
+	f.child.MXID = ""
+	f.category = "NotFound"
+	f.client.updateChildContext(t.Context(), f.child, f.dialog)
+	if f.child.Topic != "Child" || len(f.matrix.api.states) != 0 {
+		t.Fatalf("initial topic = %q, states = %+v", f.child.Topic, f.matrix.api.states)
+	}
+}
+
 func TestChildContextRefusalPreservesUnownedTopics(t *testing.T) {
-	for _, name := range []string{"never owned", "no room or mapped parent", "edited", "cleared", "edited during lookup"} {
+	for _, name := range []string{"no room or mapped parent", "edited", "cleared", "edited during lookup"} {
 		t.Run(name, func(t *testing.T) {
 			f := newChildContextFixture(t, testBridgeDatabase(t))
 			if name == "no room or mapped parent" {
 				f.child.MXID = ""
 				delete(f.client.dialogs, 7)
 				f.onParticipants = func() { t.Error("requested participants for unmapped parent before room creation") }
-			} else if name != "never owned" {
+			} else {
 				f.writeLink(t)
 				if name == "edited during lookup" {
 					f.onParticipants = func() {

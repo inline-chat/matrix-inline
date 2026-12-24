@@ -89,7 +89,6 @@ func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2
 	if meta.UserTopic || (portal.Topic != "" && (!meta.ChildTopicOwned || portal.Topic != meta.OwnedChildTopic)) {
 		return changed
 	}
-	parentRefused := false
 	topic := ""
 	if dialog.Description != nil {
 		topic = strings.TrimSpace(*dialog.Description)
@@ -104,7 +103,6 @@ func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2
 			if !errors.As(err, &sourceErr) || (sourceErr.Category != "NotFound" && sourceErr.Category != "InvalidInput") {
 				return changed
 			}
-			parentRefused = true
 		} else if parent == nil {
 			return changed
 		} else {
@@ -165,9 +163,6 @@ func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2
 			}
 		}
 	}
-	if parentRefused && !meta.ChildTopicOwned {
-		return changed
-	}
 	if topic == portal.Topic && meta.ChildTopicOwned && meta.OwnedChildTopic == topic {
 		return changed
 	}
@@ -188,21 +183,14 @@ func (ic *InlineClient) accessibleMappedParent(ctx context.Context, chatID int64
 	}
 	// A new topic needs a mapped parent. An existing room may still have
 	// an unsaved link even after the parent mapping is gone.
-	var parent *bridgev2.Portal
-	if !checkRevocation {
-		var err error
-		parent, err = ic.mappedParent(ctx, chatID)
-		if parent == nil {
-			return nil, err
-		}
+	parent, err := ic.mappedParent(ctx, chatID)
+	if parent == nil && !checkRevocation {
+		return nil, err
 	}
 	if _, err := ic.Sidecar.ChatParticipants(ctx, sidecar.ChatParticipantsRequest{ChatID: chatID}); err != nil {
 		return nil, err
 	}
-	if checkRevocation {
-		return ic.mappedParent(ctx, chatID)
-	}
-	return parent, nil
+	return parent, err
 }
 
 func (ic *InlineClient) mappedParent(ctx context.Context, chatID int64) (*bridgev2.Portal, error) {
