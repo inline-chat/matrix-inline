@@ -24,8 +24,12 @@ import (
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 )
 
-func (*identityMatrixConnector) GenerateContentURI(_ context.Context, mediaID networkid.MediaID) (id.ContentURIString, error) {
-	return id.ContentURIString("mxc://direct/" + string(mediaID)), nil
+func (*identityMatrixConnector) GenerateContentURIWithCrypto(_ context.Context, roomID id.RoomID, mediaID networkid.MediaID) (id.ContentURIString, *event.EncryptedFileInfo, error) {
+	mxc := id.ContentURIString("mxc://direct/" + string(mediaID))
+	if roomID == "!encrypted:test" {
+		return "", &event.EncryptedFileInfo{URL: mxc, EncryptedFile: *attachment.NewEncryptedFile()}, nil
+	}
+	return mxc, nil, nil
 }
 
 func TestDirectMediaConversion(t *testing.T) {
@@ -39,7 +43,11 @@ func TestDirectMediaConversion(t *testing.T) {
 	portal := &bridgev2.Portal{Bridge: br, Portal: &database.Portal{PortalKey: networkid.PortalKey{ID: "7", Receiver: "42"}}}
 	size, width, height := uint64(5), uint32(30), uint32(20)
 	message := sidecar.MessageRecord{ChatID: 7, MessageID: 11, Content: sidecar.MessageContent{Type: "media", Kind: "photo", FileID: "123", URL: server.URL, SizeBytes: &size, Width: &width, Height: &height}}
-	for _, direct := range []bool{false, true} {
+	for _, mode := range []string{"upload", "direct", "encrypted"} {
+		direct := mode != "upload"
+		if mode == "encrypted" {
+			portal.MXID = "!encrypted:test"
+		}
 		intent := &recordingIntent{}
 		downloads.Store(0)
 		if direct {
@@ -54,8 +62,15 @@ func TestDirectMediaConversion(t *testing.T) {
 			t.Fatalf("photo = %+v, info = %+v", content, content.Info)
 		}
 		if direct {
-			if content.URL != "mxc://direct/42/7/11/photo/123" || downloads.Load() != 0 || intent.uploaded != nil {
-				t.Fatalf("direct URL %s, downloads %d, upload %q", content.URL, downloads.Load(), intent.uploaded)
+			url := content.URL
+			if mode == "encrypted" {
+				if content.File == nil || content.URL != "" {
+					t.Fatalf("encrypted photo = %+v", content)
+				}
+				url = content.File.URL
+			}
+			if url != "mxc://direct/42/7/11/photo/123" || downloads.Load() != 0 || intent.uploaded != nil {
+				t.Fatalf("direct URL %s, downloads %d, upload %q", url, downloads.Load(), intent.uploaded)
 			}
 		} else if content.URL != "mxc://test/upload" || downloads.Load() != 1 || string(intent.uploaded) != "photo" {
 			t.Fatalf("upload URL %s, downloads %d, upload %q", content.URL, downloads.Load(), intent.uploaded)
@@ -127,7 +142,7 @@ func TestDirectMediaDownload(t *testing.T) {
 		{"42/7/1/photo/124", http.StatusNotFound},
 		{"42/8/1/photo/123", http.StatusNotFound},
 		{"42/9/1/photo/123", http.StatusBadGateway},
-		{"42/7/3/photo/123", http.StatusInternalServerError},
+		{"42/7/3/photo/123", http.StatusBadGateway},
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/download/direct/"+base64.RawURLEncoding.EncodeToString([]byte(tc.key)), nil)
 		res := httptest.NewRecorder()

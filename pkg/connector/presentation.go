@@ -27,12 +27,15 @@ func inlineClientForPortal(portal *bridgev2.Portal) *InlineClient {
 	if portal == nil || portal.Bridge == nil {
 		return nil
 	}
-	login := portal.Bridge.GetCachedUserLoginByID(portal.Receiver)
-	if login == nil {
-		return nil
+	return inlineClientForLogin(portal.Bridge, portal.Receiver)
+}
+
+func inlineClientForLogin(br *bridgev2.Bridge, id networkid.UserLoginID) *InlineClient {
+	if login := br.GetCachedUserLoginByID(id); login != nil {
+		client, _ := login.Client.(*InlineClient)
+		return client
 	}
-	client, _ := login.Client.(*InlineClient)
-	return client
+	return nil
 }
 
 // applyInlineMediaPresentation marks stickers, GIFs and voice waveforms the

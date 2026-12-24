@@ -18,9 +18,6 @@ import (
 func (ic *InlineConnector) SetUseDirectMedia() { ic.useDirectMedia = true }
 
 func directMediaID(portal *bridgev2.Portal, message sidecar.MessageRecord) networkid.MediaID {
-	if portal.Bridge == nil {
-		return nil
-	}
 	network, ok := portal.Bridge.Network.(*InlineConnector)
 	if !ok || !network.useDirectMedia {
 		return nil
@@ -37,12 +34,8 @@ func (ic *InlineConnector) Download(ctx context.Context, mediaID networkid.Media
 	if err != nil {
 		return nil, mautrix.MNotFound
 	}
-	login := ic.br.GetCachedUserLoginByID(networkid.UserLoginID(parts[0]))
-	if login == nil {
-		return nil, mautrix.MNotFound
-	}
-	client, ok := login.Client.(*InlineClient)
-	if !ok {
+	client := inlineClientForLogin(ic.br, networkid.UserLoginID(parts[0]))
+	if client == nil {
 		return nil, mautrix.MNotFound
 	}
 	message, err := client.inlineMessage(ctx, chatID, messageID)
@@ -57,7 +50,7 @@ func (ic *InlineConnector) Download(ctx context.Context, mediaID networkid.Media
 			return io.Copy(w, r)
 		})
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", mediaproxy.ErrNetworkError, err)
 		}
 		return &mediaproxy.FileMeta{ContentType: inlineMediaMimeType(message.Content)}, nil
 	}}, nil
