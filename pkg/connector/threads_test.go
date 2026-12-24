@@ -27,7 +27,23 @@ import (
 // threadMatrix records every message event the bridge sends.
 type threadMatrix struct {
 	redactingMatrix
-	out threadIntent
+	out  threadIntent
+	caps bridgev2.MatrixCapabilities
+}
+
+func (m *threadMatrix) GetCapabilities() *bridgev2.MatrixCapabilities { return &m.caps }
+
+func (*threadMatrix) GenerateDeterministicEventID(_ id.RoomID, _ networkid.PortalKey, msg networkid.MessageID, part networkid.PartID) id.EventID {
+	return id.EventID(fmt.Sprintf("$%s:%s", msg, part))
+}
+
+func (m *threadMatrix) BatchSend(_ context.Context, room id.RoomID, req *mautrix.ReqBeeperBatchSend, _ []*bridgev2.MatrixSendExtra) (*mautrix.RespBeeperBatchSend, error) {
+	m.out.mu.Lock()
+	defer m.out.mu.Unlock()
+	for _, evt := range req.Events {
+		m.out.sent = append(m.out.sent, sentEvent{id: evt.ID, room: room, kind: evt.Type, message: evt.Content.AsMessage()})
+	}
+	return &mautrix.RespBeeperBatchSend{}, nil
 }
 
 func (m *threadMatrix) BotIntent() bridgev2.MatrixAPI { return &m.out }
@@ -188,7 +204,11 @@ type threadBridge struct {
 
 func newThreadBridge(t *testing.T) *threadBridge {
 	t.Helper()
-	db := testBridgeDatabase(t)
+	return openThreadBridge(t, testBridgeDatabase(t), true)
+}
+
+func openThreadBridge(t *testing.T, db *database.Database, seed bool) *threadBridge {
+	t.Helper()
 	matrix := &threadMatrix{}
 	br := bridgev2.NewBridge(db.BridgeID, db.Database, zerolog.Nop(), &bridgeconfig.BridgeConfig{SplitPortals: true}, matrix, &deliveryTestNetwork{}, func(*bridgev2.Bridge) bridgev2.CommandProcessor { return nil })
 	br.BackgroundCtx = t.Context()
@@ -203,19 +223,23 @@ func newThreadBridge(t *testing.T) *threadBridge {
 	server := httptest.NewServer(inline)
 	t.Cleanup(server.Close)
 	must := mustNoError(t)
-	must(db.User.Insert(t.Context(), &database.User{MXID: "@test:example.org"}))
-	must(db.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "42", UserMXID: "@test:example.org", Metadata: &UserLoginMetadata{ThreadsSince: 1000}}))
+	if seed {
+		must(db.User.Insert(t.Context(), &database.User{MXID: "@test:example.org"}))
+		must(db.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "42", UserMXID: "@test:example.org", Metadata: &UserLoginMetadata{ThreadsSince: 1000}}))
+	}
 	login, err := br.GetExistingUserLoginByID(t.Context(), "42")
 	must(err)
 	t.Cleanup(login.BridgeState.Destroy)
 	ic := &InlineClient{UserLogin: login, AccountID: "42", Sidecar: sidecar.NewClient(server.URL), dialogs: map[int64]sidecar.DialogRecord{7: inline.dialogs[7]}}
 	login.Client = ic
 	key := ic.portalKeyForChat(7)
-	must(db.Portal.Insert(t.Context(), &database.Portal{PortalKey: key, MXID: "!room:example.org", Metadata: &PortalMetadata{HistoryCheckpoint: 11, HistoryCoverageVersion: 1}}))
-	for _, ghost := range []networkid.UserID{"7", "42"} {
-		must(db.Ghost.Insert(t.Context(), &database.Ghost{ID: ghost}))
+	if seed {
+		must(db.Portal.Insert(t.Context(), &database.Portal{PortalKey: key, MXID: "!room:example.org", Metadata: &PortalMetadata{HistoryCheckpoint: 11, HistoryCoverageVersion: 1}}))
+		for _, ghost := range []networkid.UserID{"7", "42"} {
+			must(db.Ghost.Insert(t.Context(), &database.Ghost{ID: ghost}))
+		}
+		must(db.Message.Insert(t.Context(), &database.Message{ID: makeMessageID(7, 11), Room: key, SenderID: "7", SenderMXID: "@inline_7:example.org", MXID: "$root", Timestamp: time.Unix(100, 0), Metadata: &MessageMetadata{InlineFingerprint: inlineMessageFingerprint(textMessage(7, 11, 100))}}))
 	}
-	must(db.Message.Insert(t.Context(), &database.Message{ID: makeMessageID(7, 11), Room: key, SenderID: "7", SenderMXID: "@inline_7:example.org", MXID: "$root", Timestamp: time.Unix(100, 0), Metadata: &MessageMetadata{InlineFingerprint: inlineMessageFingerprint(textMessage(7, 11, 100))}}))
 	room, err := br.GetExistingPortalByKey(t.Context(), key)
 	must(err)
 	return &threadBridge{InlineClient: ic, t: t, matrix: matrix, inline: inline, room: room}
@@ -677,8 +701,8 @@ func TestReadsKeepAChatAndItsThreadsApart(t *testing.T) {
 
 func TestBackfillBringsThreadsAlong(t *testing.T) {
 	b := newThreadBridge(t)
-	b.reply(71, 500)
-	b.reply(72, 501)
+	mustNoError(t)(b.UserLogin.Bridge.DB.Message.DeleteAllParts(t.Context(), "42", "7/11")) // Matrix lacks the original.
+	b.inline.messages[70] = []sidecar.MessageRecord{textMessage(70, 71, 500), textMessage(70, 72, 501)}
 	messages, _, err := b.backfillMessagesFromHistory(t.Context(), b.room, []sidecar.MessageRecord{b.original()})
 	if err != nil || len(messages) != 1 || !messages[0].ShouldBackfillThread {
 		t.Fatalf("backfill = %+v, %v; want the original with its thread", messages, err)

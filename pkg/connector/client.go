@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"go.mau.fi/util/ptr"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -1818,12 +1819,30 @@ func (ic *InlineClient) FetchMessages(ctx context.Context, params bridgev2.Fetch
 	}
 	hasMore := page.HasMore && cursor != ""
 	return &bridgev2.FetchMessagesResponse{
-		Messages: messages,
+		Messages: withBackfillAnchor(messages, params),
 		Cursor:   cursor,
 		HasMore:  hasMore,
 		Forward:  params.Forward,
 		MarkRead: false,
 	}, nil
+}
+
+func withBackfillAnchor(messages []*bridgev2.BackfillMessage, params bridgev2.FetchMessagesParams) []*bridgev2.BackfillMessage {
+	// A fully mapped page arrives empty and stays empty, so mautrix advances the
+	// cursor without a cutoff error.
+	// Inline selects pages by ID, so sender clocks can put messages past the
+	// anchor time. Put the anchor at the edge mautrix v0.33.0 scans first.
+	// This temporarily breaks time order, but cutoffMessages stops trimming
+	// at the anchor and removes it by ID before the page is used.
+	anchor := params.AnchorMessage
+	if anchor == nil || len(messages) == 0 {
+		return messages
+	}
+	msg := &bridgev2.BackfillMessage{ID: anchor.ID, Timestamp: anchor.Timestamp}
+	if params.Forward {
+		return append([]*bridgev2.BackfillMessage{msg}, messages...)
+	}
+	return append(messages, msg)
 }
 
 func historyRequestForBackfill(params bridgev2.FetchMessagesParams) (sidecar.HistoryRequest, error) {
@@ -1856,7 +1875,7 @@ func historyRequestForBackfill(params bridgev2.FetchMessagesParams) (sidecar.His
 		return request, nil
 	}
 	if params.AnchorMessage != nil && params.AnchorMessage.ID != "" {
-		_, messageID, err := parseBackfillAnchor(chatID, params.AnchorMessage.ID)
+		_, messageID, err := parseBackfillAnchor(chatID, threadRootID(params.AnchorMessage))
 		if err != nil {
 			return sidecar.HistoryRequest{}, err
 		}
@@ -1893,7 +1912,8 @@ func (ic *InlineClient) backfillMessagesFromHistory(ctx context.Context, portal 
 }
 
 // backfillChatMessages converts one chat's history for its place in portal.
-// threadRoot is set for a reply thread.
+// threadRoot is set for a reply thread. Messages Matrix already has are left out
+// before conversion, so their media isn't fetched again.
 func (ic *InlineClient) backfillChatMessages(ctx context.Context, portal *bridgev2.Portal, chatID int64, threadRoot networkid.MessageID, records []sidecar.MessageRecord) ([]*bridgev2.BackfillMessage, networkid.PaginationCursor, error) {
 	var cursor networkid.PaginationCursor
 	var cursorChatID, minimumMessageID int64
@@ -1929,13 +1949,13 @@ func (ic *InlineClient) backfillChatMessages(ctx context.Context, portal *bridge
 
 	backfillMessages := make([]*bridgev2.BackfillMessage, 0, len(records))
 	for _, record := range records {
-		if record.ChatID <= 0 || record.MessageID <= 0 {
-			return nil, "", errors.New("invalid Inline message identity in backfill")
-		}
-		if portal != nil && record.ChatID != chatID {
-			return nil, "", errors.New("backfill returned a foreign chat")
-		}
 		messageID := makeMessageID(record.ChatID, record.MessageID)
+		withThread, err := false, error(nil)
+		if threadRoot == "" {
+			if withThread, err = ic.prepareThreadBackfill(ctx, record); err != nil {
+				return nil, "", err
+			}
+		}
 
 		sender := bridgev2.EventSender{
 			Sender:   makeUserID(strconv.FormatInt(record.SenderID, 10)),
@@ -1943,6 +1963,11 @@ func (ic *InlineClient) backfillChatMessages(ctx context.Context, portal *bridge
 		}
 		var intent bridgev2.MatrixAPI
 		if portal != nil && portal.Bridge != nil {
+			if existing, err := portal.Bridge.DB.Message.GetFirstPartByID(ctx, portal.Receiver, messageID); err != nil {
+				return nil, "", fmt.Errorf("check backfill message %s: %w", messageID, err)
+			} else if existing != nil {
+				continue
+			}
 			var ok bool
 			intent, ok = portal.GetIntentFor(ctx, sender, ic.UserLogin, bridgev2.RemoteEventMessage)
 			if !ok {
@@ -1956,13 +1981,7 @@ func (ic *InlineClient) backfillChatMessages(ctx context.Context, portal *bridge
 		if converted == nil {
 			return nil, "", errors.New("backfill conversion returned no message")
 		}
-		withThread := false
-		if threadRoot != "" {
-			root := threadRoot
-			converted.ThreadRoot = &root
-		} else if withThread, err = ic.prepareThreadBackfill(ctx, record); err != nil {
-			return nil, "", err
-		}
+		converted.ThreadRoot = ptr.NonZero(threadRoot)
 		backfillMessages = append(backfillMessages, &bridgev2.BackfillMessage{
 			ConvertedMessage: converted,
 			Sender:           sender,

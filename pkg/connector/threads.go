@@ -650,7 +650,10 @@ func (ic *InlineClient) fetchThreadMessages(ctx context.Context, params bridgev2
 	if err != nil {
 		return nil, err
 	}
-	return &bridgev2.FetchMessagesResponse{Messages: messages, Forward: true}, nil
+	return &bridgev2.FetchMessagesResponse{
+		Messages: withBackfillAnchor(messages, params),
+		Forward:  true,
+	}, nil
 }
 
 // prepareThreadBackfill tells mautrix whether to backfill the thread under a
