@@ -823,9 +823,6 @@ func TestThreadMessageLinks(t *testing.T) {
 	if got := render(b.room, a); got != "" {
 		t.Errorf("unmarked link = %q", got)
 	}
-	if got := render(b.room, a, sidecar.MessageEntityRecord{Kind: "TYPE_CODE", Length: int64(len(a))}, urlEntity(a)); got != "<code>"+a+"</code>" {
-		t.Errorf("code = %q", got)
-	}
 	for _, link := range []string{"inline://chat/9/message/11", "inline://chat/70/message/99", a + "?x", a + "#", a + "/more", "inline://user@chat/70/message/11", "inline://chat/70/message/0",
 		"inline://chat?id=70&message_id=11", "inline://chat/70?message_id=11", "inline://chat/70/message/9223372036854775808",
 	} {

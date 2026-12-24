@@ -7,7 +7,6 @@ import (
 	"html"
 	"net/url"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -138,8 +137,6 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		}
 	} else if !utf8.ValidString(text) {
 		return "", nil, fmt.Errorf("Inline text must be valid UTF-8")
-	} else if utf16Length(text) > maxInlineTextUTF16Units {
-		return "", nil, errInlineTextTooLong
 	}
 	var body strings.Builder
 	units := int64(0)
@@ -391,13 +388,6 @@ func applyInlineEntities(content *event.MessageEventContent, text string, entiti
 			}
 			href := safeEntityURL(value)
 			if href == "" && (entity.Kind == "TYPE_URL" || entity.Kind == "TYPE_TEXT_URL") {
-				if slices.ContainsFunc(entities, func(other sidecar.MessageEntityRecord) bool {
-					return (other.Kind == "TYPE_CODE" || other.Kind == "TYPE_PRE") &&
-						other.Offset >= 0 && other.Length > 0 && other.Length <= int64(len(bounds))-1-other.Offset &&
-						other.Offset < entity.Offset+entity.Length && entity.Offset < other.Offset+other.Length
-				}) {
-					continue
-				}
 				href = inlineMessageLink(value, chatLink)
 			}
 			if href == "" {
