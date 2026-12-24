@@ -108,7 +108,7 @@ func TestInlineAckPrivateRoomAndLogin(t *testing.T) {
 	b := newThreadBridge(t)
 	ce := b.ackCommand()
 	ce.OrigRoomID = b.room.MXID
-	b.checkAck(ce, "Use this in your bridge management room.", ackLink+"$root")
+	b.checkAck(ce, "Reply to a message in a bridged room or use a message link in your bridge management room.", ackLink+"$root")
 	ce.OrigRoomID = ce.RoomID
 	const unavailable = "That message isn't bridged to your Inline account."
 	b.checkAck(ce, unavailable, ackLink+"$unknown")
@@ -145,5 +145,79 @@ func TestInlineAckLargeListFitsMatrixNotice(t *testing.T) {
 	}
 	if !strings.HasSuffix(msg.Body, matrixTextCutOffNotice) {
 		t.Error("notice is missing the cut-off notice")
+	}
+}
+
+func TestReadsAcrossAckCommand(t *testing.T) {
+	b := newThreadBridge(t)
+	ctx := t.Context()
+	scope, _, err := b.readScopeForChat(ctx, 7)
+	mustNoError(t)(err)
+	messages := b.room.Bridge.DB.Message
+	mustNoError(t)(messages.Insert(ctx, &database.Message{ID: makeMessageID(7, 12), Room: scope.key, SenderID: "7", MXID: "$next", Timestamp: time.Unix(101, 0), Metadata: &MessageMetadata{}}))
+	bot := b.matrix.out.GetMXID()
+	timeline := []*event.Event{
+		{ID: "$root", Type: event.EventEncrypted},
+		{ID: "$command", Type: event.EventEncrypted, Sender: b.UserLogin.UserMXID, Unsigned: event.Unsigned{RedactedBecause: &event.Event{Type: event.EventRedaction, Sender: bot}}},
+		{ID: "$notice", Type: event.EventEncrypted, Sender: bot},
+		{ID: "$next", Type: event.EventEncrypted},
+	}
+	prefix, err := verifiedReadPrefix(ctx, timeline, scope, 12, messages.GetPartByMXID)
+	if err != nil || prefix != "$next" {
+		t.Errorf("read prefix = %s, %v; want $next", prefix, err)
+	}
+	readTo, safe, err := verifiedSourceReadReceipt(ctx, timeline, scope, "$next", 12, messages.GetPartByMXID)
+	if err != nil || !safe || readTo != 12 {
+		t.Errorf("source receipt = %d, %v, %v; want 12, true, nil", readTo, safe, err)
+	}
+}
+
+func TestInlineAckReplies(t *testing.T) {
+	b := newThreadBridge(t)
+	ce := b.ackCommand()
+	b.reply(71, 2000)
+	b.stored(b.original())
+	b.wantReplies(71)
+	br := ce.Bridge
+	br.Config.CommandPrefix = defaultCommandPrefix
+	br.Commands = commands.NewProcessor(br)
+	registerInlineCommands(br)
+	user := ce.User
+	run := func(command string, target id.EventID, notice string) {
+		t.Helper()
+		br.Commands.Handle(t.Context(), b.room.MXID, "$command", user, command, target)
+		sent := b.matrix.out.take()
+		if len(sent) != 2 || sent[0].redacts != "$command" || sent[1].room != b.room.MXID || sent[1].message == nil || sent[1].message.MsgType != event.MsgNotice {
+			t.Fatalf("got %+v, want command redaction and one room notice", sent)
+		}
+		if got := sent[1].message.Body; got != notice {
+			t.Fatalf("notice = %q, want %q", got, notice)
+		}
+	}
+	run("inline-ack", "$root", "Nobody has acked this message.")
+	run("inline-ack set", "$sent1", "You acked this message.")
+	run("inline-ack clear", "$sent1", "Your ack is cleared.")
+	thread := sidecar.MessageAcksRequest{ChatID: 70, MessageID: 71}
+	want := []sidecar.AcknowledgeMessageRequest{
+		{MessageAcksRequest: thread},
+		{MessageAcksRequest: thread, Clear: true, ExpectedRevision: 1},
+	}
+	if !reflect.DeepEqual(b.inline.ackWrites, want) {
+		t.Fatalf("writes = %+v, want %+v", b.inline.ackWrites, want)
+	}
+	b.inline.takeCalls()
+	run("inline-ack", "", "Reply to an Inline message with `!inline inline-ack [set|clear]`.")
+	const unavailable = "That message isn't bridged to your Inline account. Reply to a bridged message in a chat your Inline account can access."
+	run("inline-ack", "$unknown", unavailable)
+	other, err := br.GetUserByMXID(t.Context(), "@other:example.org")
+	mustNoError(t)(err)
+	mustNoError(t)(br.DB.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "43", UserMXID: other.MXID, Metadata: &UserLoginMetadata{}}))
+	login, err := br.GetExistingUserLoginByID(t.Context(), "43")
+	mustNoError(t)(err)
+	t.Cleanup(login.BridgeState.Destroy)
+	user = other
+	run("inline-ack set", "$root", unavailable)
+	if calls := b.inline.takeCalls(); len(calls) != 0 {
+		t.Fatalf("unexpected requests: %v", calls)
 	}
 }

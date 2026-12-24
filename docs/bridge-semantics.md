@@ -91,10 +91,18 @@ client decides which threads notify.
 
 ## Message acks
 
-`inline-ack <message link>` in the management room shows who acked a message in
-Inline. Anyone you invite into that room sees the names. Add `set` or `clear` to
-change your own ack. Each command reads the current acks from Inline and applies
-only to the linked message, including a reply in a thread.
+In a bridged Matrix room, choose **Reply** on the message and send
+`!inline inline-ack`. The bridge deletes the command and answers in the room.
+Everyone there can see who acked the message by name and whether you did.
+A reply to a thread message targets that message in its own Inline chat.
+If you type the command in a thread without choosing **Reply**, your app may
+supply another message in the thread as a fallback reply target. The bridge
+uses that target.
+
+If your app can copy message links, send `inline-ack <message link>` in your
+bridge management room. Everyone in that room can see the answer too.
+Both forms read current acks from Inline. Append `set` or `clear` to change
+your own ack on just that message.
 
 Acks are separate from reads, reactions and delivery status. To move yours to
 another message, clear it on the first and set it on the second.
@@ -218,15 +226,16 @@ per type. Malformed events still stall the stream.
 
 Source read intents are stored durably per login and account namespace. With the
 supported double-puppet transport, the bridge sends private read/fully-read
-markers only for a verified prefix of the Matrix timeline. An unread or unmapped
-event is a barrier, including unknown message types. Inspection is limited to
+markers only for a verified prefix of the Matrix timeline. An unread message or an
+unknown message type normally stops the marker. Inspection is limited to
 20 pages of 500 events and a five-second deadline; unproven work remains pending
 and retries during dialog scans. Large or partially mapped timelines can delay
 read projection.
 
-Verified plaintext edits by the original sender can be traversed. Encrypted or
-unverifiable edits, and redacted events whose durable mapping has been removed,
-remain barriers.
+In both directions, read sync skips unmapped events that are redacted or
+sent by the bridge bot, even in encrypted rooms. Other unmapped messages
+stop read sync unless they are verified plaintext edits by the original
+sender. Encrypted or unverifiable edits still stop it.
 
 In the other direction, an explicit public Matrix receipt needs a real mapped
 event, completed source history coverage through that message, and verified

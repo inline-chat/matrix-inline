@@ -15,28 +15,44 @@ import (
 
 var commandInlineAck = &commands.FullHandler{
 	Func: fnInlineAck, Name: "inline-ack", Aliases: []string{"iack"}, RequiresLogin: true,
-	Help: commands.HelpMeta{Section: commands.HelpSectionMisc, Description: "Show who acked a message or set or clear your own ack", Args: "<message link> [set|clear]"},
+	Help: commands.HelpMeta{Section: commands.HelpSectionMisc, Description: "Check or change acks by reply in a bridged room or by link in your management room", Args: "[<message link>] [set|clear]"},
 }
 
 func fnInlineAck(ce *commands.Event) {
-	if ce.OrigRoomID != ce.User.ManagementRoom {
-		ce.Reply("Use this in your bridge management room.")
-		return
+	unavailable := "That message isn't bridged to your Inline account."
+	portal, target, args := ce.Portal, ce.ReplyTo, ce.Args
+	usage := "Reply to an Inline message with `$cmdprefix inline-ack [set|clear]`."
+	if portal != nil {
+		ce.Redact()
+		unavailable += " Reply to a bridged message in a chat your Inline account can access."
+		if target == "" {
+			ce.Reply(usage)
+			return
+		}
+	} else {
+		if ce.OrigRoomID != ce.User.ManagementRoom {
+			ce.Reply("Reply to a message in a bridged room or use a message link in your bridge management room.")
+			return
+		}
+		usage = "Usage: `$cmdprefix inline-ack <message link> [set|clear]`"
+		if len(args) == 0 {
+			ce.Reply(usage)
+			return
+		}
+		link, err := id.ParseMatrixURIOrMatrixToURL(args[0])
+		if err != nil || link.RoomID() == "" || link.EventID() == "" {
+			ce.Reply(usage)
+			return
+		}
+		target, args = link.EventID(), args[1:]
+		portal, err = ce.Bridge.GetPortalByMXID(ce.Ctx, link.RoomID())
+		if err != nil || portal == nil {
+			ce.Reply(unavailable)
+			return
+		}
 	}
-	const usage = "Usage: `$cmdprefix inline-ack <message link> [set|clear]`"
-	if len(ce.Args) < 1 || len(ce.Args) > 2 || (len(ce.Args) == 2 && ce.Args[1] != "set" && ce.Args[1] != "clear") {
+	if len(args) > 1 || (len(args) == 1 && args[0] != "set" && args[0] != "clear") {
 		ce.Reply(usage)
-		return
-	}
-	link, err := id.ParseMatrixURIOrMatrixToURL(ce.Args[0])
-	if err != nil || link.RoomID() == "" || link.EventID() == "" {
-		ce.Reply(usage)
-		return
-	}
-	const unavailable = "That message isn't bridged to your Inline account."
-	portal, err := ce.Bridge.GetPortalByMXID(ce.Ctx, link.RoomID())
-	if err != nil || portal == nil {
-		ce.Reply(unavailable)
 		return
 	}
 	login, _, err := portal.FindPreferredLogin(ce.Ctx, ce.User, false)
@@ -49,7 +65,7 @@ func fnInlineAck(ce *commands.Event) {
 		ce.Reply(unavailable)
 		return
 	}
-	part, err := ce.Bridge.DB.Message.GetPartByMXID(ce.Ctx, link.EventID())
+	part, err := ce.Bridge.DB.Message.GetPartByMXID(ce.Ctx, target)
 	if err != nil {
 		ce.Reply(unavailable)
 		return
@@ -60,8 +76,8 @@ func fnInlineAck(ce *commands.Event) {
 		return
 	}
 	var action string
-	if len(ce.Args) == 2 {
-		action = ce.Args[1]
+	if len(args) == 1 {
+		action = args[0]
 	}
 	reply, err := ic.messageAck(ce.Ctx, sidecar.MessageAcksRequest{ChatID: chatID, MessageID: messageID}, action)
 	if err != nil {

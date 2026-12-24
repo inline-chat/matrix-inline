@@ -170,7 +170,18 @@ Use Beeper Desktop settings or the Matrix bridge bot to add an Inline account.
 The login flow asks for your Inline email address or phone number, then asks for
 the verification code sent by Inline.
 
-Bridge bot commands:
+In a bridged Matrix room, choose **Reply** on an Inline message and send
+`!inline inline-ack` to see who acked it. Add `set` or `clear` to change your
+own ack. The default command prefix is `!inline`. In a thread, typing the
+command without choosing **Reply** may target another message in the thread,
+depending on your app.
+
+The bridge deletes the command. **Everyone in the Matrix room can see the
+answer**, including the names of people who acked and whether you did.
+If your app can copy a message link, you can instead send
+`inline-ack <message link> [set|clear]` in your bridge management room.
+
+Bridge bot commands in the management room:
 
 ```text
 login

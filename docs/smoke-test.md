@@ -63,10 +63,26 @@ Verify both directions:
 10. Opening a Matrix room alone does not mark Inline messages read. A public
     receipt for a delivered message advances Inline only after history and
     Matrix timeline order are verified.
-11. Read in Inline and confirm a private Matrix marker stops before any unread
-    or unmapped event. A manually marked-unread Matrix room stays marked unread.
+11. Read in Inline and confirm a private Matrix marker stops before an unread
+    message or an unknown unbridged message. A manually marked-unread Matrix
+    room stays marked unread.
 12. Send nested formatting with emoji, then make a formatting-only edit. Confirm
     formatting and verified user mentions survive in both directions.
+
+## Message acks
+
+1. In an encrypted bridged room, choose **Reply** on a thread message someone
+   else sent and send `!inline inline-ack`. Confirm the command disappears and
+   everyone in the Matrix room can see the answer, including the names of
+   people who acked and whether you did. Depending on the app, typing the
+   command in a thread without choosing **Reply** may target another message
+   in that thread.
+2. Repeat with `!inline inline-ack set` and then `!inline inline-ack clear`.
+   Check in Inline that only the selected reply changes each time.
+3. If the app can copy links, send `inline-ack <message link>` for the same
+   reply in the management room. Check that the answer appears there.
+4. Read past the command in each direction using fresh messages. Confirm read
+   sync skips the deleted command and the bridge bot's answer.
 
 ## Media
 
