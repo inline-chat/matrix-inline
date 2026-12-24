@@ -794,12 +794,15 @@ func TestThreadMutePerLogin(t *testing.T) {
 	login, err := br.GetExistingUserLoginByID(ctx, "43")
 	must(err)
 	t.Cleanup(login.BridgeState.Destroy)
-	other := &InlineClient{UserLogin: login, AccountID: "43", Sidecar: b.Sidecar}
+	inline := &fakeInline{t: t, dialogs: map[int64]sidecar.DialogRecord{7: {ChatID: 7, NotificationMode: stringPtr("all")}}}
+	server := httptest.NewServer(inline)
+	t.Cleanup(server.Close)
+	other := &InlineClient{UserLogin: login, AccountID: "43", Sidecar: sidecar.NewClient(server.URL)}
 
 	b.inline.dialogs[7] = sidecar.DialogRecord{ChatID: 7, NotificationMode: stringPtr("none")}
-	must(br.DB.Portal.Insert(ctx, &database.Portal{PortalKey: b.portalKeyForChat(60), Metadata: &PortalMetadata{InlineParentChatID: int64Ptr(7)}}))
 	child := sidecar.DialogRecord{ChatID: 70, StructureKnown: true, ParentChatID: int64Ptr(60)}
 	for _, ic := range []*InlineClient{b.InlineClient, other} {
+		must(br.DB.Portal.Insert(ctx, &database.Portal{PortalKey: ic.portalKeyForChat(60), Metadata: &PortalMetadata{InlineParentChatID: int64Ptr(7)}}))
 		ic.rememberDialog(child)
 		info, err := ic.chatInfoForPortal(ctx, optionsTestPortal("70", ""), ic.chatInfoForDialog(ctx, child, nil))
 		must(err)
