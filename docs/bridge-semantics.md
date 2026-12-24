@@ -198,8 +198,8 @@ didn't work. If nothing was pressed, or Inline didn't confirm the press, the
 command is also marked failed. Without a confirmation, check Inline before
 pressing again. Buttons can be pressed again until the bot changes them.
 
-- The bot's own short answer isn't shown in Matrix, so a refusal it sends that
-  way is only visible in Inline.
+- The bot's short answer, even a refusal, isn't shown anywhere. If its message
+  changes, the press worked.
 - The command must be a reply to the bot's message, inside a thread too. It
   presses as your own Inline account, and Inline decides whether you may.
 - Type the label exactly as listed, with any spaces and emoji. It must match one
