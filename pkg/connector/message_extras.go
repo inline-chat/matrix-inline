@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -117,7 +118,14 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, receiver ne
 	}
 	plain := make([]string, 0, len(actions))
 	rich := make([]string, 0, len(actions))
-	callback, pressable, linked := false, false, false
+	callback := slices.ContainsFunc(actions, func(a sidecar.MessageActionRecord) bool {
+		return a.Kind == "callback" && strings.TrimSpace(a.Label) != ""
+	})
+	linkPrefix := ""
+	if callback {
+		linkPrefix = "Link: "
+	}
+	pressable, linked := false, false
 	for _, action := range actions {
 		label := strings.Join(strings.Fields(action.Label), " ")
 		if label == "" {
@@ -125,7 +133,6 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, receiver ne
 		}
 		href := ""
 		if action.Kind == "callback" {
-			callback = true
 			label = fmt.Sprintf("inline-press %s/%s %s", receiver, makeMessageID(chatID, messageID), label)
 		} else if action.URL != nil {
 			if href = safeEntityURL(*action.URL); !strings.HasPrefix(href, "http") {
@@ -133,14 +140,17 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, receiver ne
 			}
 		}
 		if href == "" {
+			if callback && action.Kind != "callback" {
+				label = "Only in Inline: " + label
+			}
 			pressable = true
 			plain = append(plain, label)
 			rich = append(rich, html.EscapeString(label))
 			continue
 		}
 		linked = true
-		plain = append(plain, label+" ("+href+")")
-		rich = append(rich, `<a href="`+html.EscapeString(href)+`">`+html.EscapeString(label)+`</a>`)
+		plain = append(plain, linkPrefix+label+" ("+href+")")
+		rich = append(rich, linkPrefix+`<a href="`+html.EscapeString(href)+`">`+html.EscapeString(label)+`</a>`)
 	}
 	content := converted.Parts[0].Content
 	if len(plain) == 0 {

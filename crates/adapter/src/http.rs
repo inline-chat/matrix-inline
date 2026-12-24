@@ -1049,17 +1049,16 @@ async fn press_button(
         .into_iter()
         .find(|m| m.id == message_id)
         .ok_or_else(|| BackendError::new(Category::NotFound, "message not found"))?;
-    let label = request
-        .label
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
     let mut matches = message
         .actions
         .into_iter()
         .flat_map(|a| a.rows)
         .flat_map(|r| r.actions)
-        .filter(|b| b.text.split_whitespace().collect::<Vec<_>>().join(" ") == label);
+        .filter(|b| {
+            b.text
+                .split_whitespace()
+                .eq(request.label.split_whitespace())
+        });
     let button = match (matches.next(), matches.next()) {
         (Some(b), None) if matches!(b.action, Some(proto::message_action::Action::Callback(_))) => {
             b

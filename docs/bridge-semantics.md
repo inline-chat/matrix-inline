@@ -189,15 +189,18 @@ ghosts re-upload once.
 ## Bot buttons
 
 A bot's message, or the caption of its photo, video, audio or file, lists its
-buttons. To press one, send the line shown for it in your private chat with
-the bridge bot (`ipress` for short):
+buttons. To press a button with an `inline-press` line, send that line in your
+private chat with the bridge bot (`ipress` for short):
 
 ```text
 inline-press <account/chat/message> <label>
 ```
 
 Don't send it in a bridged room: it presses nothing there, and read sync stops
-at it. Buttons that open a web page are links; other kinds only work in Inline.
+at it. When a message includes press lines, `Link:` marks web links and
+`Only in Inline:` marks buttons you can use only in Inline.
+
+A very long message is cut off along with its button lines; press its buttons in Inline.
 
 The bridge bot replies "Pressed “Approve”." or the reason it didn't work. If
 Inline didn't confirm the press, check Inline before pressing again.

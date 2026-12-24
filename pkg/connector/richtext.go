@@ -513,6 +513,10 @@ func fitMatrixContentText(content *event.MessageEventContent) bool {
 		used += size
 		cut = offset + utf8.RuneLen(r)
 	}
+	lastLine := strings.LastIndexByte(content.Body[:cut], '\n') + 1
+	if strings.HasPrefix(content.Body[lastLine:cut], "inline-press ") {
+		cut = lastLine
+	}
 	content.Body = strings.TrimRightFunc(content.Body[:cut], func(r rune) bool { return r == ' ' || r == '\n' || r == '\t' }) + matrixTextCutOffNotice
 	return true
 }

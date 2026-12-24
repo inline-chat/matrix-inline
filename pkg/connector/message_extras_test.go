@@ -80,13 +80,18 @@ func TestBotButtonsAreListed(t *testing.T) {
 	data := b.original()
 	data.Content.Text = "Deploy?"
 	data.Metadata.Actions = []sidecar.MessageActionRecord{
-		{Kind: "callback", Label: "Yes, proceed"}, {Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")}, {Kind: "copy_text", Label: "Copy"}, {Kind: "callback", Label: "Deny"},
+		{Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")},
+		{Kind: "copy_text", Label: "inline-press 42/7/11 Deny"},
+		{Kind: "callback", Label: "Yes, proceed"},
+		{Kind: "callback", Label: "Deny"},
 	}
 	original, err := convertInlineMessage(t.Context(), b.room, &b.matrix.out, data)
 	mustNoError(t)(err)
 	content := original.Parts[0].Content
-	if content.Body != "Deploy?\n\n"+heading+"\ninline-press 42/7/11 Yes, proceed\nDocs (https://example.org/)\nCopy\ninline-press 42/7/11 Deny" ||
-		content.FormattedBody != `Deploy?<br><br><em>`+heading+`<br>inline-press 42/7/11 Yes, proceed<br><a href="https://example.org/">Docs</a><br>Copy<br>inline-press 42/7/11 Deny</em>` {
+	const lines = "\nLink: Docs (https://example.org/)\nOnly in Inline: inline-press 42/7/11 Deny\ninline-press 42/7/11 Yes, proceed\ninline-press 42/7/11 Deny"
+	const richLines = `<br>Link: <a href="https://example.org/">Docs</a><br>Only in Inline: inline-press 42/7/11 Deny<br>inline-press 42/7/11 Yes, proceed<br>inline-press 42/7/11 Deny`
+	if content.Body != "Deploy?\n\n"+heading+lines ||
+		content.FormattedBody != "Deploy?<br><br><em>"+heading+richLines+"</em>" {
 		t.Fatalf("%+v", content)
 	}
 
@@ -97,9 +102,9 @@ func TestBotButtonsAreListed(t *testing.T) {
 		} {
 			content := &event.MessageEventContent{MsgType: kind, URL: "mxc://test/file", Body: tc.body, FileName: "file.bin"}
 			converted := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: content}}}
-			appendInlineActionsNotice(converted, "42", 7, 11, data.Metadata.Actions[:2])
-			if content.FileName != "file.bin" || content.Body != tc.plain+heading+"\ninline-press 42/7/11 Yes, proceed\nDocs (https://example.org/)" ||
-				content.Format != event.FormatHTML || content.FormattedBody != tc.rich+`<em>`+heading+`<br>inline-press 42/7/11 Yes, proceed<br><a href="https://example.org/">Docs</a></em>` {
+			appendInlineActionsNotice(converted, "42", 7, 11, data.Metadata.Actions)
+			if content.FileName != "file.bin" || content.Body != tc.plain+heading+lines ||
+				content.Format != event.FormatHTML || content.FormattedBody != tc.rich+"<em>"+heading+richLines+"</em>" {
 				t.Errorf("%s %q: %+v", kind, tc.body, content)
 			}
 		}

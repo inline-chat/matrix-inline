@@ -162,6 +162,24 @@ func TestLongInlineTextIsCutToFitAMatrixEvent(t *testing.T) {
 		t.Fatalf("short message = %#v, %v", short, err)
 	}
 
+	t.Run("partial press line", func(t *testing.T) {
+		b := newThreadBridge(t)
+		data := b.original()
+		const whole = "\n\nButtons (to press one, send the bridge bot its line):\ninline-press 42/7/11 Deny"
+		const partial = "\ninline-press 42/7/11 Approve"
+		data.Content.Text = strings.Repeat("x", maxMatrixTextBytes-jsonStringLen(whole+partial+matrixTextCutOffNotice))
+		data.Metadata.Actions = []sidecar.MessageActionRecord{
+			{Kind: "callback", Label: "Deny"},
+			{Kind: "callback", Label: "Approve all"},
+			{Kind: "callback", Label: "Approve all pending requests in this conversation"},
+		}
+		converted, err := convertInlineMessage(t.Context(), b.room, &b.matrix.out, data)
+		mustNoError(t)(err)
+		if got := converted.Parts[0].Content.Body; got != data.Content.Text+whole+matrixTextCutOffNotice {
+			t.Fatalf("button lines after cut = %q", strings.TrimPrefix(got, data.Content.Text))
+		}
+	})
+
 	for name, text := range map[string]string{
 		"ascii":       strings.Repeat("log line\n", 11_000),
 		"multibyte":   strings.Repeat("سلام 👋 ", 12_000),
