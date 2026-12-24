@@ -285,7 +285,7 @@ func TestChildContextParentAccess(t *testing.T) {
 		category string
 		remove   bool
 	}{
-		{"NotFound", true}, {"InvalidInput", true}, {"Timeout", false},
+		{"NotFound", true}, {"InvalidInput", false}, {"Timeout", false},
 		{"PermissionDenied", false}, {"Unsupported", false}, {"", false},
 	} {
 		for _, cache := range []string{"cached", "gone"} {

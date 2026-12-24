@@ -100,7 +100,7 @@ func (ic *InlineClient) updateChildContext(ctx context.Context, portal *bridgev2
 			// Only a refused parent can strip a bridge-owned link. A failed
 			// session or a missing local mapping says nothing about access.
 			var sourceErr *sidecar.Error
-			if !errors.As(err, &sourceErr) || (sourceErr.Category != "NotFound" && sourceErr.Category != "InvalidInput") {
+			if !errors.As(err, &sourceErr) || sourceErr.Category != "NotFound" {
 				return changed
 			}
 		} else if parent == nil {
