@@ -42,7 +42,7 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 		return status.WithStatus(event.MessageStatusFail).WithIsCertain(true).WithErrorReason(reason).WithMessage(message)
 	}
 	if action == actionClear && (category == "PermissionDenied" || category == "InvalidInput") {
-		return final(event.MessageStatusNoPermission, "You can't clear this chat's history in Inline. Only its creator can, or in a workspace an admin or owner.")
+		return final(event.MessageStatusNoPermission, "You can't clear this chat's history in Inline. Only its creator or a workspace admin or owner can.")
 	}
 	switch category {
 	case "PermissionDenied":

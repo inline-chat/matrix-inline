@@ -115,7 +115,7 @@ func TestClearHistoryCommand(t *testing.T) {
 		t.Fatalf("clear requests = %+v, want %+v", b.inline.clears, want)
 	}
 	sent := b.matrix.out.take()
-	if len(sent) != 1 || sent[0].message == nil || !strings.Contains(sent[0].message.Body, "history older than 7 days for everyone") {
+	if len(sent) != 1 || sent[0].message == nil || !strings.Contains(sent[0].message.Body, "older history for everyone (days kept: 7)") {
 		t.Fatalf("expected just a confirmation notice, got %+v", sent)
 	}
 }

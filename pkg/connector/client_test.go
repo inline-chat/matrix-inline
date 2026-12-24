@@ -1364,8 +1364,8 @@ func TestInlineMutationErrorsAreClassifiedWithFixedMessages(t *testing.T) {
 		message string
 	}{
 		"permission":      {actionSend, &sidecar.Error{Category: "PermissionDenied", Message: "raw"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You don't have permission to do that in this Inline chat."},
-		"clear home":      {actionClear, &sidecar.Error{Category: "PermissionDenied"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You can't clear this chat's history in Inline. Only its creator can, or in a workspace an admin or owner."},
-		"clear workspace": {actionClear, &sidecar.Error{Category: "InvalidInput"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You can't clear this chat's history in Inline. Only its creator can, or in a workspace an admin or owner."},
+		"clear home":      {actionClear, &sidecar.Error{Category: "PermissionDenied"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You can't clear this chat's history in Inline. Only its creator or a workspace admin or owner can."},
+		"clear workspace": {actionClear, &sidecar.Error{Category: "InvalidInput"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You can't clear this chat's history in Inline. Only its creator or a workspace admin or owner can."},
 		"clear unknown":   {actionClear, &sidecar.Error{Category: "CommitOutcomeUnknown"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Inline didn't confirm the history clear. Check Inline before trying again."},
 		"clear transport": {actionClear, errors.New("connection reset"), event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Inline didn't confirm the history clear. Check Inline before trying again."},
 		"admin delete":    {actionDelete, &sidecar.Error{Category: "PermissionDenied", Message: "SpaceAdminRequired"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You can't delete this message in Inline. In workspaces, only admins can delete other people's messages."},
