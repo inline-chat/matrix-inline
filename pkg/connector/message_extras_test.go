@@ -74,29 +74,22 @@ func TestVCardCaptionIsReadable(t *testing.T) {
 }
 
 func TestBotButtonsAreListed(t *testing.T) {
-	converted := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: &event.MessageEventContent{MsgType: event.MsgText, Body: "Deploy?"}}}}
-	b := newThreadBridge(t)
-	b.UserLogin.Bridge.Config.CommandPrefix = "!inline"
-	appendInlineActionsNotice(b.room, converted, []sidecar.MessageActionRecord{{Kind: "callback", ActionID: "a", Label: "Approve"}, {Kind: "callback", ActionID: "b", Label: "Deny"}})
-	if converted.Parts[0].Content.Body != "Deploy?\n\nButtons: Approve, Deny. Reply to this message with !inline inline-press <label>." {
-		t.Fatalf("body = %q", converted.Parts[0].Content.Body)
-	}
-
-	b.UserLogin.Bridge.Config.CommandPrefix = "!custom"
+	const hint = "\nTo press one, send the bridge bot: inline-press <message link> <label>"
 	content := &event.MessageEventContent{MsgType: event.MsgText, Body: "Deploy?"}
-	converted = &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: content}}}
-	appendInlineActionsNotice(b.room, converted, []sidecar.MessageActionRecord{
-		{Kind: "callback", Label: "Approve"}, {Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")}, {Kind: "copy_text", Label: "Copy"}, {Kind: "callback", Label: "Deny"},
+	converted := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: content}}}
+	appendInlineActionsNotice(converted, []sidecar.MessageActionRecord{
+		{Kind: "callback", Label: "Yes, proceed"}, {Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")}, {Kind: "copy_text", Label: "Copy"}, {Kind: "callback", Label: "Deny"},
 	})
-	if content.Body != "Deploy?\n\nButtons: Approve, Docs (https://example.org/), Copy, Deny. Reply to this message with !custom inline-press <label>. Open Inline for the others." || !strings.Contains(content.FormattedBody, `<a href="https://example.org/">Docs</a>`) || !strings.Contains(content.FormattedBody, "&lt;label&gt;") {
+	if content.Body != "Deploy?\n\nButtons:\nYes, proceed\nDocs (https://example.org/)\nCopy\nDeny"+hint ||
+		content.FormattedBody != `Deploy?<br><br><em>Buttons:<br>Yes, proceed<br><a href="https://example.org/">Docs</a><br>Copy<br>Deny<br>To press one, send the bridge bot: inline-press &lt;message link&gt; &lt;label&gt;</em>` {
 		t.Fatalf("%+v", content)
 	}
 
 	for _, kind := range []event.MessageType{event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile} {
 		content := &event.MessageEventContent{MsgType: kind, URL: "mxc://test/file", Body: "file.bin", FileName: "file.bin"}
 		converted := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: content}}}
-		appendInlineActionsNotice(b.room, converted, []sidecar.MessageActionRecord{{Kind: "callback", Label: "Approve"}, {Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")}})
-		if content.Body != "Buttons: Approve, Docs (https://example.org/). Reply to this message with !custom inline-press <label>." || !strings.HasPrefix(content.FormattedBody, `<em>Buttons: Approve, <a href="https://example.org/">Docs</a>`) {
+		appendInlineActionsNotice(converted, []sidecar.MessageActionRecord{{Kind: "callback", Label: "Yes, proceed"}, {Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")}})
+		if content.Body != "Buttons:\nYes, proceed\nDocs (https://example.org/)"+hint || !strings.HasPrefix(content.FormattedBody, `<em>Buttons:<br>Yes, proceed<br><a href="https://example.org/">Docs</a>`) {
 			t.Errorf("%s: %+v", kind, content)
 		}
 	}

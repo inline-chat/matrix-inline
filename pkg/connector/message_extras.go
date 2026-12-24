@@ -108,14 +108,15 @@ func vCardCaption(data []byte) string {
 	return caption
 }
 
-func appendInlineActionsNotice(portal *bridgev2.Portal, converted *bridgev2.ConvertedMessage, actions []sidecar.MessageActionRecord) {
+// appendInlineActionsNotice lists a bot message's buttons and explains how
+// to press callbacks. Buttons that open a web page become links.
+func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, actions []sidecar.MessageActionRecord) {
 	if converted == nil || len(converted.Parts) == 0 || converted.Parts[0].Content == nil {
 		return
 	}
 	plain := make([]string, 0, len(actions))
 	rich := make([]string, 0, len(actions))
-	callback := false
-	other, linked := false, false
+	callback, pressable, linked := false, false, false
 	for _, action := range actions {
 		label := strings.TrimSpace(action.Label)
 		if label == "" {
@@ -129,7 +130,7 @@ func appendInlineActionsNotice(portal *bridgev2.Portal, converted *bridgev2.Conv
 			}
 		}
 		if href == "" {
-			other = other || action.Kind != "callback"
+			pressable = true
 			plain = append(plain, label)
 			rich = append(rich, html.EscapeString(label))
 			continue
@@ -152,12 +153,11 @@ func appendInlineActionsNotice(portal *bridgev2.Portal, converted *bridgev2.Conv
 		return
 	}
 	prefix, suffix := "Links: ", ""
+	sep := ", "
 	if callback {
-		prefix, suffix = "Buttons: ", ". Reply to this message with "+portal.Bridge.Config.CommandPrefix+" inline-press <label>."
-		if other {
-			suffix += " Open Inline for the others."
-		}
-	} else if other {
+		prefix, suffix = "Buttons:\n", "\nTo press one, send the bridge bot: inline-press <message link> <label>"
+		sep = "\n"
+	} else if pressable {
 		prefix, suffix = "Buttons: ", ". Open Inline to use them."
 	}
 	if content.Format != event.FormatHTML && linked {
@@ -168,10 +168,11 @@ func appendInlineActionsNotice(portal *bridgev2.Portal, converted *bridgev2.Conv
 		if content.FormattedBody != "" {
 			content.FormattedBody += "<br><br>"
 		}
-		content.FormattedBody += "<em>" + prefix + strings.Join(rich, ", ") + html.EscapeString(suffix) + "</em>"
+		notice := prefix + strings.Join(rich, sep) + html.EscapeString(suffix)
+		content.FormattedBody += "<em>" + strings.ReplaceAll(notice, "\n", "<br>") + "</em>"
 	}
 	if content.Body != "" {
 		content.Body += "\n\n"
 	}
-	content.Body += prefix + strings.Join(plain, ", ") + suffix
+	content.Body += prefix + strings.Join(plain, sep) + suffix
 }

@@ -1054,7 +1054,7 @@ async fn press_button(
         .into_iter()
         .flat_map(|a| a.rows)
         .flat_map(|r| r.actions)
-        .filter(|b| b.text == request.label);
+        .filter(|b| b.text.trim() == request.label);
     let button = match (matches.next(), matches.next()) {
         (Some(b), None) if matches!(b.action, Some(proto::message_action::Action::Callback(_))) => {
             b
@@ -1639,7 +1639,7 @@ mod tests {
                                 actions: vec![
                                     callback("second", "Repeat"),
                                     callback("mixed", "Mixed"),
-                                    callback("Approve", "Approve now ✅"),
+                                    callback("Approve", "  Approve now ✅  "),
                                 ],
                             },
                         ];
