@@ -178,6 +178,7 @@ inline-status
 inline-reconnect
 inline-settings
 inline-hidden-chats <exclude|include|default>
+inline-open-replies <message link>
 logout <login ID>
 ```
 
@@ -188,6 +189,7 @@ istatus
 ireconnect
 isettings
 ihidden
+ireplies
 ```
 
 Hidden Inline dialogs are excluded from Matrix by default. These are dialogs
@@ -202,6 +204,9 @@ network:
 ```
 
 Changing the policy does not delete Matrix rooms that were already created.
+
+To open the replies to just one message, send `inline-open-replies` with its link
+in your [private management room](docs/operations.md#hidden-inline-dialogs).
 
 `dm_only`, `mute_channels_by_default`, `archive_to_low_priority` and name templates are described in
 [operations](docs/operations.md#dms-only-muted-channels-archive-tags-and-names).
