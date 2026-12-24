@@ -107,6 +107,9 @@ turned off.
 - The topic isn't updated at once. One check of up to 100 chats runs about every
   30 seconds, so accounts with more chats wait longer. A failed check changes
   nothing.
+- Rooms that already exist for excluded hidden dialogs, or for chats that aren't
+  DMs under `dm_only`, aren't checked. Their topic can lack the warning or keep
+  an old one.
 - The topic covers only the room's own chat, not a reply thread shown inside it.
 - The period can't be changed from Matrix.
 
