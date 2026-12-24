@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -197,6 +198,84 @@ func TestWorkspaceDeleteGrantAtCreation(t *testing.T) {
 	}
 }
 
+func TestWorkspaceAdminPartialRoster(t *testing.T) {
+	ic, m, portal := workspaceLevelClient(t)
+	const ghost = "@g2:example.org"
+	portalIdentityMetadata(portal).DeleteGrants = map[id.UserID]int64{ghost: 2}
+	m.levels[portal.MXID].SetUserLevel(ghost, 50)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req sidecar.SpaceMembersRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		if req.Refresh != (req.Cursor == "") {
+			t.Errorf("refresh = %v for cursor %q", req.Refresh, req.Cursor)
+		}
+		page := sidecar.SpaceMembersPage{Members: []sidecar.SpaceMemberRecord{{UserID: 2, Role: stringPtr("member")}}}
+		if req.Cursor == "" {
+			page.NextCursor = "2"
+		} else {
+			page.Members = []sidecar.SpaceMemberRecord{{UserID: 4, Role: stringPtr("admin")}}
+		}
+		writeConnectorSidecarResult(t, w, "space_members", page)
+	}))
+	defer server.Close()
+	ic.Sidecar = sidecar.NewClient(server.URL)
+	ctx := t.Context()
+	members := ic.chatMemberListFromParticipants(ctx, &sidecar.ChatParticipantsPage{Participants: []sidecar.ChatParticipantRecord{{UserID: 4}}})
+	ic.applyWorkspaceDeleteRule(ctx, 5, 8, members)
+	pl := m.levels[portal.MXID]
+	members.PowerLevels.Apply("", pl)
+	if pl.GetUserLevel(ghost) != 50 || pl.GetUserLevel("@g4:example.org") != 50 {
+		t.Fatalf("partial roster levels = %v", pl.Users)
+	}
+}
+
+func TestWorkspaceDeleteGrantSaveFailure(t *testing.T) {
+	ctx := t.Context()
+	ic, m, portal := workspaceLevelClient(t)
+	db := ic.UserLogin.Bridge.DB
+	if _, err := db.Exec(ctx, "CREATE TRIGGER fail_save BEFORE UPDATE ON portal BEGIN SELECT RAISE(FAIL, 'save failed'); END"); err != nil {
+		t.Fatal(err)
+	}
+	pl := m.levels[portal.MXID]
+	refresh := func(admin bool) {
+		ic.workspaceAdmins = map[int64]map[int64]bool{5: {2: admin}}
+		members := ic.chatMemberListFromParticipants(ctx, &sidecar.ChatParticipantsPage{Participants: []sidecar.ChatParticipantRecord{{UserID: 2}}})
+		ic.applyWorkspaceDeleteRule(ctx, 5, 8, members)
+		members.PowerLevels.Apply("", pl)
+	}
+	refresh(true)
+	if pl.GetUserLevel("@g2:example.org") != 50 {
+		t.Fatal("missing grant")
+	}
+	if _, err := db.Exec(ctx, "DROP TRIGGER fail_save"); err != nil {
+		t.Fatal(err)
+	}
+	refresh(false)
+	if pl.GetUserLevel("@g2:example.org") != pl.UsersDefault {
+		t.Fatal("failed save prevented demotion")
+	}
+}
+
+func TestWorkspacePublicThreadCreation(t *testing.T) {
+	ic, _, _ := workspaceLevelClient(t)
+	ic.dialogs[9] = sidecar.DialogRecord{ChatID: 9, Kind: sidecar.ConversationChat, SpaceID: int64Ptr(5), StructureKnown: true}
+	ic.workspaceAdmins = map[int64]map[int64]bool{5: {42: true}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeConnectorSidecarResult(t, w, "chat_participants", sidecar.ChatParticipantsPage{})
+	}))
+	defer server.Close()
+	ic.Sidecar = sidecar.NewClient(server.URL)
+	info, err := ic.chatInfoForChat(t.Context(), 9, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Members != nil {
+		t.Fatal("empty member list suppresses the default user invite")
+	}
+}
+
 func TestWorkspaceDeleteResync(t *testing.T) {
 	ctx := t.Context()
 	ic, m, hidden := workspaceLevelClient(t)
@@ -207,7 +286,7 @@ func TestWorkspaceDeleteResync(t *testing.T) {
 		case "/rpc/chat/participants":
 			writeConnectorSidecarResult(t, w, "chat_participants", sidecar.ChatParticipantsPage{})
 		case "/rpc/spaces/members":
-			writeConnectorSidecarResult(t, w, "space_members", sidecar.SpaceMembersPage{Members: []sidecar.SpaceMemberRecord{{UserID: 2, Role: stringPtr("member")}}})
+			writeConnectorSidecarResult(t, w, "space_members", sidecar.SpaceMembersPage{Complete: true, Members: []sidecar.SpaceMemberRecord{{UserID: 2, Role: stringPtr("member")}}})
 		default:
 			t.Errorf("unexpected request %s", r.URL.Path)
 			http.NotFound(w, r)
@@ -237,12 +316,17 @@ func TestWorkspaceDeleteResync(t *testing.T) {
 		m.levels[p.MXID] = m.levels[hidden.MXID].Clone()
 		m.levels[p.MXID].SetUserLevel(ghost, 50)
 	}
+	threshold := 80
+	m.levels[hidden.MXID].RedactPtr = &threshold
 	change := &sidecar.EventEnvelope{Event: sidecar.ClientEvent{Type: "SpaceMemberChanged", SpaceMemberChanged: &sidecar.SpaceMemberChangedEvent{SpaceID: 5}}}
 	if err := ic.handleSidecarEvent(ctx, change); err != nil {
 		t.Fatal(err)
 	}
 	if err := ic.syncDialogDetails(ctx, reply); err != nil {
 		t.Fatal(err)
+	}
+	if got := m.levels[hidden.MXID].Redact(); got != 80 {
+		t.Errorf("hidden redact threshold = %d, want 80", got)
 	}
 	for room, pl := range m.levels {
 		if pl.GetUserLevel(ghost) != 5 {

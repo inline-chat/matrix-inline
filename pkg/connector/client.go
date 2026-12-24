@@ -3018,6 +3018,7 @@ func (ic *InlineClient) queueSpaceDialogResync(ctx context.Context, spaceID int6
 			if members.PowerLevels == nil {
 				continue
 			}
+			members.PowerLevels.Redact = nil
 			result := ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, &simplevent.ChatResync{
 				EventMeta: simplevent.EventMeta{
 					Type:      bridgev2.RemoteEventChatResync,
@@ -3222,6 +3223,14 @@ func (ic *InlineClient) chatInfoForChat(ctx context.Context, chatID int64, name 
 		// demoted. The empty list carries only power levels, not membership.
 		members := info.Members
 		if members == nil {
+			hasRoom, err := ic.hasMatrixRoom(ctx, chatID)
+			if err != nil {
+				return nil, err
+			}
+			if !hasRoom {
+				// Keep Members nil so bridgev2 invites the login at room creation.
+				return info, nil
+			}
 			members = &bridgev2.ChatMemberList{}
 		}
 		ic.applyWorkspaceDeleteRule(ctx, *dialog.SpaceID, chatID, members)

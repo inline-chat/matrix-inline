@@ -70,13 +70,9 @@ func (ic *InlineClient) applyWorkspaceDeleteRule(ctx context.Context, spaceID, c
 				delete(grants, mxid)
 			}
 		}
-		if !maps.Equal(meta.DeleteGrants, grants) {
-			previous := meta.DeleteGrants
-			meta.DeleteGrants = grants
-			if err := portal.Save(ctx); err != nil {
-				meta.DeleteGrants = previous
-				ic.loginLog().Warn().Err(err).Msg("Couldn't save workspace delete grants")
-			}
+		meta.DeleteGrants = grants
+		if err := portal.Save(ctx); err != nil {
+			ic.loginLog().Warn().Err(err).Msg("Couldn't save workspace delete grants")
 		}
 		return changed
 	}}
@@ -95,8 +91,9 @@ func (ic *InlineClient) workspaceAdminSet(ctx context.Context, spaceID int64) (m
 	admins := make(map[int64]bool)
 	limit := uint32(500)
 	cursor := ""
+	complete := false
 	for range 20 {
-		page, err := ic.Sidecar.SpaceMembers(ctx, sidecar.SpaceMembersRequest{SpaceID: spaceID, Limit: &limit, Cursor: cursor})
+		page, err := ic.Sidecar.SpaceMembers(ctx, sidecar.SpaceMembersRequest{SpaceID: spaceID, Limit: &limit, Cursor: cursor, Refresh: cursor == ""})
 		if err != nil {
 			return nil, err
 		}
@@ -111,10 +108,15 @@ func (ic *InlineClient) workspaceAdminSet(ctx context.Context, spaceID int64) (m
 				admins[member.UserID] = true
 			}
 		}
-		if page.Complete || page.NextCursor == "" {
+		complete = page.Complete
+		if complete || page.NextCursor == "" {
 			break
 		}
 		cursor = page.NextCursor
+	}
+	if !complete {
+		// A partial roster can grant delete rights but cannot confirm a demotion.
+		maps.DeleteFunc(admins, func(_ int64, admin bool) bool { return !admin })
 	}
 	ic.workspaceAdminsMu.Lock()
 	if ic.workspaceAdmins == nil {
