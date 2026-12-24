@@ -84,7 +84,7 @@ func TestPressButtonRPC(t *testing.T) {
 		if err != nil || r.Method != "POST" || r.URL.Path != "/rpc/message/press" || string(body) != `{"chat_id":7,"message_id":11,"label":"Approve"}` {
 			t.Errorf("unexpected press %s %s %s: %v", r.Method, r.URL.Path, body, err)
 		}
-		writeJSON(t, w, Response{ProtocolVersion: ProtocolVersion, Outcome: ResponseOutcome{Status: "ok", Data: json.RawMessage(`{"type":"press_button","data":{"requires_confirmation":true}}`)}})
+		writeRPCResult(t, w, "press_button", PressButtonResult{RequiresConfirmation: true})
 	}))
 	defer server.Close()
 	got, err := NewClient(server.URL).PressButton(t.Context(), PressButtonRequest{ChatID: 7, MessageID: 11, Label: "Approve"})

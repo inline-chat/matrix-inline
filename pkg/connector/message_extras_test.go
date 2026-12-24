@@ -89,7 +89,7 @@ func TestBotButtonsAreListed(t *testing.T) {
 		content := &event.MessageEventContent{MsgType: kind, URL: "mxc://test/file", Body: "file.bin", FileName: "file.bin"}
 		converted := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: content}}}
 		appendInlineActionsNotice(converted, []sidecar.MessageActionRecord{{Kind: "callback", Label: "Yes, proceed"}, {Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")}})
-		if content.Body != "Buttons:\nYes, proceed\nDocs (https://example.org/)"+hint || !strings.HasPrefix(content.FormattedBody, `<em>Buttons:<br>Yes, proceed<br><a href="https://example.org/">Docs</a>`) {
+		if content.Body != "file.bin\n\nButtons:\nYes, proceed\nDocs (https://example.org/)"+hint || !strings.HasPrefix(content.FormattedBody, `file.bin<br><br><em>Buttons:<br>Yes, proceed<br><a href="https://example.org/">Docs</a>`) {
 			t.Errorf("%s: %+v", kind, content)
 		}
 	}

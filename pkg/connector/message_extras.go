@@ -144,11 +144,7 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, actions []s
 		return
 	}
 	switch content.MsgType {
-	case event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile:
-		if content.Body == content.FileName {
-			content.Body, content.FormattedBody = "", ""
-		}
-	case event.MsgText, event.MsgNotice:
+	case event.MsgText, event.MsgNotice, event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile:
 	default:
 		return
 	}
@@ -165,14 +161,8 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, actions []s
 		content.FormattedBody = strings.ReplaceAll(html.EscapeString(content.Body), "\n", "<br>")
 	}
 	if content.Format == event.FormatHTML {
-		if content.FormattedBody != "" {
-			content.FormattedBody += "<br><br>"
-		}
 		notice := prefix + strings.Join(rich, sep) + html.EscapeString(suffix)
-		content.FormattedBody += "<em>" + strings.ReplaceAll(notice, "\n", "<br>") + "</em>"
+		content.FormattedBody += "<br><br><em>" + strings.ReplaceAll(notice, "\n", "<br>") + "</em>"
 	}
-	if content.Body != "" {
-		content.Body += "\n\n"
-	}
-	content.Body += prefix + strings.Join(plain, sep) + suffix
+	content.Body += "\n\n" + prefix + strings.Join(plain, sep) + suffix
 }
