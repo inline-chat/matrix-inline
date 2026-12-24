@@ -48,10 +48,11 @@ Inline still enforces the rule.
 
 When an admin becomes an ordinary member in Inline, the bridge puts them back to
 the room's default power level, in reply threads with their own room too. They
-can still delete their own messages. The bridge only takes back a level it has
-on record, and only if it is still 50. It starts keeping that record at the
-first member sync after the upgrade, so a room admin has to lower anyone demoted
-before then by hand.
+can still delete their own messages. Only a level of exactly 50 is taken back,
+even if it was set by hand while they were an Inline admin. To give a demoted
+user 50 again, wait for the room's next member sync after they were lowered, or
+the bridge may lower them again. Anyone demoted before the first member sync
+after the upgrade has to be lowered by a room admin.
 
 Existing rooms previously classified as group DMs require an explicit repair:
 
