@@ -194,13 +194,11 @@ opens only while the bridge runs, its message exists with the same file, and the
 account that bridged it can read it. Copies already cached by a homeserver or
 client can outlast that.
 
-To go back to uploading, keep `enabled: true` and add `serve_only: true`. Setting
-`enabled: false` breaks the existing links.
+To go back to uploading without breaking old links, keep `enabled: true` and add
+`serve_only: true`.
 
-In an encrypted room the message is encrypted but the file isn't, so your
-homeserver can read it and anyone with the link can download it.
-`encrypted: true` encrypts the file too, in a format (FLOE) most clients can't
-open.
+Files in encrypted rooms aren't encrypted unless `encrypted: true` is set, which
+uses a format (FLOE) most clients can't open.
 
 ## Delivery and read state
 

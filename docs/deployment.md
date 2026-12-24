@@ -211,12 +211,8 @@ fetch the files from it over federation, so it needs HTTPS: have a reverse proxy
 forward only `/_matrix/federation/`, `/_matrix/key/` and
 `/.well-known/matrix/server` to the bridge's port 29343. If another host serves
 the domain, have its `/.well-known/matrix/server` name an HTTPS address that
-forwards those paths. A bridge connected by websocket, as with Beeper, doesn't
-open that port, so these steps are for self-hosted Matrix.
-
-The bridge writes a signing key to `server_key` on first start. Keep that key and
-`server_name` unchanged, or old links stop working. See
-[bridge semantics](bridge-semantics.md#direct-media) for the limits.
+forwards those paths. See [bridge semantics](bridge-semantics.md#direct-media)
+for the limits.
 
 ## Native Build
 
