@@ -93,6 +93,7 @@ type InlineClient struct {
 	users                  map[int64]sidecar.UserRecord
 	dialogs                map[int64]sidecar.DialogRecord
 	details                map[int64]struct{}
+	pins                   map[int64][]int64
 	history                map[int64]int64
 	historyLoaded          map[int64]struct{}
 	storeNamespace         string
@@ -1448,7 +1449,11 @@ func (ic *InlineClient) syncDialogs(ctx context.Context, refreshLive bool) error
 			if _, err := ic.loadHistoryCheckpoint(ctx, dialog.ChatID); err != nil {
 				ic.UserLogin.Bridge.Log.Warn().Err(err).Int64("chat_id", dialog.ChatID).Msg("Failed to load Inline history checkpoint from bridge database")
 			}
-			if (!isDMDialog(dialog) && ic.needsDialogDetailsSync(dialog.ChatID)) || ic.needsHistoryDelivery(dialog) {
+			pins, known := ic.cachedPins(dialog.ChatID)
+			if err := ic.showPins(ctx, dialog.ChatID, pins); err != nil {
+				ic.UserLogin.Bridge.Log.Warn().Err(err).Int64("chat_id", dialog.ChatID).Msg("Failed to project Inline pins")
+			}
+			if !known || (!isDMDialog(dialog) && ic.needsDialogDetailsSync(dialog.ChatID)) || ic.needsHistoryDelivery(dialog) {
 				deferredWork = append(deferredWork, dialog)
 			}
 		}
@@ -1492,6 +1497,28 @@ func (ic *InlineClient) syncDialogs(ctx context.Context, refreshLive bool) error
 }
 
 func (ic *InlineClient) syncDeferredDialogWork(ctx context.Context, dialogs []sidecar.DialogRecord, remainingRPCs int) error {
+	reservedRPCs := remainingRPCs / 2
+	for _, dialog := range dialogs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if remainingRPCs <= reservedRPCs {
+			break
+		}
+		if _, known := ic.cachedPins(dialog.ChatID); known {
+			continue
+		}
+		if err := ic.fetchPins(ctx, dialog.ChatID); err != nil {
+			if isRateLimitedError(err) {
+				return err
+			}
+			ic.UserLogin.Bridge.Log.Warn().Err(err).Int64("chat_id", dialog.ChatID).Msg("Failed to sync Inline pins")
+		}
+		remainingRPCs--
+		if err := sleepWithContext(ctx, startupRPCThrottle); err != nil {
+			return err
+		}
+	}
 	for _, dialog := range ic.prioritizedHistoryDialogs(dialogs) {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -2337,6 +2364,7 @@ func (ic *InlineClient) reconcileSidecarState(ctx context.Context) error {
 }
 
 func (ic *InlineClient) reconcileDialogState(ctx context.Context, dialog sidecar.DialogRecord) error {
+	ic.forgetPins(dialog.ChatID)
 	ic.rememberDialog(dialog)
 	place, project, err := ic.projectDialog(ctx, dialog)
 	if err != nil {
@@ -2669,6 +2697,7 @@ func (ic *InlineClient) handleSidecarEvent(ctx context.Context, envelope *sideca
 		if envelope.Event.ChatUpserted == nil {
 			return errors.New("malformed ChatUpserted sidecar event")
 		}
+		ic.forgetPins(envelope.Event.ChatUpserted.ChatID)
 		if skip, err := ic.skipHiddenChatEvent(ctx, envelope.Event.ChatUpserted.ChatID, true, envelope.Event.Type); err != nil {
 			return err
 		} else if skip {

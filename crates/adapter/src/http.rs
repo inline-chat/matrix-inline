@@ -32,6 +32,7 @@ use inline_client::{
     ReplyThreadAnchorRequest, SearchUsersRequest, SendTextRequest, SpaceMembersRequest,
     TypingRequest, UploadRequest, UsersRequest,
 };
+use inline_protocol::proto;
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpListener,
@@ -427,6 +428,7 @@ pub fn sidecar_router_with_state(state: AdapterHttpState) -> Router {
         .route("/rpc/users", post(rpc_users))
         .route("/rpc/users/search", post(rpc_search_users))
         .route("/rpc/spaces/members", post(rpc_space_members))
+        .route("/rpc/chat/pins", post(rpc_chat_pins))
         .route("/rpc/state/chat", post(rpc_chat_state))
         .route("/rpc/state/chat/history", post(rpc_cached_history))
         .route("/rpc/history", post(rpc_history))
@@ -709,6 +711,14 @@ async fn rpc_chat_state(
     Json(request): Json<ChatStateRequest>,
 ) -> Response {
     dispatch_command(state, client, SidecarCommand::ChatState(request)).await
+}
+
+async fn rpc_chat_pins(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<ChatStateRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::ChatPins(request)).await
 }
 
 async fn rpc_history(
@@ -1071,6 +1081,33 @@ async fn handle_command(
             .space_members(request)
             .await
             .map(SidecarResult::SpaceMembers),
+        SidecarCommand::ChatPins(request) => {
+            let input = proto::GetChatInput {
+                peer_id: Some(proto::InputPeer {
+                    r#type: Some(proto::input_peer::Type::Chat(proto::InputPeerChat {
+                        chat_id: request.chat_id.get(),
+                    })),
+                }),
+                include_recent_messages: false,
+            };
+            match client
+                .invoke_rpc(
+                    proto::Method::GetChat,
+                    proto::rpc_call::Input::GetChat(input),
+                )
+                .await?
+            {
+                proto::rpc_result::Result::GetChat(chat) => {
+                    Ok(SidecarResult::ChatPins(chat.pinned_message_ids))
+                }
+                _ => Err(ClientRequestError::Backend(
+                    inline_client::BackendError::new(
+                        ClientErrorCategory::ProtocolMismatch,
+                        "unexpected GetChat result",
+                    ),
+                )),
+            }
+        }
         SidecarCommand::ChatState(request) => client
             .chat_state(request.chat_id)
             .await
@@ -2330,6 +2367,49 @@ mod tests {
         assert!(
             matches!(response.outcome, SidecarOutcome::Error(error) if error.category == ClientErrorCategory::InvalidInput)
         );
+    }
+
+    #[tokio::test]
+    async fn chat_pins_preserves_order_and_rejects_wrong_result() {
+        let backend = InMemoryBackend::new();
+        backend.handle_rpc(|method, input| {
+            Box::pin(async move {
+                assert_eq!(method, proto::Method::GetChat);
+                let proto::rpc_call::Input::GetChat(input) = input else {
+                    panic!("expected GetChat")
+                };
+                assert!(!input.include_recent_messages);
+                let Some(proto::input_peer::Type::Chat(peer)) = input.peer_id.unwrap().r#type
+                else {
+                    panic!("expected chat peer")
+                };
+                match peer.chat_id {
+                    7 => Ok(proto::rpc_result::Result::GetChat(proto::GetChatResult {
+                        pinned_message_ids: vec![12, 11],
+                        ..Default::default()
+                    })),
+                    8 => Ok(proto::rpc_result::Result::SendMessage(Default::default())),
+                    _ => panic!("unexpected chat"),
+                }
+            })
+        });
+        let client = InlineClient::builder().backend(backend).build().spawn();
+        client
+            .connect(ConnectRequest::new(AuthCredential::AccessToken {
+                token: AuthToken::try_new("token").unwrap(),
+            }))
+            .await
+            .unwrap();
+        let pins = |id| {
+            handle_command(
+                &client,
+                SidecarCommand::ChatPins(ChatStateRequest {
+                    chat_id: InlineId::new(id),
+                }),
+            )
+        };
+        assert!(matches!(pins(7).await.unwrap(), SidecarResult::ChatPins(ids) if ids == [12, 11]));
+        assert!(matches!(pins(8).await, Err(ClientRequestError::Backend(_))));
     }
 
     #[tokio::test]

@@ -180,6 +180,14 @@ func (c *Client) SpaceMembers(ctx context.Context, request SpaceMembersRequest) 
 	return &result, nil
 }
 
+func (c *Client) ChatPins(ctx context.Context, request ChatStateRequest) ([]int64, error) {
+	var result []int64
+	if err := c.doRPC(ctx, http.MethodPost, "/rpc/chat/pins", request, "chat_pins", &result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 func (c *Client) ChatState(ctx context.Context, request ChatStateRequest) (*ChatStateSnapshot, error) {
 	var snapshot ChatStateSnapshot
 	if err := c.doRPC(ctx, http.MethodPost, "/rpc/state/chat", request, "chat_state", &snapshot); err != nil {
