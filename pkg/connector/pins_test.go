@@ -3,6 +3,8 @@ package connector
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"testing"
@@ -20,24 +22,33 @@ func (*threadMatrix) GetPowerLevels(context.Context, id.RoomID) (*event.PowerLev
 	return nil, errors.New("no member sync in thread bridge")
 }
 
-func (i *threadIntent) SendState(_ context.Context, room id.RoomID, kind event.Type, key string, content *event.Content, _ time.Time) (*mautrix.RespSendEvent, error) {
+func (i *threadIntent) SendState(ctx context.Context, room id.RoomID, kind event.Type, key string, content *event.Content, ts time.Time) (*mautrix.RespSendEvent, error) {
+	if _, pins := content.Parsed.(*event.PinnedEventsEventContent); pins && (kind != event.StatePinnedEvents || room != "!room:example.org" || key != "" || content.Raw["com.beeper.exclude_from_timeline"] != true) {
+		i.t.Errorf("unexpected pin state: room=%q type=%v key=%q raw=%v", room, kind, key, content.Raw)
+	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if kind == event.StatePinnedEvents && room == "!room:example.org" && key == "" && content.Raw["com.beeper.exclude_from_timeline"] == true {
-		i.pins = append(i.pins, content.Parsed.(*event.PinnedEventsEventContent).Pinned)
-	}
-	return &mautrix.RespSendEvent{EventID: "$state"}, nil
+	return i.state.SendState(ctx, room, kind, key, content, ts)
 }
 
 func (b *threadBridge) wantPins(want ...[]id.EventID) {
 	b.t.Helper()
-	out := &b.matrix.out
-	out.mu.Lock()
-	defer out.mu.Unlock()
-	if !reflect.DeepEqual(out.pins, want) {
-		b.t.Fatalf("pin writes = %#v, want %#v", out.pins, want)
+	got := b.matrix.out.takePins()
+	if !reflect.DeepEqual(got, want) {
+		b.t.Fatalf("pin writes = %#v, want %#v", got, want)
 	}
-	out.pins = nil
+}
+
+func (i *threadIntent) takePins() (pins [][]id.EventID) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	for _, state := range i.state.states {
+		if state.typ == event.StatePinnedEvents {
+			pins = append(pins, state.content.Parsed.(*event.PinnedEventsEventContent).Pinned)
+		}
+	}
+	i.state.states = nil
+	return pins
 }
 
 func (b *threadBridge) wantNoPinFetch() {
@@ -175,4 +186,32 @@ func TestChatPinsBeforeFailingHistory(t *testing.T) {
 		t.Fatalf("expected pins then history across two passes, got %v", calls)
 	}
 	b.wantPins([]id.EventID{"$root"})
+}
+
+func TestChatPinsChangeDuringFetch(t *testing.T) {
+	b := newThreadBridge(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Inline unpinned the message after taking the snapshot.
+		b.forgetPins(7)
+		writeConnectorSidecarResult(t, w, "chat_pins", []int64{11})
+	}))
+	defer server.Close()
+	b.Sidecar = sidecar.NewClient(server.URL)
+	mustNoError(t)(b.fetchPins(t.Context(), 7))
+	b.wantPins()
+	if ids, known := b.cachedPins(7); known {
+		t.Fatalf("cached invalidated pins %v", ids)
+	}
+}
+
+func TestChatPinsLeaveHistoryBudget(t *testing.T) {
+	b := newThreadBridge(t)
+	b.inline.pinError = "Internal"
+	dialog := b.inline.dialogs[7]
+	dialog.LastMessageID = int64Ptr(12)
+	dialogs := []sidecar.DialogRecord{dialog, {ChatID: 8}}
+	mustNoError(t)(b.syncDeferredDialogWork(t.Context(), dialogs, 2))
+	if calls := b.inline.takeCalls(); !slices.Equal(calls, []string{"/rpc/chat/pins", "/rpc/history"}) {
+		t.Fatalf("expected pins then history, got %v", calls)
+	}
 }

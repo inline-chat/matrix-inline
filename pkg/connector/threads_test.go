@@ -44,10 +44,11 @@ type sentEvent struct {
 
 type threadIntent struct {
 	redactingIntent
-	mu   sync.Mutex
-	next int
-	sent []sentEvent
-	pins [][]id.EventID
+	mu    sync.Mutex
+	next  int
+	sent  []sentEvent
+	t     *testing.T
+	state identityMatrixAPI
 }
 
 func (i *threadIntent) SendMessage(_ context.Context, room id.RoomID, kind event.Type, content *event.Content, _ *bridgev2.MatrixSendExtra) (*mautrix.RespSendEvent, error) {
@@ -205,7 +206,7 @@ type threadBridge struct {
 func newThreadBridge(t *testing.T) *threadBridge {
 	t.Helper()
 	db := testBridgeDatabase(t)
-	matrix := &threadMatrix{}
+	matrix := &threadMatrix{out: threadIntent{t: t}}
 	br := bridgev2.NewBridge(db.BridgeID, db.Database, zerolog.Nop(), &bridgeconfig.BridgeConfig{SplitPortals: true}, matrix, &deliveryTestNetwork{NetworkConnector: &InlineConnector{}}, func(*bridgev2.Bridge) bridgev2.CommandProcessor { return nil })
 	br.BackgroundCtx = t.Context()
 	inline := &fakeInline{

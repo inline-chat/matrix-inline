@@ -24,20 +24,35 @@ func (ic *InlineClient) cachedPins(chatID int64) ([]int64, bool) {
 	return pins, known
 }
 
-func (ic *InlineClient) fetchPins(ctx context.Context, chatID int64) error {
-	ids, err := ic.Sidecar.ChatPins(ctx, sidecar.ChatStateRequest{ChatID: chatID})
-	if isFinalInlineError(err) {
-		ic.UserLogin.Bridge.Log.Warn().Err(err).Int64("chat_id", chatID).Msg("Inline refused to list pinned messages")
-	} else if err != nil {
-		return err
-	}
+// A nil entry means refused or still being fetched. Only a pending fetch
+// can publish a list: forgetPins removes the entry when the chat changes.
+func (ic *InlineClient) cachePins(chatID int64, ids []int64) bool {
 	ic.mu.Lock()
+	defer ic.mu.Unlock()
 	if ic.pins == nil {
 		ic.pins = make(map[int64][]int64)
 	}
-	// Nil means refused, while an empty list means Inline has no pins.
+	if _, pending := ic.pins[chatID]; ids != nil && !pending {
+		return false
+	}
 	ic.pins[chatID] = ids
-	ic.mu.Unlock()
+	return true
+}
+
+func (ic *InlineClient) fetchPins(ctx context.Context, chatID int64) error {
+	ic.cachePins(chatID, nil)
+	ids, err := ic.Sidecar.ChatPins(ctx, sidecar.ChatStateRequest{ChatID: chatID})
+	if isFinalInlineError(err) {
+		ic.UserLogin.Bridge.Log.Warn().Err(err).Int64("chat_id", chatID).Msg("Inline refused to list pinned messages")
+		return nil
+	}
+	if err != nil {
+		ic.forgetPins(chatID)
+		return err
+	}
+	if !ic.cachePins(chatID, ids) {
+		return nil
+	}
 	return ic.showPins(ctx, chatID, ids)
 }
 

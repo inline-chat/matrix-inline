@@ -1497,12 +1497,13 @@ func (ic *InlineClient) syncDialogs(ctx context.Context, refreshLive bool) error
 }
 
 func (ic *InlineClient) syncDeferredDialogWork(ctx context.Context, dialogs []sidecar.DialogRecord, remainingRPCs int) error {
+	reservedRPCs := remainingRPCs / 2
 	for _, dialog := range dialogs {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if remainingRPCs <= 0 {
-			return nil
+		if remainingRPCs <= reservedRPCs {
+			break
 		}
 		if _, known := ic.cachedPins(dialog.ChatID); known {
 			continue
@@ -1518,7 +1519,6 @@ func (ic *InlineClient) syncDeferredDialogWork(ctx context.Context, dialogs []si
 			return err
 		}
 	}
-
 	for _, dialog := range ic.prioritizedHistoryDialogs(dialogs) {
 		if err := ctx.Err(); err != nil {
 			return err
