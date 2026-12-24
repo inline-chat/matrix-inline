@@ -567,3 +567,16 @@ func (err *HTTPError) Error() string {
 	}
 	return fmt.Sprintf("Inline sidecar %s %s returned HTTP %d: %s", err.Method, err.Path, err.StatusCode, err.Body)
 }
+
+// MessageAcks includes cleared states so a later set can use the current revision.
+func (c *Client) MessageAcks(ctx context.Context, request MessageAcksRequest) (*MessageAcksResult, error) {
+	var result MessageAcksResult
+	if err := c.doRPC(ctx, http.MethodPost, "/rpc/message/acks", request, "message_acks", &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+func (c *Client) AcknowledgeMessage(ctx context.Context, request AcknowledgeMessageRequest) error {
+	return c.doRPC(ctx, http.MethodPost, "/rpc/message/acknowledge", request, "empty", nil)
+}

@@ -3,8 +3,8 @@
 ## Upgrading
 
 Upgrade the Go bridge and Rust adapter together: this source uses adapter
-protocol **5**. Bare `/rpc/*` requests require the
-`X-Inline-Protocol-Version: 7` header; `/rpc` validates its versioned envelope.
+protocol **8**. Bare `/rpc/*` requests require the
+`X-Inline-Protocol-Version: 8` header; `/rpc` validates its versioned envelope.
 `/health` and `/status` remain usable for diagnostics. Build the native client revision pinned in the CI workflows.
 Back up both databases before upgrading. Native client structure and directory
 state use additive SQLite changes; preserve the backup if rolling back binaries.
@@ -88,6 +88,26 @@ and reading a thread the account never opened changes nothing in Inline.
 
 Inline doesn't tell Matrix clients which threads the account follows. Each
 client decides which threads notify.
+
+## Message acks
+
+In a bridged Matrix room, choose **Reply** on the message and send
+`!inline inline-ack`. The bridge deletes the command and replies to the selected
+message in the same chat or thread, or in the main timeline if the thread's first
+message is no longer in Matrix.
+Everyone there can see who acked the message by name and whether you did.
+A reply to a thread message targets that message in its own Inline chat.
+If you type the command in a thread without choosing **Reply**, your app may
+supply another message in the thread as a fallback reply target. The bridge
+uses that target.
+
+If your app can copy message links, send `inline-ack <message link>` in your
+bridge management room. Everyone in that room can see the answer too.
+Both forms read current acks from Inline. Append `set` or `clear` to change
+your own ack on just that message.
+
+Acks are separate from reads, reactions and delivery status. To move yours to
+another message, clear it on the first and set it on the second.
 
 ## People and chat creation
 
@@ -208,15 +228,16 @@ per type. Malformed events still stall the stream.
 
 Source read intents are stored durably per login and account namespace. With the
 supported double-puppet transport, the bridge sends private read/fully-read
-markers only for a verified prefix of the Matrix timeline. An unread or unmapped
-event is a barrier, including unknown message types. Inspection is limited to
+markers only for a verified prefix of the Matrix timeline. An unread message or an
+unknown message type normally stops the marker. Inspection is limited to
 20 pages of 500 events and a five-second deadline; unproven work remains pending
 and retries during dialog scans. Large or partially mapped timelines can delay
 read projection.
 
-Verified plaintext edits by the original sender can be traversed. Encrypted or
-unverifiable edits, and redacted events whose durable mapping has been removed,
-remain barriers.
+In both directions, read sync skips unmapped events that are redacted or
+sent by the bridge bot, even in encrypted rooms. Other unmapped messages
+stop read sync unless they are verified plaintext edits by the original
+sender. Encrypted or unverifiable edits still stop it.
 
 In the other direction, an explicit public Matrix receipt needs a real mapped
 event, completed source history coverage through that message, and verified

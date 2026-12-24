@@ -19,6 +19,7 @@ const (
 	actionEdit   inlineAction = "edit"
 	actionDelete inlineAction = "delete"
 	actionReact  inlineAction = "react"
+	actionAck    inlineAction = "ack"
 	actionChat   inlineAction = "change chat"
 )
 
@@ -52,11 +53,15 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 			actionEdit:   "Inline doesn't accept this edit.",
 			actionDelete: "Inline can't delete this message.",
 			actionReact:  "Inline doesn't accept this reaction.",
+			actionAck:    "Inline can't ack this message, or it isn't available to you.",
 			actionChat:   "Inline doesn't accept this change.",
 		}[action])
 	case "NotFound":
 		if action == actionSend || action == actionChat {
 			return final(event.MessageStatusGenericError, "This chat is no longer available in Inline.")
+		}
+		if action == actionAck {
+			return final(event.MessageStatusGenericError, "That message isn't available to you in Inline.")
 		}
 		return final(event.MessageStatusGenericError, "That message no longer exists in Inline.")
 	case "Conflict":
@@ -72,7 +77,11 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 		}
 		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(true).WithErrorReason(event.MessageStatusNetworkError).WithMessage(message)
 	case "CommitOutcomeUnknown":
-		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(false).WithErrorReason(event.MessageStatusNetworkError).WithMessage(unconfirmedSendMessage)
+		message := unconfirmedSendMessage
+		if action == actionAck {
+			message = "Inline didn't confirm this. Run the command without set or clear to check."
+		}
+		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(false).WithErrorReason(event.MessageStatusNetworkError).WithMessage(message)
 	default:
 		// Network, timeout, internal and transport failures.
 		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(false).WithErrorReason(event.MessageStatusNetworkError).WithMessage("Couldn't reach Inline. Try again.")

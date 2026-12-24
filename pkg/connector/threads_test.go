@@ -49,6 +49,10 @@ type threadIntent struct {
 	sent []sentEvent
 }
 
+func (i *threadIntent) GetEvent(context.Context, id.RoomID, id.EventID) (*event.Event, error) {
+	return nil, errors.New("cannot decrypt event again after ratcheting keys")
+}
+
 func (i *threadIntent) SendMessage(_ context.Context, room id.RoomID, kind event.Type, content *event.Content, _ *bridgev2.MatrixSendExtra) (*mautrix.RespSendEvent, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -80,6 +84,12 @@ type fakeInline struct {
 	messages map[int64][]sidecar.MessageRecord
 	anchors  map[int64]sidecar.ReplyThreadAnchor
 	deleted  map[int64]bool
+
+	acks      map[sidecar.MessageAcksRequest]sidecar.MessageAcksResult
+	ackWrites []sidecar.AcknowledgeMessageRequest
+	staleAck  bool
+	ackError  string
+
 	// sendState answers sends. Completed sends get the next message ID.
 	sendState sidecar.TransactionState
 	calls     []string
@@ -98,6 +108,38 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	switch r.URL.Path {
+	case "/rpc/message/acks":
+		var target sidecar.MessageAcksRequest
+		decode(&target)
+		if f.ackError != "" {
+			writeConnectorSidecarError(f.t, w, f.ackError, "private details")
+			return
+		}
+		writeConnectorSidecarResult(f.t, w, "message_acks", f.acks[target])
+	case "/rpc/message/acknowledge":
+		var request sidecar.AcknowledgeMessageRequest
+		decode(&request)
+		f.ackWrites = append(f.ackWrites, request)
+		snapshot := f.acks[request.MessageAcksRequest]
+		index := -1
+		for i, ack := range snapshot.Acks {
+			if ack.UserID == 42 {
+				index = i
+			}
+		}
+		if index < 0 {
+			index = len(snapshot.Acks)
+			snapshot.Acks = append(snapshot.Acks, sidecar.MessageAck{UserID: 42})
+		}
+		own := &snapshot.Acks[index]
+		if f.staleAck || own.Revision != request.ExpectedRevision {
+			writeConnectorSidecarError(f.t, w, "Conflict", "ack not confirmed")
+			return
+		}
+		own.Revision++
+		own.Cleared = request.Clear
+		f.acks[request.MessageAcksRequest] = snapshot
+		writeConnectorSidecarResult(f.t, w, "empty", nil)
 	case "/rpc/state/chat":
 		var request sidecar.ChatStateRequest
 		decode(&request)

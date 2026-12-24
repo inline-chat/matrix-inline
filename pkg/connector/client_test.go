@@ -1371,6 +1371,9 @@ func TestInlineMutationErrorsAreClassifiedWithFixedMessages(t *testing.T) {
 		"rate limited":   {actionSend, &sidecar.Error{Category: "RateLimited", Message: "raw", RetryAfterSeconds: &retryAfter}, event.MessageStatusRetriable, event.MessageStatusNetworkError, true, "Inline is limiting requests. Try again in 7 seconds."},
 		"timeout":        {actionSend, &sidecar.Error{Category: "Timeout", Message: "raw"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Couldn't reach Inline. Try again."},
 		"transport":      {actionDelete, errors.New("connection reset"), event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Couldn't reach Inline. Try again."},
+		"invalid ack":    {actionAck, &sidecar.Error{Category: "InvalidInput"}, event.MessageStatusFail, event.MessageStatusUnsupported, true, "Inline can't ack this message, or it isn't available to you."},
+		"old server ack": {actionAck, &sidecar.Error{Category: "Unsupported"}, event.MessageStatusFail, event.MessageStatusUnsupported, true, "Inline can't ack this message, or it isn't available to you."},
+		"unknown ack":    {actionAck, &sidecar.Error{Category: "CommitOutcomeUnknown"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Inline didn't confirm this. Run the command without set or clear to check."},
 		"maybe received": {actionSend, &sidecar.Error{Category: "CommitOutcomeUnknown", Message: "raw"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, unconfirmedSendMessage},
 	} {
 		t.Run(name, func(t *testing.T) {
