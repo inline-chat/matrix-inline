@@ -62,10 +62,9 @@ a fixture realtime inbound message into the bridge. The restart check also stops
 and restarts bridge-side processes to verify missed-message catch-up and realtime
 delivery after an existing login reconnects.
 
-The thread check covers reply threads: replies both ways, quotes, an old reply
-that appears without a new one, read receipts, deletions, and replies missed
-while the bridge is down. It also confirms that Synapse lists the threads and
-that none of them got a room.
+The thread check covers reply threads: replies both ways, quotes, read receipts,
+deletions, and replies missed while the bridge is down. It also confirms
+that Synapse lists the group thread and that no thread got a room.
 
 Fixture data is stored under `data/e2e-fixture/` by default.
 

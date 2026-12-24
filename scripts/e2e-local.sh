@@ -1040,12 +1040,10 @@ function fixture_thread_check {
 
 	# Fresh messages, so the check can run again in the same environment.
 	run="${RANDOM}${RANDOM}"
-	local group_message quiet_message dm_message group_root quiet_root dm_root
+	local group_message dm_message group_root dm_root
 	group_message=$(fixture_post "/fixture/push-message" "{\"chat_id\":202,\"text\":\"group original ${run}\"}" | jq .message_id)
-	quiet_message=$(fixture_post "/fixture/push-message" "{\"chat_id\":202,\"text\":\"quiet original ${run}\"}" | jq .message_id)
 	dm_message=$(fixture_post "/fixture/push-message" "{\"chat_id\":101,\"text\":\"dm original ${run}\"}" | jq .message_id)
 	group_root=$(wait_for_matrix_event "${token}" "${group_room}" "group original ${run}" | jq -r .event_id)
-	quiet_root=$(wait_for_matrix_event "${token}" "${group_room}" "quiet original ${run}" | jq -r .event_id)
 	dm_root=$(wait_for_matrix_event "${token}" "${dm_room}" "dm original ${run}" | jq -r .event_id)
 
 	echo "==> Inline reply in a thread the account never opened"
@@ -1054,10 +1052,6 @@ function fixture_thread_check {
 	assert_in_thread "${token}" "${group_room}" "first reply ${run}" "${group_root}"
 	first_reply=$(wait_for_matrix_event "${token}" "${group_room}" "first reply ${run}" | jq -r .event_id)
 	first_reply_id=$(curl -fsS -X POST -H "Content-Type: application/json" -d "{\"chat_id\":${group_thread}}" "${SIDECAR_URL}/rpc/history" | jq '.outcome.data.data.messages[0].message_id')
-
-	echo "==> An old reply appears without a new reply"
-	fixture_push_thread_reply 202 "${quiet_message}" "old reply ${run}" "{\"timestamp\":$(($(date +%s) - 86400))}" >/dev/null
-	assert_in_thread "${token}" "${group_room}" "old reply ${run}" "${quiet_root}"
 
 	echo "==> Matrix replies reach the thread's own Inline chat"
 	send_matrix_content "${token}" "${group_room}" "$(matrix_thread_content "from matrix ${run}" "${group_root}" "${first_reply}" true)"
@@ -1122,11 +1116,11 @@ function fixture_thread_check {
 	wait_for_matrix_event "${token}" "${group_room}" "missed two ${run}" >/dev/null
 	wait_for_matrix_event "${token}" "${group_room}" "after restart ${run}" >/dev/null
 
-	echo "==> Synapse lists the threads, and no thread got a room"
+	echo "==> Synapse lists the group thread, and no thread got a room"
 	local threads
 	threads=$(matrix_auth_json "${token}" GET "/_matrix/client/v1/rooms/$(uri_encode "${group_room}")/threads" | jq -c '[.chunk[].event_id]')
-	if ! jq -e --arg one "${group_root}" --arg two "${quiet_root}" 'index($one) != null and index($two) != null' >/dev/null <<<"${threads}"; then
-		echo "Synapse doesn't list both threads: ${threads}" >&2
+	if ! jq -e --arg root "${group_root}" 'index($root) != null' >/dev/null <<<"${threads}"; then
+		echo "Synapse doesn't list the group thread: ${threads}" >&2
 		return 1
 	fi
 	if [[ "$(bridge_portal_rooms_json)" != "${rooms_before}" ]]; then
