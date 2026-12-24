@@ -44,8 +44,14 @@ In a workspace chat, only workspace admins and owners can delete other people's
 messages, so only they get the Matrix power level to redact others. Roles are
 read from Inline when the room's members are synced and again after a workspace
 member changes. If they can't be read, the room keeps its power levels and
-Inline still enforces the rule. Someone demoted in Inline keeps the Matrix level
-until a member change refreshes the room.
+Inline still enforces the rule.
+
+When an admin becomes an ordinary member in Inline, the bridge puts them back to
+the room's default power level, in reply threads with their own room too. They
+can still delete their own messages. The bridge only takes back a level it has
+on record, and only if it is still 50. It starts keeping that record at the
+first member sync after the upgrade, so a room admin has to lower anyone demoted
+before then by hand.
 
 Existing rooms previously classified as group DMs require an explicit repair:
 

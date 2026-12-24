@@ -3004,6 +3004,31 @@ func (ic *InlineClient) queueSpaceDialogResync(ctx context.Context, spaceID int6
 	ic.mu.RUnlock()
 	for _, dialog := range dialogs {
 		if !ic.shouldProjectDialog(dialog) {
+			// A chat that isn't bridged now may still have a room from before.
+			// Update only its delete levels, so demoted admins lose theirs.
+			hasRoom, err := ic.hasMatrixRoom(ctx, dialog.ChatID)
+			if err != nil {
+				return err
+			}
+			if !hasRoom {
+				continue
+			}
+			members := &bridgev2.ChatMemberList{}
+			ic.applyWorkspaceDeleteRule(ctx, spaceID, dialog.ChatID, members)
+			if members.PowerLevels == nil {
+				continue
+			}
+			result := ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, &simplevent.ChatResync{
+				EventMeta: simplevent.EventMeta{
+					Type:      bridgev2.RemoteEventChatResync,
+					PortalKey: ic.portalKeyForChat(dialog.ChatID),
+					Timestamp: time.Now(),
+				},
+				ChatInfo: &bridgev2.ChatInfo{Members: members},
+			})
+			if err := eventHandlingResultError("workspace delete levels", result); err != nil {
+				return err
+			}
 			continue
 		}
 		ic.markDialogDetailsStale(dialog.ChatID)
@@ -3192,8 +3217,17 @@ func (ic *InlineClient) chatInfoForChat(ctx context.Context, chatID int64, name 
 	}
 	info := ic.chatInfoForDialog(ctx, dialog, name)
 	info.Members = ic.chatMemberListFromParticipants(ctx, page)
-	if dialog.SpaceID != nil && info.Members != nil {
-		ic.applyWorkspaceDeleteRule(ctx, *dialog.SpaceID, info.Members)
+	if dialog.SpaceID != nil {
+		// Without participants, workspace roles can still show that an admin was
+		// demoted. The empty list carries only power levels, not membership.
+		members := info.Members
+		if members == nil {
+			members = &bridgev2.ChatMemberList{}
+		}
+		ic.applyWorkspaceDeleteRule(ctx, *dialog.SpaceID, chatID, members)
+		if members.PowerLevels != nil {
+			info.Members = members
+		}
 	}
 	return info, nil
 }
