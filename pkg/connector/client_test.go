@@ -1207,6 +1207,7 @@ func TestSyncDeferredDialogWorkStopsOnRateLimitedHistory(t *testing.T) {
 
 	last := int64(20)
 	ic := &InlineClient{Sidecar: sidecar.NewClient(server.URL)}
+	ic.pins = map[int64][]int64{7: nil}
 	err := ic.syncDeferredDialogWork(context.Background(), []sidecar.DialogRecord{{
 		ChatID:        7,
 		LastMessageID: &last,

@@ -176,14 +176,22 @@ func (ic *InlineClient) readScopeForChat(ctx context.Context, chatID int64) (rea
 }
 
 func (ic *InlineClient) threadReadScope(ctx context.Context, key networkid.PortalKey, chatID int64, rootID networkid.MessageID) (readScope, error) {
-	root, err := ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, key.Receiver, rootID)
+	root, err := ic.matrixEventForMessage(ctx, key, rootID)
 	if err != nil {
 		return readScope{}, err
 	}
-	if root == nil || root.Room != key || root.MXID == "" || root.HasFakeMXID() {
+	if root == "" {
 		return readScope{}, errors.New("the thread's original message isn't in Matrix")
 	}
-	return readScope{key: key, chatID: chatID, threadRoot: root.MXID}, nil
+	return readScope{key: key, chatID: chatID, threadRoot: root}, nil
+}
+
+func (ic *InlineClient) matrixEventForMessage(ctx context.Context, key networkid.PortalKey, messageID networkid.MessageID) (id.EventID, error) {
+	msg, err := ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, key.Receiver, messageID)
+	if err != nil || msg == nil || msg.Room != key || msg.MXID == "" || msg.HasFakeMXID() {
+		return "", err
+	}
+	return msg.MXID, nil
 }
 
 type timelineSpot int

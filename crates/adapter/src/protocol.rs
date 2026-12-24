@@ -18,7 +18,7 @@ use inline_client::{
 use serde::{Deserialize, Serialize};
 
 /// Current bridge adapter command/event protocol version.
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 
 /// Version metadata returned by health/status endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +209,8 @@ pub enum SidecarCommand {
     SpaceMembers(SpaceMembersRequest),
     /// Fetch durable reconciliation state for one chat.
     ChatState(ChatStateRequest),
+    /// Fetch the current pins directly from Inline.
+    ChatPins(ChatStateRequest),
     /// Fetch history for a chat.
     History(HistoryRequest),
     /// Fetch only durable cached history for reconciliation.
@@ -273,6 +275,7 @@ impl SidecarCommand {
             Self::SearchUsers(_) => "search_users",
             Self::SpaceMembers(_) => "space_members",
             Self::ChatState(_) => "chat_state",
+            Self::ChatPins(_) => "chat_pins",
             Self::History(_) => "history",
             Self::CachedHistory(_) => "cached_history",
             Self::ChatParticipants(_) => "chat_participants",
@@ -363,6 +366,8 @@ pub enum SidecarResult {
     SpaceMembers(SpaceMembersPage),
     /// Durable reconciliation state for one chat.
     ChatState(Box<ChatStateSnapshot>),
+    /// Pinned message IDs, latest pin first.
+    ChatPins(Vec<i64>),
     /// History page.
     History(HistoryPage),
     /// Chat participant snapshot.
