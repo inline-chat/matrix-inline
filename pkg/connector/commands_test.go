@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"maunium.net/go/mautrix/bridgev2/commands"
+
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 )
 
@@ -76,5 +78,44 @@ func TestInlineSettingsSummaryExplainsEffectivePolicy(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Fatalf("settings summary missing %q:\n%s", want, got)
 		}
+	}
+}
+
+func TestParseClearHistoryCommand(t *testing.T) {
+	for _, tc := range []struct {
+		input   string
+		days    int32
+		threads bool
+	}{
+		{"7", 7, false}, {"all", 0, false}, {"all --threads", 0, true}, {"36500 --threads", 36500, true},
+	} {
+		got, ok := parseClearHistoryCommand(strings.Fields(tc.input))
+		if !ok || got.KeepLastDays != tc.days || got.DeleteReplyThreads != tc.threads {
+			t.Errorf("%q = %+v, %t", tc.input, got, ok)
+		}
+	}
+	for _, input := range []string{"", "0", "-1", "36501", "week", "all extra", "7 --threads more", "--threads"} {
+		if _, ok := parseClearHistoryCommand(strings.Fields(input)); ok {
+			t.Errorf("accepted %q", input)
+		}
+	}
+}
+
+func TestClearHistoryCommand(t *testing.T) {
+	b := newThreadBridge(t)
+	b.loggedIn = true
+	commandInlineClearHistory.Func(&commands.Event{
+		Ctx: t.Context(), Bridge: b.UserLogin.Bridge, User: b.UserLogin.User, Portal: b.room, Bot: b.matrix.BotIntent(), OrigRoomID: b.room.MXID,
+		Args: []string{"7", "--threads"},
+	})
+	b.inline.mu.Lock()
+	defer b.inline.mu.Unlock()
+	want := sidecar.ClearHistoryRequest{ChatID: 7, KeepLastDays: 7, DeleteReplyThreads: true}
+	if len(b.inline.clears) != 1 || b.inline.clears[0] != want {
+		t.Fatalf("clear requests = %+v, want %+v", b.inline.clears, want)
+	}
+	sent := b.matrix.out.take()
+	if len(sent) != 1 || sent[0].message == nil || !strings.Contains(sent[0].message.Body, "history older than 7 days for everyone") {
+		t.Fatalf("expected just a confirmation notice, got %+v", sent)
 	}
 }

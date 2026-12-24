@@ -17,6 +17,7 @@ type inlineAction string
 const (
 	actionSend   inlineAction = "send"
 	actionEdit   inlineAction = "edit"
+	actionClear  inlineAction = "clear history"
 	actionDelete inlineAction = "delete"
 	actionReact  inlineAction = "react"
 	actionChat   inlineAction = "change chat"
@@ -40,6 +41,9 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 	final := func(reason event.MessageStatusReason, message string) bridgev2.MessageStatus {
 		return status.WithStatus(event.MessageStatusFail).WithIsCertain(true).WithErrorReason(reason).WithMessage(message)
 	}
+	if action == actionClear && (category == "PermissionDenied" || category == "InvalidInput") {
+		return final(event.MessageStatusNoPermission, "You can't clear this chat's history in Inline. Only its creator can, or in a workspace an admin or owner.")
+	}
 	switch category {
 	case "PermissionDenied":
 		if action == actionDelete {
@@ -52,10 +56,11 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 			actionEdit:   "Inline doesn't accept this edit.",
 			actionDelete: "Inline can't delete this message.",
 			actionReact:  "Inline doesn't accept this reaction.",
+			actionClear:  "Inline can't clear this chat's history.",
 			actionChat:   "Inline doesn't accept this change.",
 		}[action])
 	case "NotFound":
-		if action == actionSend || action == actionChat {
+		if action == actionSend || action == actionChat || action == actionClear {
 			return final(event.MessageStatusGenericError, "This chat is no longer available in Inline.")
 		}
 		return final(event.MessageStatusGenericError, "That message no longer exists in Inline.")
@@ -72,7 +77,11 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 		}
 		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(true).WithErrorReason(event.MessageStatusNetworkError).WithMessage(message)
 	case "CommitOutcomeUnknown":
-		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(false).WithErrorReason(event.MessageStatusNetworkError).WithMessage(unconfirmedSendMessage)
+		message := unconfirmedSendMessage
+		if action == actionClear {
+			message = "Inline didn't confirm the history clear. Check Inline before trying again."
+		}
+		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(false).WithErrorReason(event.MessageStatusNetworkError).WithMessage(message)
 	default:
 		// Network, timeout, internal and transport failures.
 		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(false).WithErrorReason(event.MessageStatusNetworkError).WithMessage("Couldn't reach Inline. Try again.")

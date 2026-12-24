@@ -8,7 +8,7 @@ import (
 const (
 	// ProtocolVersion is the sidecar command/event protocol version expected by
 	// this bridge.
-	ProtocolVersion = 7
+	ProtocolVersion = 8
 
 	// DefaultBaseURL is the loopback sidecar endpoint.
 	DefaultBaseURL = "http://127.0.0.1:29342"
@@ -311,6 +311,12 @@ type UpdateChatInfoRequest struct {
 	ChatID int64   `json:"chat_id"`
 	Title  *string `json:"title,omitempty"`
 	Emoji  *string `json:"emoji,omitempty"`
+}
+
+type ClearHistoryRequest struct {
+	ChatID             int64 `json:"chat_id"`
+	KeepLastDays       int32 `json:"keep_last_days"`
+	DeleteReplyThreads bool  `json:"delete_reply_threads"`
 }
 
 type DeleteChatRequest struct {

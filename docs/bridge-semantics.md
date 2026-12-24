@@ -3,8 +3,8 @@
 ## Upgrading
 
 Upgrade the Go bridge and Rust adapter together: this source uses adapter
-protocol **5**. Bare `/rpc/*` requests require the
-`X-Inline-Protocol-Version: 7` header; `/rpc` validates its versioned envelope.
+protocol **8**. Bare `/rpc/*` requests require the
+`X-Inline-Protocol-Version: 8` header; `/rpc` validates its versioned envelope.
 `/health` and `/status` remain usable for diagnostics. Build the native client revision pinned in the CI workflows.
 Back up both databases before upgrading. Native client structure and directory
 state use additive SQLite changes; preserve the backup if rolling back binaries.

@@ -1363,15 +1363,18 @@ func TestInlineMutationErrorsAreClassifiedWithFixedMessages(t *testing.T) {
 		certain bool
 		message string
 	}{
-		"permission":     {actionSend, &sidecar.Error{Category: "PermissionDenied", Message: "raw"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You don't have permission to do that in this Inline chat."},
-		"admin delete":   {actionDelete, &sidecar.Error{Category: "PermissionDenied", Message: "SpaceAdminRequired"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You can't delete this message in Inline. In workspaces, only admins can delete other people's messages."},
-		"invalid":        {actionReact, &sidecar.Error{Category: "InvalidInput", Message: "raw"}, event.MessageStatusFail, event.MessageStatusUnsupported, true, "Inline doesn't accept this reaction."},
-		"gone":           {actionEdit, &sidecar.Error{Category: "NotFound", Message: "raw"}, event.MessageStatusFail, event.MessageStatusGenericError, true, "That message no longer exists in Inline."},
-		"session":        {actionSend, &sidecar.Error{Category: "AuthExpired", Message: "raw"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "Your Inline session expired. Log in to the bridge again."},
-		"rate limited":   {actionSend, &sidecar.Error{Category: "RateLimited", Message: "raw", RetryAfterSeconds: &retryAfter}, event.MessageStatusRetriable, event.MessageStatusNetworkError, true, "Inline is limiting requests. Try again in 7 seconds."},
-		"timeout":        {actionSend, &sidecar.Error{Category: "Timeout", Message: "raw"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Couldn't reach Inline. Try again."},
-		"transport":      {actionDelete, errors.New("connection reset"), event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Couldn't reach Inline. Try again."},
-		"maybe received": {actionSend, &sidecar.Error{Category: "CommitOutcomeUnknown", Message: "raw"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, unconfirmedSendMessage},
+		"permission":      {actionSend, &sidecar.Error{Category: "PermissionDenied", Message: "raw"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You don't have permission to do that in this Inline chat."},
+		"clear home":      {actionClear, &sidecar.Error{Category: "PermissionDenied"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You can't clear this chat's history in Inline. Only its creator can, or in a workspace an admin or owner."},
+		"clear workspace": {actionClear, &sidecar.Error{Category: "InvalidInput"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You can't clear this chat's history in Inline. Only its creator can, or in a workspace an admin or owner."},
+		"clear unknown":   {actionClear, &sidecar.Error{Category: "CommitOutcomeUnknown"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Inline didn't confirm the history clear. Check Inline before trying again."},
+		"admin delete":    {actionDelete, &sidecar.Error{Category: "PermissionDenied", Message: "SpaceAdminRequired"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You can't delete this message in Inline. In workspaces, only admins can delete other people's messages."},
+		"invalid":         {actionReact, &sidecar.Error{Category: "InvalidInput", Message: "raw"}, event.MessageStatusFail, event.MessageStatusUnsupported, true, "Inline doesn't accept this reaction."},
+		"gone":            {actionEdit, &sidecar.Error{Category: "NotFound", Message: "raw"}, event.MessageStatusFail, event.MessageStatusGenericError, true, "That message no longer exists in Inline."},
+		"session":         {actionSend, &sidecar.Error{Category: "AuthExpired", Message: "raw"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "Your Inline session expired. Log in to the bridge again."},
+		"rate limited":    {actionSend, &sidecar.Error{Category: "RateLimited", Message: "raw", RetryAfterSeconds: &retryAfter}, event.MessageStatusRetriable, event.MessageStatusNetworkError, true, "Inline is limiting requests. Try again in 7 seconds."},
+		"timeout":         {actionSend, &sidecar.Error{Category: "Timeout", Message: "raw"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Couldn't reach Inline. Try again."},
+		"transport":       {actionDelete, errors.New("connection reset"), event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Couldn't reach Inline. Try again."},
+		"maybe received":  {actionSend, &sidecar.Error{Category: "CommitOutcomeUnknown", Message: "raw"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, unconfirmedSendMessage},
 	} {
 		t.Run(name, func(t *testing.T) {
 			status := inlineMutationError(tc.action, tc.err)

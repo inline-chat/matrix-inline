@@ -85,6 +85,7 @@ type fakeInline struct {
 	calls     []string
 	sends     []sidecar.SendTextRequest
 	reads     []sidecar.ReadRequest
+	clears    []sidecar.ClearHistoryRequest
 	creates   int
 }
 
@@ -98,6 +99,11 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	switch r.URL.Path {
+	case "/rpc/chat/clear-history":
+		var request sidecar.ClearHistoryRequest
+		decode(&request)
+		f.clears = append(f.clears, request)
+		writeConnectorSidecarResult(f.t, w, "empty", nil)
 	case "/rpc/state/chat":
 		var request sidecar.ChatStateRequest
 		decode(&request)
