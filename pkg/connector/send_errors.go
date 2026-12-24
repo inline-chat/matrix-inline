@@ -60,7 +60,10 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 		if action == actionSend || action == actionChat {
 			return final(event.MessageStatusGenericError, "This chat is no longer available in Inline.")
 		}
-		return final(event.MessageStatusGenericError, "That message isn't available to you in Inline.")
+		if action == actionAck {
+			return final(event.MessageStatusGenericError, "That message isn't available to you in Inline.")
+		}
+		return final(event.MessageStatusGenericError, "That message no longer exists in Inline.")
 	case "Conflict":
 		return final(event.MessageStatusGenericError, "This changed in Inline in the meantime. Try again.")
 	case "AuthRequired", "AuthExpired", "ReloginRequired":

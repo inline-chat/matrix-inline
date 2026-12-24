@@ -21,7 +21,10 @@ func (b *threadBridge) ackCommand() *commands.Event {
 	b.inline.acks = make(map[sidecar.MessageAcksRequest]sidecar.MessageAcksResult)
 	user := b.UserLogin.User
 	user.ManagementRoom = "!private:example.org"
-	b.matrix.members = map[id.UserID]*event.MemberEventContent{user.MXID: {}, b.matrix.BotIntent().GetMXID(): {}}
+	b.matrix.members = map[id.UserID]*event.MemberEventContent{
+		user.MXID:                      {Membership: event.MembershipJoin},
+		b.matrix.BotIntent().GetMXID(): {Membership: event.MembershipJoin},
+	}
 	return &commands.Event{User: user, Bridge: b.UserLogin.Bridge, Bot: b.matrix.BotIntent(), Ctx: b.t.Context(), RoomID: user.ManagementRoom, OrigRoomID: user.ManagementRoom}
 }
 
@@ -113,22 +116,35 @@ func TestInlineAckPrivateRoomAndLogin(t *testing.T) {
 	ce.Sudo = false
 	ce.OrigRoomID = ce.RoomID
 	const private = "Use this in a management room with only you and the bot."
-	b.matrix.members["@guest:example.org"] = &event.MemberEventContent{}
+	b.matrix.members["@guest:example.org"] = &event.MemberEventContent{Membership: event.MembershipJoin}
 	b.checkAck(ce, private, ackLink+"$root")
-	delete(b.matrix.members, "@guest:example.org")
+	b.matrix.members["@guest:example.org"].Membership = event.MembershipInvite
+	b.checkAck(ce, private, ackLink+"$root")
+	b.matrix.members["@guest:example.org"].Membership = event.MembershipLeave
+	b.checkAck(ce, "Nobody has acked this message.", ackLink+"$root")
+	if calls := b.inline.takeCalls(); !reflect.DeepEqual(calls, []string{"/rpc/message/acks"}) {
+		t.Fatalf("unexpected requests: %v", calls)
+	}
 	b.matrix.membersErr = errors.New("member lookup failed")
 	b.checkAck(ce, private, ackLink+"$root", "set")
 	b.matrix.membersErr = nil
 	const unavailable = "That message isn't bridged to your Inline account."
 	b.checkAck(ce, unavailable, ackLink+"$unknown")
-	b.loggedIn = false
-	b.checkAck(ce, "Your Inline session expired. Log in to the bridge again.", ackLink+"$root")
-	b.loggedIn = true
 	delete(b.matrix.members, ce.User.MXID)
 	ce.User = &bridgev2.User{User: &database.User{MXID: "@other:example.org", ManagementRoom: ce.RoomID}}
-	b.matrix.members[ce.User.MXID] = &event.MemberEventContent{}
+	b.matrix.members[ce.User.MXID] = &event.MemberEventContent{Membership: event.MembershipJoin}
 	b.checkAck(ce, unavailable, ackLink+"$root", "clear")
 	if calls := b.inline.takeCalls(); len(calls) != 0 {
 		t.Fatalf("unexpected requests: %v", calls)
 	}
+}
+
+func TestInlineAckDisconnected(t *testing.T) {
+	b := newThreadBridge(t)
+	ce := b.ackCommand()
+	b.loggedIn = false
+	b.inline.ackError = "AuthExpired"
+	b.checkAck(ce, "Your Inline session expired. Log in to the bridge again.", ackLink+"$root")
+	b.Sidecar = sidecar.NewClient("http://127.0.0.1:0")
+	b.checkAck(ce, "Couldn't reach Inline. Try again.", ackLink+"$root")
 }
