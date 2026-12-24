@@ -903,7 +903,7 @@ func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.
 	}
 	dialog, _, err := ic.dialogState(ctx, chatID)
 	if err != nil {
-		return false, err
+		return false, inlineMutationError(actionChat, err)
 	}
 	rest := strings.TrimPrefix(name, optionalStringValue(dialog.Emoji))
 	// A mark, joiner, skin tone or tag can extend the prefix into a different emoji.
