@@ -108,23 +108,20 @@ func vCardCaption(data []byte) string {
 	return caption
 }
 
-// Number only callbacks, in the same row order used by the adapter.
 func appendInlineActionsNotice(portal *bridgev2.Portal, converted *bridgev2.ConvertedMessage, actions []sidecar.MessageActionRecord) {
 	if converted == nil || len(converted.Parts) == 0 || converted.Parts[0].Content == nil {
 		return
 	}
 	plain := make([]string, 0, len(actions))
 	rich := make([]string, 0, len(actions))
-	callbacks := 0
+	callback := false
 	other, linked := false, false
 	for _, action := range actions {
 		label := strings.TrimSpace(action.Label)
-		if action.Kind == "callback" {
-			callbacks++
-			label = fmt.Sprintf("%d. %s", callbacks, label)
-		} else if label == "" {
+		if label == "" {
 			continue
 		}
+		callback = callback || action.Kind == "callback"
 		href := ""
 		if action.URL != nil {
 			if href = safeEntityURL(*action.URL); !strings.HasPrefix(href, "http") {
@@ -142,16 +139,21 @@ func appendInlineActionsNotice(portal *bridgev2.Portal, converted *bridgev2.Conv
 		rich = append(rich, `<a href="`+html.EscapeString(href)+`">`+html.EscapeString(label)+`</a>`)
 	}
 	content := converted.Parts[0].Content
-	if len(plain) == 0 || (content.MsgType != event.MsgText && content.MsgType != event.MsgNotice) {
+	if len(plain) == 0 {
+		return
+	}
+	switch content.MsgType {
+	case event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile:
+		if content.Body == content.FileName {
+			content.Body, content.FormattedBody = "", ""
+		}
+	case event.MsgText, event.MsgNotice:
+	default:
 		return
 	}
 	prefix, suffix := "Links: ", ""
-	if callbacks > 0 {
-		commandPrefix := defaultCommandPrefix
-		if portal != nil && portal.Bridge != nil && portal.Bridge.Config != nil && portal.Bridge.Config.CommandPrefix != "" {
-			commandPrefix = portal.Bridge.Config.CommandPrefix
-		}
-		prefix, suffix = "Buttons: ", ". Reply to this message with "+commandPrefix+" inline-press <number>."
+	if callback {
+		prefix, suffix = "Buttons: ", ". Reply to this message with "+portal.Bridge.Config.CommandPrefix+" inline-press <label>."
 		if other {
 			suffix += " Open Inline for the others."
 		}
@@ -163,7 +165,13 @@ func appendInlineActionsNotice(portal *bridgev2.Portal, converted *bridgev2.Conv
 		content.FormattedBody = strings.ReplaceAll(html.EscapeString(content.Body), "\n", "<br>")
 	}
 	if content.Format == event.FormatHTML {
-		content.FormattedBody += "<br><br><em>" + prefix + strings.Join(rich, ", ") + html.EscapeString(suffix) + "</em>"
+		if content.FormattedBody != "" {
+			content.FormattedBody += "<br><br>"
+		}
+		content.FormattedBody += "<em>" + prefix + strings.Join(rich, ", ") + html.EscapeString(suffix) + "</em>"
 	}
-	content.Body += "\n\n" + prefix + strings.Join(plain, ", ") + suffix
+	if content.Body != "" {
+		content.Body += "\n\n"
+	}
+	content.Body += prefix + strings.Join(plain, ", ") + suffix
 }

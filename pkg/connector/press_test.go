@@ -5,14 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/commands"
+	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
@@ -23,7 +22,7 @@ type pressBot struct {
 }
 
 func (bot *pressBot) GetEvent(_ context.Context, room id.RoomID, eventID id.EventID) (*event.Event, error) {
-	if bot.command != nil && bot.command.RoomID == room && bot.command.ID == eventID {
+	if bot.command != nil && room != "" && eventID == "$cmd" {
 		return bot.command, nil
 	}
 	return nil, nil
@@ -41,10 +40,6 @@ func TestPressCommand(t *testing.T) {
 	br.Bot = bot
 	br.Commands = commands.NewProcessor(br)
 	registerInlineCommands(br)
-	answer := func(n int64) sidecar.ClientEvent {
-		return sidecar.ClientEvent{Type: "MessageActionAnswered", MessageActionAnswered: &sidecar.MessageActionAnsweredEvent{InteractionID: n, Toast: stringPtr("Already done.")}}
-	}
-	early := make(chan error, 1)
 	requests := make(chan sidecar.PressButtonRequest, 10)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req sidecar.PressButtonRequest
@@ -53,24 +48,17 @@ func TestPressCommand(t *testing.T) {
 			return
 		}
 		requests <- req
-		result := sidecar.PressButtonResult{Label: "Approve"}
-		switch req.Number {
-		case 2:
-			result.InteractionID = int64Ptr(req.ChatID)
-			if req.ChatID == 70 {
-				started := make(chan struct{})
-				go func() {
-					close(started)
-					early <- b.handleSidecarEvent(t.Context(), &sidecar.EventEnvelope{Event: answer(70)})
-				}()
-				<-started
-			}
-		case 3:
-			result.InteractionID = int64Ptr(0)
-		case 5:
+		result := sidecar.PressButtonResult{Label: req.Label}
+		switch req.Label {
+		case "Delete":
+			result.RequiresConfirmation = true
+		case "Denied":
+			writeConnectorSidecarError(t, w, "PermissionDenied", "private detail")
+			return
+		case "Missing":
 			writeConnectorSidecarError(t, w, "InvalidInput", "private detail")
 			return
-		case 4:
+		case "Timeout":
 			http.Error(w, "unavailable", 503)
 			return
 		}
@@ -80,82 +68,70 @@ func TestPressCommand(t *testing.T) {
 	b.Sidecar = sidecar.NewClient(server.URL)
 	run := func(command string, rel *event.RelatesTo) {
 		t.Helper()
-		bot.command = &event.Event{ID: "$cmd", RoomID: b.room.MXID, Type: event.EventMessage, Content: event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgText, Body: "!test " + command, RelatesTo: rel}}}
+		bot.command = &event.Event{Type: event.EventMessage, Content: event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgText, Body: "!test " + command, RelatesTo: rel}}}
 		br.Commands.Handle(t.Context(), b.room.MXID, "$cmd", b.UserLogin.User, command, rel.GetReplyTo())
 	}
-	check := func(thread id.EventID, want ...string) {
+	check := func(thread id.EventID, want string, outcome event.MessageStatus) {
 		t.Helper()
 		sent := bot.take()
-		if len(sent) != len(want) {
-			t.Fatalf("got %d notices, want %v", len(sent), want)
+		if len(sent) != 1 {
+			t.Fatalf("got %d notices, want %q", len(sent), want)
 		}
-		for _, s := range sent {
-			m := s.message
-			if s.room != b.room.MXID || m == nil || m.MsgType != event.MsgNotice || m.Format != "" || m.RelatesTo.GetNonFallbackReplyTo() != "$cmd" || m.RelatesTo.GetThreadParent() != thread {
-				t.Fatalf("unexpected notice %+v", m)
-			}
-			idx := slices.Index(want, m.Body)
-			if idx < 0 {
-				t.Fatalf("notice %q, want %v", m.Body, want)
-			}
-			want = slices.Delete(want, idx, idx+1)
+		m := sent[0].message
+		if sent[0].room != b.room.MXID || m == nil || m.MsgType != event.MsgNotice || m.Format != "" || m.RelatesTo.GetNonFallbackReplyTo() != "$cmd" || m.RelatesTo.GetThreadParent() != thread || m.Body != want {
+			t.Fatalf("notice %+v, want %q", m, want)
+		}
+		statuses := b.matrix.recordedStatuses()
+		got := statuses[len(statuses)-1]
+		if got.Step != status.MsgStepCommand || got.Status != outcome || got.SendNotice || (outcome != event.MessageStatusSuccess && got.Message != want) {
+			t.Fatalf("command status %+v, want %s %q", got, outcome, want)
 		}
 	}
-	expect := func(chat, msg int64, n int) {
+	expect := func(chat, msg int64, label string) {
 		t.Helper()
 		if len(requests) != 1 {
 			t.Fatalf("got %d presses, want one", len(requests))
 		}
-		if got := <-requests; got != (sidecar.PressButtonRequest{ChatID: chat, MessageID: msg, Number: n}) {
+		if got := <-requests; got != (sidecar.PressButtonRequest{ChatID: chat, MessageID: msg, Label: label}) {
 			t.Fatalf("press %+v", got)
 		}
 	}
 	root := (&event.RelatesTo{}).SetReplyTo("$root")
-	run("inline-press 2", root)
-	check("", "Pressed “Approve”.")
-	expect(7, 11, 2)
-	b.handle(answer(7))
-	check("", "Answer to “Approve”: Already done.")
-	b.handle(answer(7))
-	b.handle(answer(99))
-	check("")
-	run("ipress 2", (&event.RelatesTo{}).SetThread("$root", "").SetReplyTo("$sent1"))
-	select {
-	case err := <-early:
-		mustNoError(t)(err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("answer blocked")
+	run("inline-press Approve  now ✅", root)
+	check("", "Pressed “Approve  now ✅”.", event.MessageStatusSuccess)
+	expect(7, 11, "Approve  now ✅")
+	run("ipress Approve", (&event.RelatesTo{}).SetThread("$root", "").SetReplyTo("$sent1"))
+	check("$root", "Pressed “Approve”.", event.MessageStatusSuccess)
+	expect(70, 71, "Approve")
+	for _, tc := range []struct {
+		label, notice string
+		outcome       event.MessageStatus
+	}{
+		{"Delete", "“Delete” asks for confirmation. Press it in Inline.", event.MessageStatusFail},
+		{"Denied", "You don't have permission to do that in this Inline chat.", event.MessageStatusFail},
+		{"Timeout", "Inline didn't confirm this press. Check Inline before pressing it again.", event.MessageStatusRetriable},
+		{"Missing", "That label doesn't match exactly one button in Inline. Nothing was pressed.", event.MessageStatusFail},
+	} {
+		run("ipress "+tc.label, root)
+		check("", tc.notice, tc.outcome)
+		expect(7, 11, tc.label)
 	}
-	check("$root", "Pressed “Approve”.", "Answer to “Approve”: Already done.")
-	expect(70, 71, 2)
-	run("ipress 1", root)
-	check("", "“Approve” asks for confirmation. Press it in Inline.")
-	expect(7, 11, 1)
-	run("ipress 3", root)
-	check("", "Nobody got the press: the bot is no longer in this chat.")
-	expect(7, 11, 3)
-	run("ipress 4", root)
-	check("", "Inline didn't confirm this press. Check Inline before pressing it again.")
-	expect(7, 11, 4)
-	run("ipress 5", root)
-	check("", "That message has no button with that number in Inline.")
-	expect(7, 11, 5)
-	const usage = "Reply to a bot message with !test inline-press <number>."
-	run("ipress 2", nil)
-	check("", usage)
-	run("ipress 2", (&event.RelatesTo{}).SetThread("$root", "$sent1"))
-	check("$root", usage)
-	run("ipress 0", root)
-	check("", usage)
+	const usage = "Reply to a bot message with !test inline-press <label>."
+	run("ipress Approve", nil)
+	check("", usage, event.MessageStatusFail)
+	run("ipress Approve", (&event.RelatesTo{}).SetThread("$root", "$sent1"))
+	check("$root", usage, event.MessageStatusFail)
+	run("ipress", root)
+	check("", usage, event.MessageStatusFail)
 	const unavailable = "That message isn't bridged to your Inline account."
-	run("ipress 2", (&event.RelatesTo{}).SetReplyTo("$other"))
-	check("", unavailable)
+	run("ipress Approve", (&event.RelatesTo{}).SetReplyTo("$other"))
+	check("", unavailable, event.MessageStatusFail)
 	bot.command = nil
-	br.Commands.Handle(t.Context(), b.room.MXID, "$cmd", b.UserLogin.User, "ipress 2", "$root")
-	check("", "Couldn't read your command. Nothing was pressed.")
+	br.Commands.Handle(t.Context(), b.room.MXID, "$cmd", b.UserLogin.User, "ipress Approve", "$root")
+	check("", "Couldn't read your command. Nothing was pressed.", event.MessageStatusFail)
 	b.UserLogin.UserMXID = "@other:example.org"
-	run("ipress 2", root)
-	check("", unavailable)
+	run("ipress Approve", root)
+	check("", unavailable, event.MessageStatusFail)
 	if len(requests) != 0 {
 		t.Fatal("unexpected press")
 	}
@@ -169,7 +145,7 @@ func TestPressFooter(t *testing.T) {
 	appendInlineActionsNotice(b.room, converted, []sidecar.MessageActionRecord{
 		{Kind: "callback", Label: "Approve"}, {Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")}, {Kind: "copy_text", Label: "Copy"}, {Kind: "callback", Label: "Deny"},
 	})
-	if content.Body != "Deploy?\n\nButtons: 1. Approve, Docs (https://example.org/), Copy, 2. Deny. Reply to this message with !custom inline-press <number>. Open Inline for the others." || !strings.Contains(content.FormattedBody, `<a href="https://example.org/">Docs</a>`) || !strings.Contains(content.FormattedBody, "&lt;number&gt;") {
+	if content.Body != "Deploy?\n\nButtons: Approve, Docs (https://example.org/), Copy, Deny. Reply to this message with !custom inline-press <label>. Open Inline for the others." || !strings.Contains(content.FormattedBody, `<a href="https://example.org/">Docs</a>`) || !strings.Contains(content.FormattedBody, "&lt;label&gt;") {
 		t.Fatalf("%+v", content)
 	}
 }
@@ -178,12 +154,12 @@ func TestPressReadTraversal(t *testing.T) {
 	b := newThreadBridge(t)
 	br := b.UserLogin.Bridge
 	br.Config.CommandPrefix = "!custom"
-	cmd := &event.Event{ID: "$cmd", Type: event.EventMessage, RoomID: b.room.MXID, Content: event.Content{VeryRaw: json.RawMessage(`{"body":"!custom ipress 2","msgtype":"m.text"}`)}}
+	cmd := &event.Event{ID: "$cmd", Type: event.EventMessage, RoomID: b.room.MXID, Content: event.Content{VeryRaw: json.RawMessage(`{"body":"!custom ipress Approve","msgtype":"m.text"}`)}}
 	bot := &pressBot{threadIntent: &b.matrix.out, command: cmd}
 	br.Bot = bot
 	scope := readScope{key: b.room.PortalKey, chatID: 7, bridge: br, room: b.room.MXID}
 	quoted := &event.Event{ID: "$quoted", Type: event.EventMessage, Content: event.Content{Parsed: &event.MessageEventContent{
-		Body: "> <@bot:example.org> Deploy?\n\n!custom ipress 2", Format: event.FormatHTML, FormattedBody: "<mx-reply>Deploy?</mx-reply>!custom ipress 2", RelatesTo: (&event.RelatesTo{}).SetReplyTo("$root"),
+		Body: "> <@bot:example.org> Deploy?\n\n!custom ipress Approve", Format: event.FormatHTML, FormattedBody: "<mx-reply>Deploy?</mx-reply>!custom ipress Approve", RelatesTo: (&event.RelatesTo{}).SetReplyTo("$root"),
 	}}}
 	encrypted := &event.Event{ID: "$cmd", Type: event.EventEncrypted}
 	for _, tc := range []struct {
@@ -201,6 +177,19 @@ func TestPressReadTraversal(t *testing.T) {
 		_, safe, err := verifiedSourceReadReceipt(t.Context(), timeline, scope, "$root", 11, br.DB.Message.GetPartByMXID)
 		if err != nil || safe != tc.pass {
 			t.Fatalf("%s safe %t: %v", tc.evt.ID, safe, err)
+		}
+	}
+}
+
+func TestPressMediaCaption(t *testing.T) {
+	b := newThreadBridge(t)
+	b.UserLogin.Bridge.Config.CommandPrefix = "!test"
+	for _, kind := range []event.MessageType{event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile} {
+		content := &event.MessageEventContent{MsgType: kind, URL: "mxc://test/file", Body: "file.bin", FileName: "file.bin"}
+		converted := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: content}}}
+		appendInlineActionsNotice(b.room, converted, []sidecar.MessageActionRecord{{Kind: "callback", Label: "Approve"}, {Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")}})
+		if content.Body != "Buttons: Approve, Docs (https://example.org/). Reply to this message with !test inline-press <label>." || !strings.HasPrefix(content.FormattedBody, `<em>Buttons: Approve, <a href="https://example.org/">Docs</a>`) {
+			t.Errorf("%s: %+v", kind, content)
 		}
 	}
 }

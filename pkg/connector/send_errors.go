@@ -49,7 +49,7 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 		return final(event.MessageStatusNoPermission, "You don't have permission to do that in this Inline chat.")
 	case "InvalidInput", "Unsupported":
 		return final(event.MessageStatusUnsupported, map[inlineAction]string{
-			actionPress:  "That message has no button with that number in Inline.",
+			actionPress:  "That label doesn't match exactly one button in Inline. Nothing was pressed.",
 			actionSend:   "Inline doesn't accept this message.",
 			actionEdit:   "Inline doesn't accept this edit.",
 			actionDelete: "Inline can't delete this message.",

@@ -309,15 +309,15 @@ pub struct ChatStateRequest {
     pub chat_id: InlineId,
 }
 
-/// A one-based callback number on an Inline message.
+/// A callback label on an Inline message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PressButtonRequest {
     /// Inline chat.
     pub chat_id: InlineId,
     /// Message in the chat.
     pub message_id: InlineId,
-    /// Position among callbacks in row order.
-    pub number: usize,
+    /// Exact button text.
+    pub label: String,
 }
 
 /// The current button and its delivery status.
@@ -325,8 +325,8 @@ pub struct PressButtonRequest {
 pub struct PressButtonResult {
     /// Current button text.
     pub label: String,
-    /// Absent for confirmation, zero when the bot has left.
-    pub interaction_id: Option<i64>,
+    /// The button asks for confirmation and was not pressed.
+    pub requires_confirmation: bool,
 }
 
 /// Adapter auth verify result.

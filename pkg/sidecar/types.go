@@ -573,14 +573,14 @@ type EditMessageRequest struct {
 }
 
 type PressButtonRequest struct {
-	ChatID    int64 `json:"chat_id"`
-	MessageID int64 `json:"message_id"`
-	Number    int   `json:"number"`
+	ChatID    int64  `json:"chat_id"`
+	MessageID int64  `json:"message_id"`
+	Label     string `json:"label"`
 }
 
 type PressButtonResult struct {
-	Label         string `json:"label"`
-	InteractionID *int64 `json:"interaction_id"`
+	Label                string `json:"label"`
+	RequiresConfirmation bool   `json:"requires_confirmation"`
 }
 
 type DeleteMessageRequest struct {

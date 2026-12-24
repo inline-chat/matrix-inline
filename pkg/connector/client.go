@@ -111,9 +111,6 @@ type InlineClient struct {
 	readProjectionCursor   int64
 	readProjectionAttempts map[int64]time.Time
 
-	pressMu sync.Mutex
-	presses map[int64]pendingPress
-
 	pendingSendsMu sync.Mutex
 	pendingSends   map[networkid.TransactionID]pendingSend
 
@@ -2729,7 +2726,7 @@ func (ic *InlineClient) handleSidecarEvent(ctx context.Context, envelope *sideca
 		if envelope.Event.MessageActionAnswered == nil {
 			return errors.New("malformed MessageActionAnswered sidecar event")
 		}
-		ic.answerPress(ctx, envelope.Event.MessageActionAnswered)
+		ic.UserLogin.Bridge.Log.Debug().Msg("Handled Inline message action response with no Matrix projection")
 		return nil
 	case "MessageUpserted":
 		if envelope.Event.MessageUpserted == nil {

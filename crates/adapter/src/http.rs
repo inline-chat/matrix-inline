@@ -1049,20 +1049,27 @@ async fn press_button(
         .into_iter()
         .find(|m| m.id == message_id)
         .ok_or_else(|| BackendError::new(Category::NotFound, "message not found"))?;
-    let invalid = || BackendError::new(Category::InvalidInput, "callback not found");
-    let button = message
+    let mut matches = message
         .actions
         .into_iter()
         .flat_map(|a| a.rows)
         .flat_map(|r| r.actions)
-        .filter(|b| matches!(b.action, Some(proto::message_action::Action::Callback(_))))
-        .nth(request.number.checked_sub(1).ok_or_else(invalid)?)
-        .ok_or_else(invalid)?;
-    let mut result = PressButtonResult {
-        label: button.text,
-        interaction_id: None,
+        .filter(|b| {
+            b.text == request.label
+                && matches!(b.action, Some(proto::message_action::Action::Callback(_)))
+        });
+    let (Some(button), None) = (matches.next(), matches.next()) else {
+        return Err(BackendError::new(
+            Category::InvalidInput,
+            "expected exactly one matching callback",
+        )
+        .into());
     };
-    if button.confirm.is_some() {
+    let result = PressButtonResult {
+        label: button.text,
+        requires_confirmation: button.confirm.is_some(),
+    };
+    if result.requires_confirmation {
         return Ok(result);
     }
     let response = client
@@ -1077,10 +1084,7 @@ async fn press_button(
         )
         .await;
     match response {
-        Ok(Output::InvokeMessageAction(answer)) => {
-            result.interaction_id = Some(answer.interaction_id);
-            Ok(result)
-        }
+        Ok(Output::InvokeMessageAction(_)) => Ok(result),
         Ok(_) => Err(BackendError::new(Category::Internal, "unexpected invoke result").into()),
         Err(ClientRequestError::Backend(mut err))
             if err.category == Category::Internal
@@ -1621,12 +1625,19 @@ mod tests {
                                     },
                                     proto::MessageAction {
                                         action: Some(Action::CopyText(Default::default())),
-                                        ..Default::default()
+                                        ..callback("Approve now ✅")
                                     },
+                                    callback("Repeat"),
                                 ],
                             },
                             proto::MessageActionRow {
-                                actions: vec![callback("Approve")],
+                                actions: vec![
+                                    callback("Repeat"),
+                                    proto::MessageAction {
+                                        text: "Approve now ✅".into(),
+                                        ..callback("Approve")
+                                    },
+                                ],
                             },
                         ];
                         Ok(Output::GetMessages(proto::GetMessagesResult {
@@ -1650,9 +1661,7 @@ mod tests {
                             }
                         );
                         match invokes.fetch_add(1, AtomicOrdering::SeqCst) {
-                            0 => Ok(Output::InvokeMessageAction(
-                                proto::InvokeMessageActionResult { interaction_id: 42 },
-                            )),
+                            0 => Ok(Output::InvokeMessageAction(Default::default())),
                             1 => Err(BackendError::new(Category::Internal, "denied")
                                 .with_server_message("You don't have access to this agent action")),
                             _ => Err(BackendError::new(Category::Internal, "server failed")),
@@ -1663,38 +1672,40 @@ mod tests {
             })
         });
         let client = InlineClient::builder().backend(backend).build().spawn();
-        let press = |number| {
+        let press = |label: &str| {
             press_button(
                 &client,
                 PressButtonRequest {
                     chat_id: InlineId::new(7),
                     message_id: InlineId::new(11),
-                    number,
+                    label: label.into(),
                 },
             )
         };
-        assert!(
-            matches!(press(3).await,Err(ClientRequestError::Backend(e)) if e.category==Category::InvalidInput)
-        );
+        for label in ["Missing", "Repeat", "approve now ✅"] {
+            assert!(
+                matches!(press(label).await, Err(ClientRequestError::Backend(e)) if e.category == Category::InvalidInput)
+            );
+        }
         assert_eq!(
-            press(1).await.unwrap(),
+            press("Delete").await.unwrap(),
             PressButtonResult {
                 label: "Delete".into(),
-                interaction_id: None
+                requires_confirmation: true
             }
         );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
         assert_eq!(
-            press(2).await.unwrap(),
+            press("Approve now ✅").await.unwrap(),
             PressButtonResult {
-                label: "Approve".into(),
-                interaction_id: Some(42)
+                label: "Approve now ✅".into(),
+                requires_confirmation: false
             }
         );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
         for category in [Category::PermissionDenied, Category::Internal] {
             assert!(
-                matches!(press(2).await,Err(ClientRequestError::Backend(e)) if e.category==category)
+                matches!(press("Approve now ✅").await,Err(ClientRequestError::Backend(e)) if e.category==category)
             );
         }
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 3);
