@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 
@@ -891,21 +893,33 @@ func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.
 	if msg.Portal == nil || msg.Portal.OtherUserID != "" {
 		return false, bridgev2.ErrRoomMetadataNotSupported
 	}
-	title := strings.TrimSpace(msg.Content.Name)
-	if title == "" {
+	name := strings.TrimSpace(msg.Content.Name)
+	if name == "" {
 		return false, fmt.Errorf("Inline thread names cannot be empty")
 	}
 	chatID, err := chatIDFromPortal(msg.Portal)
 	if err != nil {
 		return false, err
 	}
-	if err := ic.Sidecar.UpdateChatInfo(ctx, sidecar.UpdateChatInfoRequest{
-		ChatID: chatID,
-		Title:  &title,
-	}); err != nil {
+	dialog, _, err := ic.dialogState(ctx, chatID)
+	if err != nil {
 		return false, inlineMutationError(actionChat, err)
 	}
-	msg.Portal.Name = title
+	rest := strings.TrimPrefix(name, optionalStringValue(dialog.Emoji))
+	// A mark, joiner, skin tone or tag can extend the prefix into a different emoji.
+	next, _ := utf8.DecodeRuneInString(rest)
+	if unicode.IsMark(next) || next == '\u200d' ||
+		(next >= 0x1F3FB && next <= 0x1F3FF) || (next >= 0xE0020 && next <= 0xE007F) {
+		rest = name
+	}
+	title := strings.TrimSpace(rest)
+	if title == "" {
+		return false, fmt.Errorf("Inline thread names cannot be empty")
+	}
+	if err := ic.Sidecar.UpdateChatInfo(ctx, sidecar.UpdateChatInfoRequest{ChatID: chatID, Title: &title}); err != nil {
+		return false, inlineMutationError(actionChat, err)
+	}
+	msg.Portal.Name = name
 	msg.Portal.NameSet = true
 	return true, nil
 }
@@ -3109,6 +3123,7 @@ func sameDialogRecord(left, right sidecar.DialogRecord) bool {
 	return sameDialogStructure(left, right) && left.ChatID == right.ChatID &&
 		int64PtrEqual(left.PeerUserID, right.PeerUserID) &&
 		stringPtrEqual(left.Title, right.Title) &&
+		stringPtrEqual(left.Emoji, right.Emoji) &&
 		int64PtrEqual(left.LastMessageID, right.LastMessageID) &&
 		int64PtrEqual(left.SyncedThroughMessageID, right.SyncedThroughMessageID) &&
 		boolPtrEqual(left.ChatListHidden, right.ChatListHidden) &&
