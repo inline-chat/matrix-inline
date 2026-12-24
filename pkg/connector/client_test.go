@@ -622,6 +622,8 @@ func TestRateLimitRetryDelayUsesTypedHint(t *testing.T) {
 
 func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 	dialog := sidecar.DialogRecord{ChatID: 7, Emoji: stringPtr("🚀")}
+	inline := &fakeInline{t: t, dialogs: map[int64]sidecar.DialogRecord{7: dialog}}
+	var failLookup bool
 	var updated sidecar.UpdateChatInfoRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -642,15 +644,11 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 				t.Fatalf("notification request = %#v, want chat 7 none", request)
 			}
 		case "/rpc/state/chat":
-			var request sidecar.ChatStateRequest
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				t.Errorf("decode chat state request: %v", err)
-			}
-			if request.ChatID != 7 {
+			if failLookup {
 				http.Error(w, "unknown chat", http.StatusNotFound)
 				return
 			}
-			writeConnectorSidecarResult(t, w, "chat_state", sidecar.ChatStateSnapshot{ChatID: 7, Dialog: &dialog})
+			inline.ServeHTTP(w, r)
 			return
 		case "/rpc/chat/info":
 			if err := json.NewDecoder(r.Body).Decode(&updated); err != nil {
@@ -706,23 +704,28 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 		t.Fatalf("HandleMute() error = %v", err)
 	}
 	for _, test := range []struct {
-		name, chatID, input, wantName, wantErr string
-		cached                                 bool
+		name, cachedEmoji, input, wantName, wantTitle, wantErr string
+		failLookup                                             bool
 	}{
-		{"uncached", "7", "🚀 Renamed", "🚀 Renamed", "", false},
-		{"lookup failure", "8", "🚀 Renamed", "", "fetch Inline chat 8 state", false},
-		{"cached", "7", " 🚀 Renamed ", "🚀 Renamed", "", true},
-		{"no prefix", "7", " Renamed ", "Renamed", "", true},
-		{"no space", "7", "🚀Renamed", "🚀Renamed", "", true},
-		{"emoji only", "7", "🚀", "", "cannot be empty", true},
+		{"uncached", "", "🚀 Renamed", "🚀 Renamed", "Renamed", "", false},
+		{"lookup failure", "", "🚀 Renamed", "", "", "fetch Inline chat 7 state", true},
+		{"cached", "🚀", " 🚀 Renamed ", "🚀 Renamed", "Renamed", "", false},
+		{"no prefix", "🚀", " Renamed ", "Renamed", "Renamed", "", false},
+		{"no space", "🚀", "🚀Renamed", "🚀Renamed", "Renamed", "", false},
+		{"skin tone", "👍", "👍🏽 Renamed", "👍🏽 Renamed", "👍🏽 Renamed", "", false},
+		{"joined emoji", "👨", "👨‍💻 Renamed", "👨‍💻 Renamed", "👨‍💻 Renamed", "", false},
+		{"emoji only", "🚀", "🚀", "", "", "cannot be empty", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			failLookup = test.failLookup
 			client := &InlineClient{Sidecar: ic.Sidecar}
-			if test.cached {
-				client.rememberDialog(dialog)
+			synced := dialog
+			if test.cachedEmoji != "" {
+				synced.Emoji = stringPtr(test.cachedEmoji)
+				client.rememberDialog(synced)
 			}
 			updated = sidecar.UpdateChatInfoRequest{}
-			room := testPortal(test.chatID)
+			room := testPortal("7")
 			changed, err := client.HandleMatrixRoomName(context.Background(), &bridgev2.MatrixRoomName{
 				MatrixEventBase: bridgev2.MatrixEventBase[*event.RoomNameEventContent]{
 					Portal:  room,
@@ -738,10 +741,10 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 			if err != nil || !changed || room.Name != test.wantName || !room.NameSet {
 				t.Fatalf("rename = %v, %v, name %q/%v; want %q set", changed, err, room.Name, room.NameSet, test.wantName)
 			}
-			synced := dialog
 			synced.Title = updated.Title
-			if updated.ChatID != 7 || optionalStringValue(updated.Title) != "Renamed" || client.names.chatName(synced) != "🚀 Renamed" {
-				t.Errorf("updated chat %d title %q, want chat 7 Renamed syncing as 🚀 Renamed", updated.ChatID, optionalStringValue(updated.Title))
+			wantSync := optionalStringValue(synced.Emoji) + " " + test.wantTitle
+			if updated.ChatID != 7 || optionalStringValue(updated.Title) != test.wantTitle || client.names.chatName(synced) != wantSync {
+				t.Errorf("updated chat %d title %q, want chat 7 title %q syncing as %q", updated.ChatID, optionalStringValue(updated.Title), test.wantTitle, wantSync)
 			}
 		})
 	}

@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 
@@ -900,7 +902,14 @@ func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.
 	if err != nil {
 		return false, err
 	}
-	title := strings.TrimSpace(strings.TrimPrefix(name, optionalStringValue(dialog.Emoji)))
+	title := name
+	if rest, ok := strings.CutPrefix(name, optionalStringValue(dialog.Emoji)); ok {
+		// A mark, joiner or modifier can extend the prefix into a different emoji.
+		next, _ := utf8.DecodeRuneInString(rest)
+		if !unicode.In(next, unicode.M, unicode.Cf, unicode.Sk) {
+			title = strings.TrimSpace(rest)
+		}
+	}
 	if title == "" {
 		return false, fmt.Errorf("Inline thread names cannot be empty")
 	}
