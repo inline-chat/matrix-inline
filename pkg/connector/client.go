@@ -891,13 +891,19 @@ func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.
 	if msg.Portal == nil || msg.Portal.OtherUserID != "" {
 		return false, bridgev2.ErrRoomMetadataNotSupported
 	}
-	title := strings.TrimSpace(msg.Content.Name)
-	if title == "" {
+	name := strings.TrimSpace(msg.Content.Name)
+	if name == "" {
 		return false, fmt.Errorf("Inline thread names cannot be empty")
 	}
 	chatID, err := chatIDFromPortal(msg.Portal)
 	if err != nil {
 		return false, err
+	}
+	title := name
+	if dialog, ok := ic.cachedDialog(chatID); ok {
+		if emoji := optionalStringValue(dialog.Emoji); emoji != "" {
+			title = strings.TrimSpace(strings.TrimPrefix(name, emoji+" "))
+		}
 	}
 	if err := ic.Sidecar.UpdateChatInfo(ctx, sidecar.UpdateChatInfoRequest{
 		ChatID: chatID,
@@ -905,7 +911,7 @@ func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.
 	}); err != nil {
 		return false, inlineMutationError(actionChat, err)
 	}
-	msg.Portal.Name = title
+	msg.Portal.Name = name
 	msg.Portal.NameSet = true
 	return true, nil
 }

@@ -1504,3 +1504,38 @@ func mustConnectorJSON(t *testing.T, value any) json.RawMessage {
 func stringPtr(value string) *string {
 	return &value
 }
+
+func TestMatrixRoomNameKeepsChatEmojiOutOfTitle(t *testing.T) {
+	var request sidecar.UpdateChatInfoRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode update chat request: %v", err)
+		}
+		writeConnectorSidecarResult(t, w, "empty", struct{}{})
+	}))
+	defer server.Close()
+
+	ic := &InlineClient{Sidecar: sidecar.NewClient(server.URL)}
+	title, emoji := "Launch", "🚀"
+	dialog := sidecar.DialogRecord{ChatID: 7, Title: &title, Emoji: &emoji}
+	ic.rememberDialog(dialog)
+	portal := testPortal("7")
+	portal.Name = ic.names.chatName(dialog)
+	const renamed = "🚀 Launch v2"
+	changed, err := ic.HandleMatrixRoomName(context.Background(), &bridgev2.MatrixRoomName{
+		MatrixEventBase: bridgev2.MatrixEventBase[*event.RoomNameEventContent]{
+			Portal:  portal,
+			Content: &event.RoomNameEventContent{Name: renamed},
+		},
+	})
+	if err != nil || !changed {
+		t.Fatalf("HandleMatrixRoomName() = %v, %v; want true, nil", changed, err)
+	}
+	if got := optionalStringValue(request.Title); got != "Launch v2" {
+		t.Errorf("Inline title = %q, want Launch v2", got)
+	}
+	dialog.Title = request.Title
+	if got := ic.names.chatName(dialog); got != renamed || portal.Name != renamed {
+		t.Errorf("synced name = %q, portal name = %q, want %q", got, portal.Name, renamed)
+	}
+}
