@@ -185,6 +185,11 @@ func (srv *fixtureServer) register(mux *http.ServeMux) {
 	mux.HandleFunc("/fixture/sent", srv.handleFixtureSent)
 	mux.HandleFunc("/fixture/status", srv.handleFixtureStatus)
 	mux.HandleFunc("/fixture/push-message", srv.handleFixturePushMessage)
+	mux.HandleFunc("GET /fixture/file", func(w http.ResponseWriter, _ *http.Request) {
+		// A tiny payload makes a missed preflight check visible as an
+		// unexpected successful upload, without transferring a large file.
+		_, _ = w.Write([]byte("fixture"))
+	})
 	mux.HandleFunc("/fixture/delete-message", srv.handleFixtureDeleteMessage)
 }
 
@@ -592,7 +597,8 @@ func (srv *fixtureServer) handleFixturePushMessage(w http.ResponseWriter, r *htt
 		// Inline replays of a thread the account never opened.
 		Missed bool `json:"missed"`
 		// Quiet threads are discoverable only through the chat list.
-		Quiet bool `json:"quiet"`
+		Quiet            bool   `json:"quiet"`
+		DeclaredFileSize uint64 `json:"declared_file_size"`
 	}
 	if !decodeRequest(w, r, &req) || !srv.requireLogin(w) {
 		return
@@ -630,6 +636,16 @@ func (srv *fixtureServer) handleFixturePushMessage(w http.ResponseWriter, r *htt
 		SenderID:  req.SenderID,
 		Timestamp: req.Timestamp,
 		Content:   sidecar.MessageContent{Type: "text", Text: req.Text},
+	}
+	if req.DeclaredFileSize > 0 {
+		// Derive the file URL from our own listener. Never fetch a URL
+		// supplied by the test caller.
+		name := "fixture-upload-limit.txt"
+		record.Content = sidecar.MessageContent{
+			Type: "media", Kind: "document", Caption: &req.Text,
+			URL:      fmt.Sprintf("http://%s/fixture/file", r.Context().Value(http.LocalAddrContextKey)),
+			FileName: &name, SizeBytes: &req.DeclaredFileSize,
+		}
 	}
 	srv.history[req.ChatID] = append(srv.history[req.ChatID], record)
 	srv.setLastMessageIDLocked(req.ChatID, req.MessageID)

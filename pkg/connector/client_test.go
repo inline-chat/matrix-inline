@@ -1329,7 +1329,7 @@ func TestDownloadInlineMedia(t *testing.T) {
 	}))
 	defer server.Close()
 
-	data, err := downloadInlineMedia(context.Background(), server.URL+"/file.bin")
+	data, err := downloadInlineMedia(t.Context(), nil, sidecar.MessageContent{URL: server.URL + "/file.bin"})
 	if err != nil {
 		t.Fatalf("downloadInlineMedia() error = %v", err)
 	}
@@ -1339,7 +1339,7 @@ func TestDownloadInlineMedia(t *testing.T) {
 }
 
 func TestDownloadInlineMediaRejectsUnsupportedScheme(t *testing.T) {
-	if _, err := downloadInlineMedia(context.Background(), "file:///tmp/media.bin"); err == nil {
+	if _, err := downloadInlineMedia(t.Context(), nil, sidecar.MessageContent{URL: "file:///tmp/media.bin"}); err == nil {
 		t.Fatal("downloadInlineMedia() error = nil, want unsupported scheme error")
 	} else if !isPermanentMediaFailure(err) {
 		t.Fatalf("downloadInlineMedia() error = %v, want permanent classification", err)
@@ -1362,12 +1362,12 @@ func TestDownloadInlineMediaClassifiesPermanentAndRetryableHTTPFailures(t *testi
 	}))
 	defer server.Close()
 
-	_, err := downloadInlineMedia(context.Background(), server.URL+"/missing")
+	_, err := downloadInlineMedia(t.Context(), nil, sidecar.MessageContent{URL: server.URL + "/missing"})
 	if !isPermanentMediaFailure(err) {
 		t.Fatalf("404 error = %v, want permanent classification", err)
 	}
 
-	_, err = downloadInlineMedia(context.Background(), server.URL+"/retry")
+	_, err = downloadInlineMedia(t.Context(), nil, sidecar.MessageContent{URL: server.URL + "/retry"})
 	if err == nil || isPermanentMediaFailure(err) {
 		t.Fatalf("503 error = %v, want retryable classification", err)
 	}

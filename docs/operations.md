@@ -113,9 +113,18 @@ durable Matrix mapping. Live arrivals do not advance this frontier. On the first
 upgrade, legacy greatest-ID checkpoints are rechecked from the oldest source
 page; existing mappings retain their room/event IDs.
 
-Permanent media projection failures (invalid schemes, reviewed terminal 4xx,
-or the configured size ceiling) produce a stable Matrix unavailable notice and
-allow the lossless cursor to continue. Timeouts, 429, and 5xx remain retryable.
+When copying a file to Matrix, the bridge uses the smaller of 100 MiB and
+the homeserver's advertised upload limit. It checks the declared size before
+downloading and bounds the bytes read even when the size is missing or wrong.
+Direct media does not upload to Matrix and keeps the 100 MiB bridge limit.
+
+Permanent failures such as an unsupported URL, a missing source file, a local
+size refusal, or a Matrix or proxy HTTP 413 produce one unavailable notice
+with the caption. The bridge saves that notice as the message and continues.
+Timeouts, 429, 5xx and 413 with `Retry-After` remain retryable.
+Keep `homeserver.async_media` off (the default) to observe the final upload
+result. With background uploads the framework may already have returned a
+media link when the server refuses the bytes.
 
 See [bridge semantics](bridge-semantics.md) for workspace navigation, room repair,
 rich messages, bot buttons, read projection and protocol upgrade details.
