@@ -154,8 +154,10 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 	var body strings.Builder
 	units := int64(0)
 	write := func(value string) { body.WriteString(value); units += int64(utf16Length(value)) }
+	// Keep an initial paragraph inside its cell instead of breaking the row.
+	cellStart := int64(-1)
 	newline := func() {
-		if body.Len() > 0 && !strings.HasSuffix(body.String(), "\n") {
+		if units != cellStart && body.Len() > 0 && !strings.HasSuffix(body.String(), "\n") {
 			write("\n")
 		}
 	}
@@ -172,6 +174,15 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			return fmt.Errorf("Matrix formatted text nesting is too deep")
 		}
 		if node.Type == xhtml.TextNode {
+			if node.Parent != nil && !inPre {
+				switch node.Parent.Data {
+				case "table", "thead", "tbody", "tfoot", "tr", "colgroup":
+					// Source indentation between structural elements isn't a cell.
+					if strings.TrimSpace(node.Data) == "" {
+						return nil
+					}
+				}
+			}
 			last := 0
 			if !skipLinks && messageLink != nil {
 				// inline-client refuses more than 1,024 entities.
@@ -197,7 +208,11 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		case "script", "style", "mx-reply":
 			return nil
 		}
+		customEmoji := false
 		for _, a := range node.Attr {
+			if a.Key == "data-mx-emoticon" {
+				customEmoji = true
+			}
 			if a.Key == "data-mx-forwarded-notice" {
 				// The bridge's own "Forwarded from" line, back in an edit.
 				return nil
@@ -209,7 +224,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			return nil
 		}
 		heading := len(tag) == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6'
-		block := heading || tag == "p" || tag == "div" || tag == "blockquote" || tag == "li" || tag == "pre" || tag == "ul" || tag == "ol"
+		block := heading || tag == "table" || tag == "caption" || tag == "tr" || tag == "p" || tag == "div" || tag == "blockquote" || tag == "li" || tag == "pre" || tag == "ul" || tag == "ol"
 		if block {
 			newline()
 		}
@@ -222,6 +237,18 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			return ""
 		}
 		switch tag {
+		case "img":
+			// Inline has no embedded Matrix images. Keep the visible label
+			// as literal text, without resolving the image URL or parsing HTML.
+			label := attr("alt")
+			if customEmoji && strings.TrimSpace(label) == "" {
+				label = attr("title")
+				if strings.TrimSpace(label) == "" {
+					label = ":unnamed-emoji:"
+				}
+			}
+			write(label)
+			return nil
 		case "ul", "ol":
 			list := openList{ordered: tag == "ol", next: 1}
 			if n, err := strconv.Atoi(attr("start")); err == nil && list.ordered {
@@ -297,10 +324,20 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 				}
 			}
 		}
+		cells := 0
 		for child := node.FirstChild; child != nil; child = child.NextSibling {
+			previousStart := cellStart
+			if tag == "tr" && child.Type == xhtml.ElementNode && (child.Data == "th" || child.Data == "td") {
+				if cells > 0 {
+					write("\t")
+				}
+				cells++
+				cellStart = units
+			}
 			if err := walk(child, depth+1, inPre || tag == "pre", skipLinks || tag == "pre" || tag == "code" || tag == "a"); err != nil {
 				return err
 			}
+			cellStart = previousStart
 		}
 		entity.Length = units - start
 		if entity.Kind != "" && entity.Length > 0 {
@@ -309,7 +346,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 				return fmt.Errorf("Matrix formatted text has too many entities")
 			}
 		}
-		if block && node.NextSibling != nil {
+		if block && tag != "tr" && node.NextSibling != nil {
 			newline()
 		}
 		if units > maxInlineTextUTF16Units {
@@ -317,9 +354,14 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		}
 		return nil
 	}
-	for _, node := range nodes {
+	for i, node := range nodes {
 		if err := walk(node, 0, false, false); err != nil {
 			return "", nil, err
+		}
+		// ParseFragment detaches its top-level nodes, so a table here
+		// has no NextSibling even when more text follows.
+		if node.DataAtom == atom.Table && i+1 < len(nodes) {
+			newline()
 		}
 	}
 	text = body.String()

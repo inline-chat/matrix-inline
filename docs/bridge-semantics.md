@@ -231,7 +231,10 @@ A Matrix reply whose original message isn't bridged fails with a status instead
 of being sent without its quote.
 
 Blockquotes bridge both ways. Matrix lists become written markers (`•`, `1.`)
-indented by nesting, and headings become bold lines. A Matrix location is sent
+indented by nesting, and headings become bold lines. Matrix tables become text
+with tabs between cells and line breaks between rows. Custom emoji keep their
+text label. The bridge never downloads an inline image to read its label.
+A Matrix location is sent
 as an Apple Maps link with its description; a contact card keeps its file and
 gets a caption with the name, phone numbers and emails. Reactions use the
 fully-qualified emoji form. A bot message's buttons are listed under its text;

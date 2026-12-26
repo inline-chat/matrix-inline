@@ -185,7 +185,7 @@ func validatePortalEventDelivery(cfg *bridgeconfig.BridgeConfig) error {
 }
 
 func (ic *InlineConnector) GetBridgeInfoVersion() (info, capabilities int) {
-	return 2, 1
+	return 2, 2
 }
 
 func (ic *InlineConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilities {

@@ -49,6 +49,11 @@ func TestRoomCapabilitiesOnlyAdvertiseWhatInlineAccepts(t *testing.T) {
 		if features.CustomEmojiReactions {
 			t.Fatal("custom emoji reactions advertised; Inline accepts a single Unicode emoji only")
 		}
+		for _, feature := range []event.FormattingFeature{event.FmtCustomEmoji, event.FmtTable} {
+			if features.Formatting[feature] != event.CapLevelPartialSupport {
+				t.Errorf("text fallback for %s not advertised", feature)
+			}
+		}
 		if features.Thread != event.CapLevelFullySupported {
 			t.Fatalf("thread capability = %v, want fully supported", features.Thread)
 		}
