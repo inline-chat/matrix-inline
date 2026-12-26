@@ -602,37 +602,20 @@ func (ic *InlineClient) bridgedReplies(ctx context.Context, place chatPlace, cha
 // convertForPlace converts a message for where it goes. echoPending is set
 // instead when Matrix may already show it.
 func (ic *InlineClient) convertForPlace(place chatPlace, echoPending *bool) func(context.Context, *bridgev2.Portal, bridgev2.MatrixAPI, sidecar.MessageRecord) (*bridgev2.ConvertedMessage, error) {
-	if !place.threaded() {
-		return convertInlineMessage
-	}
 	return func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data sidecar.MessageRecord) (*bridgev2.ConvertedMessage, error) {
-		// Fetched history doesn't say which Matrix send a message came from, so
-		// this could be one Matrix already shows. Its own echo settles that.
-		if data.IsOutgoing && data.Transaction == nil && ic.hasPendingThreadSend(place) {
+		// Check inside the portal queue. A concurrent Matrix send may
+		// have registered its transaction since this event was queued.
+		if _, pending := ic.pendingEcho(place, data); pending {
 			*echoPending = true
 			return nil, bridgev2.ErrIgnoringRemoteEvent
 		}
 		converted, err := convertInlineMessage(ctx, portal, intent, data)
-		if err != nil {
-			return nil, err
+		if err == nil && place.threaded() {
+			root := place.threadRoot
+			converted.ThreadRoot = &root
 		}
-		root := place.threadRoot
-		converted.ThreadRoot = &root
-		return converted, nil
+		return converted, err
 	}
-}
-
-func (ic *InlineClient) hasPendingThreadSend(place chatPlace) bool {
-	ic.pendingSendsMu.Lock()
-	defer ic.pendingSendsMu.Unlock()
-	for _, pending := range ic.pendingSends {
-		if pending.msg != nil && pending.msg.Portal != nil && pending.msg.Portal.PortalKey == place.key &&
-			pending.msg.ThreadRoot != nil && threadRootID(pending.msg.ThreadRoot) == place.threadRoot &&
-			time.Since(pending.since) < pendingSendTimeout {
-			return true
-		}
-	}
-	return false
 }
 
 // threadRootID is the root of the thread a message starts or belongs to.

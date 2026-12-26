@@ -171,7 +171,11 @@ func (ic *InlineClient) deliverReplyHistory(ctx context.Context, child int64, re
 	newest := replies[len(replies)-1].MessageID
 	if checkpoint == 0 {
 		for _, reply := range replies {
-			if err := eventHandlingResultError("reply", ic.queueInlineMessage(ctx, reply)); err != nil {
+			result, pending := ic.projectInlineMessage(ctx, reply)
+			if pending {
+				return nil
+			}
+			if err := eventHandlingResultError("reply", result); err != nil {
 				return err
 			}
 		}

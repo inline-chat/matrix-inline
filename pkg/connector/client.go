@@ -651,7 +651,7 @@ func (ic *InlineClient) matrixSendResponse(msg *bridgev2.MatrixMessage, chatID i
 			Metadata:  matrixSentMetadata(msg.Content, sentText),
 		}
 		msg.AddPendingToSave(pending, txnID, nil)
-		ic.trackPendingSend(txnID, msg)
+		ic.trackPendingSend(txnID, msg, chatID)
 		return &bridgev2.MatrixMessageResponse{DB: pending, Pending: true}, nil
 	case sidecar.TransactionCompleted:
 		if mutation.MessageID == nil {
@@ -1757,13 +1757,21 @@ func (ic *InlineClient) syncRecentHistory(ctx context.Context, dialog sidecar.Di
 		return left.MessageID < right.MessageID
 	})
 
+	var deferred bool
 	for _, msg := range page.Messages {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := eventHandlingResultError("Inline history message", ic.queueInlineMessage(ctx, msg)); err != nil {
+		result, pending := ic.projectInlineMessage(ctx, msg)
+		if err := eventHandlingResultError("Inline history message", result); err != nil {
 			return err
 		}
+		deferred = deferred || pending
+	}
+	if deferred {
+		// Retry this page after confirmation. Other messages on the page
+		// can still arrive now and will be deduplicated by their saved IDs.
+		return nil
 	}
 	if len(page.Messages) == 0 {
 		if page.HasMore {
@@ -2114,12 +2122,20 @@ func (ic *InlineClient) backfillChatMessages(ctx context.Context, portal *bridge
 			Sender:   makeUserID(strconv.FormatInt(record.SenderID, 10)),
 			IsFromMe: record.IsOutgoing,
 		}
+		txnID := transactionIDForMessage(record)
 		var intent bridgev2.MatrixAPI
 		if portal != nil && portal.Bridge != nil {
 			if existing, err := portal.Bridge.DB.Message.GetFirstPartByID(ctx, portal.Receiver, messageID); err != nil {
 				return nil, "", fmt.Errorf("check backfill message %s: %w", messageID, err)
 			} else if existing != nil {
 				continue
+			}
+			// Batch backfill can bypass the portal's transaction matching.
+			// Retrying the whole page leaves its cursor intact.
+			var pending bool
+			txnID, pending = ic.pendingEcho(chatPlace{key: portal.PortalKey, threadRoot: threadRoot}, record)
+			if pending {
+				return nil, "", errors.New("Inline backfill is waiting for a Matrix send confirmation")
 			}
 			var ok bool
 			intent, ok = portal.GetIntentFor(ctx, sender, ic.UserLogin, bridgev2.RemoteEventMessage)
@@ -2139,7 +2155,7 @@ func (ic *InlineClient) backfillChatMessages(ctx context.Context, portal *bridge
 			ConvertedMessage: converted,
 			Sender:           sender,
 			ID:               messageID,
-			TxnID:            transactionIDForMessage(record),
+			TxnID:            txnID,
 			Timestamp:        inlineTimestamp(record.Timestamp),
 
 			ShouldBackfillThread: withThread,
@@ -3667,34 +3683,44 @@ func eventHandlingResultError(kind string, result bridgev2.EventHandlingResult) 
 }
 
 func (ic *InlineClient) queueInlineMessage(ctx context.Context, msg sidecar.MessageRecord) bridgev2.EventHandlingResult {
+	// Live events must let the confirmation behind them through. Only a
+	// history scan needs to hold its coverage checkpoint at a pending echo.
+	result, _ := ic.projectInlineMessage(ctx, msg)
+	return result
+}
+
+// projectInlineMessage reports whether delivery is deferred for a pending send.
+func (ic *InlineClient) projectInlineMessage(ctx context.Context, msg sidecar.MessageRecord) (bridgev2.EventHandlingResult, bool) {
 	if msg.ChatID <= 0 || msg.MessageID <= 0 {
-		return bridgev2.EventHandlingResultFailed.WithError(errors.New("invalid Inline message identity"))
+		return bridgev2.EventHandlingResultFailed.WithError(errors.New("invalid Inline message identity")), false
 	}
 	place, bridged, err := ic.placeMessage(ctx, msg.ChatID, msg.MessageID)
 	if err != nil {
-		return bridgev2.EventHandlingResultFailed.WithError(err)
+		return bridgev2.EventHandlingResultFailed.WithError(err), false
 	}
 	if place.waiting {
-		return bridgev2.EventHandlingResultIgnored
+		return bridgev2.EventHandlingResultIgnored, false
 	}
-	if place.threaded() && !bridged && msg.Transaction == nil {
-		// A thread starts with its original message's update, which brings every
-		// reply in order. Inline also resends each chat's latest message when it
-		// connects; on its own that would drop one old reply into every thread.
-		if replies, err := ic.bridgedReplies(ctx, place, msg.ChatID); err != nil {
-			return bridgev2.EventHandlingResultFailed.WithError(err)
-		} else if len(replies) == 0 || ic.threadBehind(msg.ChatID) {
-			return bridgev2.EventHandlingResultIgnored
+	if place.threaded() && !bridged {
+		if txnID, pending := ic.pendingEcho(place, msg); txnID == "" {
+			// A thread starts with its original message's update, which brings every
+			// reply in order. Inline also resends each chat's latest message when it
+			// connects; on its own that would drop one old reply into every thread.
+			if replies, err := ic.bridgedReplies(ctx, place, msg.ChatID); err != nil {
+				return bridgev2.EventHandlingResultFailed.WithError(err), false
+			} else if len(replies) == 0 || ic.threadBehind(msg.ChatID) {
+				return bridgev2.EventHandlingResultIgnored, pending
+			}
 		}
 	}
 	result, echoPending := ic.deliverInlineMessage(ctx, place, msg)
 	if !historyDeliveryAccepted(result) || echoPending {
-		return result
+		return result, echoPending
 	}
 	if err := ic.syncReplyThread(ctx, msg); err != nil {
-		return bridgev2.EventHandlingResultFailed.WithError(err)
+		return bridgev2.EventHandlingResultFailed.WithError(err), false
 	}
-	return result
+	return result, false
 }
 
 // deliverInlineMessage puts a message in its place and checks that it got there.
@@ -3702,6 +3728,7 @@ func (ic *InlineClient) queueInlineMessage(ctx context.Context, msg sidecar.Mess
 func (ic *InlineClient) deliverInlineMessage(ctx context.Context, place chatPlace, msg sidecar.MessageRecord) (result bridgev2.EventHandlingResult, echoPending bool) {
 	evt := ic.remoteMessageEvent(msg)
 	evt.PortalKey = place.key
+	evt.TransactionID, _ = ic.pendingEcho(place, msg)
 	evt.CreatePortal = !place.threaded()
 	evt.ConvertMessageFunc = ic.convertForPlace(place, &echoPending)
 	result = ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, evt)
@@ -3712,6 +3739,9 @@ func (ic *InlineClient) deliverInlineMessage(ctx context.Context, place chatPlac
 	// an ignored event can mean either an existing message or a missing room.
 	if err := ic.verifyMessageDelivery(ctx, msg.ChatID, msg.MessageID); err != nil {
 		return bridgev2.EventHandlingResultFailed.WithError(err), false
+	}
+	if evt.TransactionID != "" {
+		ic.takePendingSend(evt.TransactionID)
 	}
 	// Live delivery never advances the historical coverage frontier.
 	return result, false
@@ -3871,7 +3901,6 @@ func (ic *InlineClient) remoteMessageEvent(msg sidecar.MessageRecord) *simpleven
 		},
 		Data:               msg,
 		ID:                 makeMessageID(msg.ChatID, msg.MessageID),
-		TransactionID:      transactionIDForMessage(msg),
 		ConvertMessageFunc: convertInlineMessage,
 		HandleExistingFunc: upsertExistingInlineMessage,
 		ConvertEditFunc:    convertInlineMessageEdit,

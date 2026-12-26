@@ -365,7 +365,7 @@ func TestUnconfirmedSendWaitsForInlineAndFailsWithIt(t *testing.T) {
 	if got := len(matrix.recordedStatuses()); got != 1 {
 		t.Fatalf("completed send sent %d extra statuses; its echo resolves it", got-1)
 	}
-	if _, ok := ic.takePendingSend("sdk-send-done"); ok {
-		t.Fatal("completed send still tracked")
+	if _, ok := ic.takePendingSend("sdk-send-done"); !ok {
+		t.Fatal("completion released the history guard before the echo")
 	}
 }

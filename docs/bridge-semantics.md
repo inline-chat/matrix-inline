@@ -353,9 +353,12 @@ because its sender's clock is off. Backfill itself does not mark the room read.
 
 A send that Inline hasn't confirmed when the request returns stays pending
 until Inline's copy of the message arrives or the transaction fails, for at most
-two minutes. Inline's copy of text sent or edited from Matrix is recorded as the
-baseline rather than shown as an edit; only text Inline changed afterwards
-arrives as an edit.
+two minutes. Until the transaction identifies the message, history can
+defer untagged outgoing messages in that same chat and thread. The bridge
+keeps the previous history checkpoint and matches the original Matrix event
+by transaction or confirmed Inline ID. Incoming messages still arrive.
+Inline’s copy of text sent or edited from Matrix sets the baseline. Only
+later changes in Inline appear as edits.
 
 A failing source event is replayed with backoff rather than skipped. An update
 for a message that is no longer in history, or a profile update for a user not

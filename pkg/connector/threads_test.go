@@ -1668,3 +1668,196 @@ func TestThreadBackfillRejectsAnotherPortalAndStaleRoute(t *testing.T) {
 		}
 	}
 }
+
+func TestUnconfirmedMainMessageKeepsOriginalEvent(t *testing.T) {
+	for _, order := range []string{"history first", "echo first", "completion first", "delayed echo"} {
+		t.Run(order, func(t *testing.T) {
+			b := newThreadBridge(t)
+			ctx := t.Context()
+			b.inline.sendState = sidecar.TransactionSent
+			send := b.matrixReply("$mine", nil)
+			send.ThreadRoot = nil
+			send.Content.RelatesTo = nil
+			response, err := b.HandleMatrixMessage(ctx, send)
+			if err != nil || !response.Pending {
+				t.Fatalf("send: %v", err)
+			}
+			mine := textMessage(7, 12, 2000)
+			mine.Content.Text = send.Content.Body
+			mine.IsOutgoing = true
+			mine.SenderID = 42
+			echo := mine
+			echo.Transaction = &sidecar.TransactionIdentity{TransactionID: "txn1", FinalMessageID: int64Ptr(12)}
+			completed := sidecar.ClientEvent{Type: "TransactionChanged", TransactionChanged: &sidecar.TransactionEvent{Identity: *echo.Transaction, State: string(sidecar.TransactionCompleted)}}
+			if order == "echo first" {
+				b.stored(echo)
+			}
+			if order == "completion first" {
+				b.handle(completed)
+			}
+			b.inline.messages[7] = []sidecar.MessageRecord{mine}
+			dialog := sidecar.DialogRecord{ChatID: 7, LastMessageID: int64Ptr(12), StructureKnown: true}
+			if err := b.syncRecentHistory(ctx, dialog); err != nil {
+				t.Fatal(err)
+			}
+			if order == "delayed echo" {
+				b.handle(completed)
+				b.stored(mine)
+			}
+			if seen := b.matrix.out.take(); len(seen) != 0 {
+				t.Errorf("history copied the Matrix send %d times", len(seen))
+			}
+			if order == "history first" && b.historyCheckpoint(7) >= 12 {
+				t.Error("checkpoint advanced over a pending echo")
+			}
+			if order != "echo first" {
+				b.stored(echo)
+			}
+			if order == "history first" || order == "echo first" {
+				b.handle(completed)
+			}
+			if err := b.syncRecentHistory(ctx, dialog); err != nil {
+				t.Fatal(err)
+			}
+			if events := b.matrix.out.take(); len(events) != 0 {
+				t.Errorf("received %d additional events", len(events))
+			}
+			saved, err := b.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, "42", makeMessageID(7, 12))
+			if err != nil || saved == nil || saved.MXID != "$mine" || saved.ThreadRoot != "" || b.historyCheckpoint(7) != 12 {
+				var id id.EventID
+				if saved != nil {
+					id = saved.MXID
+				}
+				t.Fatalf("mapped to %q with checkpoint %d (err %v)", id, b.historyCheckpoint(7), err)
+			}
+		})
+	}
+}
+
+func TestPendingSendsWithSameTextAndOnlyAnIDConfirmation(t *testing.T) {
+	b := newThreadBridge(t)
+	ctx := t.Context()
+	b.inline.sendState = sidecar.TransactionAcked
+	for _, eventID := range []id.EventID{"$a", "$b"} {
+		msg := b.matrixReply(eventID, nil)
+		msg.ThreadRoot, msg.Content.RelatesTo = nil, nil
+		resp, err := b.HandleMatrixMessage(ctx, msg)
+		if err != nil || !resp.Pending {
+			t.Fatalf("send: %v", err)
+		}
+	}
+	// A native client used the same text at the same time. Someone else
+	// also sent an incoming message on this history page.
+	for i := int64(12); i <= 15; i++ {
+		msg := textMessage(7, i, 2000)
+		if i != 13 {
+			msg.IsOutgoing, msg.SenderID, msg.Content.Text = true, 42, "from Matrix"
+		}
+		b.inline.messages[7] = append(b.inline.messages[7], msg)
+	}
+	dialog := sidecar.DialogRecord{ChatID: 7, LastMessageID: int64Ptr(15), StructureKnown: true}
+	if page, err := b.FetchMessages(ctx, bridgev2.FetchMessagesParams{Portal: b.room, Forward: true, Count: 10}); err == nil || page != nil {
+		t.Fatal("batch backfill advanced through an unconfirmed send")
+	}
+	mustNoError(t)(b.syncRecentHistory(ctx, dialog))
+	if events := b.matrix.out.take(); len(events) != 1 || events[0].message.Body != "7/13" || b.historyCheckpoint(7) >= 12 {
+		t.Fatalf("expected only the incoming message, got %+v and checkpoint %d", events, b.historyCheckpoint(7))
+	}
+	for i, n := range []int64{14, 12} {
+		// Retry outcomes can have only the transaction and ID. Confirm
+		// in an order unrelated to the two Matrix timestamps.
+		txn := sidecar.TransactionIdentity{TransactionID: fmt.Sprintf("txn%d", i+1), FinalMessageID: &n}
+		b.handle(sidecar.ClientEvent{Type: "TransactionChanged", TransactionChanged: &sidecar.TransactionEvent{Identity: txn, State: string(sidecar.TransactionCompleted)}})
+		b.handle(sidecar.ClientEvent{Type: "MessageUpserted", MessageUpserted: &sidecar.MessageIDEvent{ChatID: 7, MessageID: n}})
+		stored, err := b.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, "42", makeMessageID(7, n))
+		if err != nil || stored == nil || stored.MXID != []id.EventID{"$a", "$b"}[i] {
+			t.Fatalf("wrong event for %d: %+v, %v", n, stored, err)
+		}
+	}
+	mustNoError(t)(b.syncRecentHistory(ctx, dialog))
+	if events := b.matrix.out.take(); len(events) != 1 || events[0].message.Body != "from Matrix" || b.historyCheckpoint(7) != 15 {
+		t.Fatalf("native client message missing or duplicate send, got %+v and checkpoint %d", events, b.historyCheckpoint(7))
+	}
+	if page, err := b.FetchMessages(ctx, bridgev2.FetchMessagesParams{Portal: b.room, Forward: true, Count: 10}); err != nil || len(page.Messages) != 0 {
+		t.Fatalf("backfill repeated confirmed messages: %+v / %v", page, err)
+	}
+}
+
+func TestPendingSendDoesNotBlockAnotherPlaceOrFailedSend(t *testing.T) {
+	for _, thread := range []bool{false, true} {
+		b := newThreadBridge(t)
+		b.inline.sendState = sidecar.TransactionSent
+		send := b.matrixReply("$pending", nil)
+		if !thread {
+			send.ThreadRoot, send.Content.RelatesTo = nil, nil
+		}
+		_, err := b.HandleMatrixMessage(t.Context(), send)
+		mustNoError(t)(err)
+		main := chatPlace{key: b.room.PortalKey}
+		reply := chatPlace{key: b.room.PortalKey, threadRoot: makeMessageID(7, 11)}
+		mine := textMessage(7, 12, 2000)
+		mine.IsOutgoing = true
+		child := textMessage(70, 1, 2000)
+		child.IsOutgoing = true
+		_, mainPending := b.pendingEcho(main, mine)
+		_, replyPending := b.pendingEcho(reply, child)
+		if mainPending == thread || replyPending != thread {
+			t.Fatalf("thread=%t: main pending %t, reply pending %t", thread, mainPending, replyPending)
+		}
+		if _, pending := b.pendingEcho(main, child); pending {
+			t.Fatal("blocked a different chat")
+		}
+		if _, pending := b.pendingEcho(reply, mine); pending {
+			t.Fatal("blocked a different root")
+		}
+		b.handle(sidecar.ClientEvent{Type: "TransactionChanged", TransactionChanged: &sidecar.TransactionEvent{
+			Identity: sidecar.TransactionIdentity{TransactionID: "txn1"}, State: string(sidecar.TransactionFailed)}})
+		_, mainPending = b.pendingEcho(main, mine)
+		_, replyPending = b.pendingEcho(reply, child)
+		if mainPending || replyPending {
+			t.Fatal("failed transaction kept history pending")
+		}
+	}
+}
+
+func TestTaggedMainRoomEventCannotConsumeThreadConfirmation(t *testing.T) {
+	b := newThreadBridge(t)
+	b.inline.sendState = sidecar.TransactionSent
+	send := b.matrixReply("$pending", nil)
+	_, err := b.HandleMatrixMessage(t.Context(), send)
+	mustNoError(t)(err)
+	wrong := textMessage(7, 12, 2000)
+	wrong.IsOutgoing = true
+	wrong.Transaction = &sidecar.TransactionIdentity{TransactionID: "txn1"}
+	b.stored(wrong)
+	if events := b.matrix.out.take(); len(events) != 1 || events[0].message.Body != "7/12" {
+		t.Errorf("wrong chat took the pending event, got %d room messages", len(events))
+	}
+	echo := b.reply(71, 2001)
+	echo.Content.Text, echo.IsOutgoing, echo.Transaction = send.Content.Body, true, wrong.Transaction
+	b.stored(echo)
+	b.wantReplies()
+	row, err := b.UserLogin.Bridge.DB.Message.GetFirstPartByID(t.Context(), "42", makeMessageID(70, 71))
+	if err != nil || row == nil || row.MXID != "$pending" || row.ThreadRoot != makeMessageID(7, 11) {
+		t.Fatalf("reply lost its link to the original event, %v", err)
+	}
+}
+
+func TestFirstThreadSendWithIDOnlyConfirmation(t *testing.T) {
+	b := newThreadBridge(t)
+	b.inline.sendState = sidecar.TransactionSent
+	send := b.matrixReply("$pending", nil)
+	_, err := b.HandleMatrixMessage(t.Context(), send)
+	mustNoError(t)(err)
+	b.reply(71, 2000)
+	b.inline.messages[70][0].IsOutgoing = true
+	b.inline.messages[70][0].Content.Text = send.Content.Body
+	txn := sidecar.TransactionIdentity{TransactionID: "txn1", FinalMessageID: int64Ptr(71)}
+	b.handle(sidecar.ClientEvent{Type: "TransactionChanged", TransactionChanged: &sidecar.TransactionEvent{Identity: txn, State: string(sidecar.TransactionCompleted)}})
+	b.handle(sidecar.ClientEvent{Type: "MessageUpserted", MessageUpserted: &sidecar.MessageIDEvent{ChatID: 70, MessageID: 71}})
+	b.wantReplies()
+	row, err := b.UserLogin.Bridge.DB.Message.GetFirstPartByID(t.Context(), "42", makeMessageID(70, 71))
+	if err != nil || row == nil || row.MXID != "$pending" || row.ThreadRoot != makeMessageID(7, 11) {
+		t.Fatalf("reply lost its link to the original event, %v", err)
+	}
+}
