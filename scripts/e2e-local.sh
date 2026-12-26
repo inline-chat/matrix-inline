@@ -415,19 +415,16 @@ function matrix_login_token {
 
 function matrix_auth_json {
 	local token=$1 method=$2 path=$3 body=${4:-}
-	if [[ -n "${body}" ]]; then
-		curl -fsS \
-			-X "${method}" \
-			-H "Authorization: Bearer ${token}" \
-			-H "Content-Type: application/json" \
-			-d "${body}" \
-			"${HOMESERVER_ADDRESS}${path}"
-	else
-		curl -fsS \
-			-X "${method}" \
-			-H "Authorization: Bearer ${token}" \
-			"${HOMESERVER_ADDRESS}${path}"
+	local -a args=(-fsS -X "${method}" -H "Authorization: Bearer ${token}")
+	if [[ "${method}" == PUT && "${path}" == */send/m.room.message/* ]]; then
+		# Synapse rate-limits bursts of commands. Respect Retry-After and
+		# retry only a send with the same Matrix transaction ID.
+		args+=(--retry 5 --retry-max-time 60)
 	fi
+	if [[ -n "${body}" ]]; then
+		args+=(-H "Content-Type: application/json" -d "${body}")
+	fi
+	curl "${args[@]}" "${HOMESERVER_ADDRESS}${path}"
 }
 
 function test_user_mxid {
@@ -465,11 +462,7 @@ function create_management_room {
 
 function send_matrix_text {
 	local token=$1 room_id=$2 body=$3
-	local txn send_body encoded_room
-	txn="e2e-$(date +%s%N)"
-	send_body=$(jq -nc --arg body "${body}" '{msgtype:"m.text", body:$body}')
-	encoded_room=$(uri_encode "${room_id}")
-	matrix_auth_json "${token}" PUT "/_matrix/client/v3/rooms/${encoded_room}/send/m.room.message/${txn}" "${send_body}" >/dev/null
+	send_matrix_content "${token}" "${room_id}" "$(jq -nc --arg body "${body}" '{msgtype:"m.text", body:$body}')"
 }
 
 function matrix_join_room {
@@ -705,10 +698,8 @@ function fixture_ensure_login {
 
 function fixture_prepare_logged_in_portals {
 	local token=$1 bot_mxid=$2
-	local room_id dm_room group_room
-	echo "==> Creating fixture management room with ${bot_mxid}"
-	room_id=$(create_management_room "${token}" "${bot_mxid}" "matrix-inline fixture management")
-	wait_for_bot_message "${token}" "${room_id}" "${bot_mxid}" "Inline bridge bot|management room|Use .*help"
+	local dm_room group_room
+	check_management_room "${token}" "${bot_mxid}"
 	fixture_ensure_login "${token}"
 
 	echo "==> Waiting for fixture portals and backfilled messages"
@@ -725,20 +716,23 @@ function fixture_prepare_logged_in_portals {
 
 function smoke {
 	start
+	local token bot_localpart
+	token=$(matrix_login_token)
+	bot_localpart=$(bridge_config_value appservice.bot.username)
+	check_management_room "${token}" "@${bot_localpart}:${SERVER_NAME}"
+}
 
+function check_management_room {
+	local token=$1 bot_mxid=$2 room_id
 	echo "==> Checking adapter and any existing test login"
 	local result expected
 	result=$(check_adapter)
 	echo "${result}" | jq .
 	expected="not logged in"
 	if jq -e '.login' >/dev/null <<<"${result}"; then
-		expected='Inline'
+		# Match a login entry, never the greeting from the Inline bridge bot.
+		expected='[(]Inline[)] -'
 	fi
-
-	local token bot_localpart bot_mxid room_id
-	token=$(matrix_login_token)
-	bot_localpart=$(bridge_config_value appservice.bot.username)
-	bot_mxid="@${bot_localpart}:${SERVER_NAME}"
 
 	echo "==> Creating management room with ${bot_mxid}"
 	room_id=$(create_management_room "${token}" "${bot_mxid}" "matrix-inline e2e management")
@@ -752,7 +746,7 @@ function smoke {
 }
 
 function live_assert_logged_in_adapter {
-	local result dialog_count message_count token bot_localpart bot_mxid room_id
+	local result dialog_count message_count token=${1:-} bot_localpart bot_mxid room_id
 	echo "==> Checking this user's Inline login, profile and adapter requests"
 	result=$(check_adapter --live --dialogs "${MATRIX_INLINE_E2E_DIALOG_LIMIT:-20}" --history "${MATRIX_INLINE_E2E_HISTORY_LIMIT:-5}")
 	echo "${result}" | jq .
@@ -763,7 +757,9 @@ function live_assert_logged_in_adapter {
 		return 1
 	fi
 
-	token=$(matrix_login_token)
+	if [[ -z "${token}" ]]; then
+		token=$(matrix_login_token)
+	fi
 	bot_localpart=$(bridge_config_value appservice.bot.username)
 	bot_mxid="@${bot_localpart}:${SERVER_NAME}"
 
@@ -813,7 +809,7 @@ function fixture_check {
 	dm_room="${FIXTURE_DM_ROOM}"
 
 	# Exercise the same account checks as a live login against the fixture.
-	live_assert_logged_in_adapter
+	live_assert_logged_in_adapter "${token}"
 
 	echo "==> Sending Matrix outbound message through DM portal"
 	initial_sent_count=$(fixture_sent_count)
