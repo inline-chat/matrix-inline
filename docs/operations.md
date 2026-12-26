@@ -96,8 +96,14 @@ database is restored behind the Matrix database, the adapter rotates to a new
 generation and returns a structured reset. The Go bridge then performs
 authoritative reconciliation and atomically replaces its saved cursor before
 resuming replay. Protocol v8 requires the Go bridge and Rust sidecar to be
-upgraded together. Events an older sidecar stored replay under the current
-version, since protocol changes only add optional fields.
+upgraded together. Stored events replay under the current version.
+
+The adapter and bridge allow 8 MiB per live or replayed WebSocket event,
+including JSON escaping and metadata. For a larger message the adapter sends
+its chat and message IDs at the same sequence. The bridge fetches the message
+over HTTP. Other oversized durable events request state reconciliation.
+The bridge only acknowledges the sequence after successful recovery. Matrix
+event size limits still apply to the displayed text.
 
 Dialog reconciliation uses stable chat-ID keyset pagination and persists its
 next cursor in login metadata. Activity reordering cannot skip rows, and large

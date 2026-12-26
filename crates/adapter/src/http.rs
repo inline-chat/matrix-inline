@@ -26,11 +26,11 @@ use axum::{
 };
 use inline_client::{
     AuthStartRequest, AuthVerifyRequest, ChatParticipantsRequest, ClientCommandError,
-    ClientErrorCategory, ClientRequestError, ClientStatus, ConnectRequest, CreateDmRequest,
-    CreateReplyThreadRequest, CreateThreadRequest, DeleteMessageRequest, DialogsRequest,
-    EditMessageRequest, HistoryRequest, InlineClient, PinMessageRequest, ReactRequest, ReadRequest,
-    ReplyThreadAnchorRequest, SearchUsersRequest, SendTextRequest, SpaceMembersRequest,
-    TypingRequest, UploadRequest, UsersRequest,
+    ClientErrorCategory, ClientEvent, ClientRequestError, ClientStatus, ConnectRequest,
+    CreateDmRequest, CreateReplyThreadRequest, CreateThreadRequest, DeleteMessageRequest,
+    DialogsRequest, EditMessageRequest, HistoryRequest, InlineClient, PinMessageRequest,
+    ReactRequest, ReadRequest, ReplyThreadAnchorRequest, SearchUsersRequest, SendTextRequest,
+    SpaceMembersRequest, TypingRequest, UploadRequest, UsersRequest,
 };
 use inline_protocol::proto;
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,9 @@ use crate::protocol::{
 };
 
 const SIDECAR_UPLOAD_BODY_LIMIT_BYTES: usize = 101 * 1024 * 1024;
+// Matches maxEventBytes in the Go reader. The normal client delivery
+// page budget is also 8 MiB, but a single record can exceed it.
+const EVENT_MESSAGE_LIMIT: usize = 8 * 1024 * 1024;
 const SESSION_NAMESPACE_HEADER: &str = "x-inline-session-namespace";
 
 /// Async factory used by production adapters to lazily create one native
@@ -1942,13 +1945,54 @@ async fn event_socket(
     }
 }
 
+// Bound the transport representation, not the durable event. This runs
+// for both new and previously stored events, including lag recovery.
+fn event_payload(envelope: &SidecarEventEnvelope) -> serde_json::Result<Option<String>> {
+    let payload = serde_json::to_string(envelope)?;
+    if payload.len() <= EVENT_MESSAGE_LIMIT {
+        return Ok(Some(payload));
+    }
+    log::warn!(
+        "oversized adapter event ({} bytes, sequence {:?}), sending recovery reference",
+        payload.len(),
+        envelope.sequence
+    );
+    let event = match &envelope.event {
+        // Fetch the current content for this exact message over HTTP. The
+        // regular upsert path also handles deletion since the original event.
+        ClientEvent::MessageStored { message }
+        | ClientEvent::NewMessageNotification { message, .. } => {
+            serde_json::json!({"MessageUpserted": {"chat_id": message.chat_id, "message_id": message.message_id}})
+        }
+        _ if envelope.reliability == inline_client::EventReliability::BestEffort => {
+            return Ok(None);
+        }
+        // Other durable changes require the same reconciliation as a replay gap.
+        _ => serde_json::json!({"ReconcileRequired": {"event_bytes": payload.len()}}),
+    };
+    Ok(Some(
+        serde_json::json!({
+            "protocol_version": envelope.protocol_version,
+            "session_namespace": envelope.session_namespace,
+            "generation": envelope.generation,
+            "sequence": envelope.sequence,
+            "reliability": envelope.reliability,
+            "event": event,
+        })
+        .to_string(),
+    ))
+}
+
 async fn send_event_envelope(
     socket: &mut WebSocket,
     envelope: &SidecarEventEnvelope,
 ) -> Result<(), ()> {
-    let payload = serde_json::to_string(envelope).map_err(|error| {
+    let Some(payload) = event_payload(envelope).map_err(|error| {
         log::error!("failed to serialize adapter event envelope: {error}");
-    })?;
+    })?
+    else {
+        return Ok(());
+    };
     socket
         .send(Message::Text(payload.into()))
         .await
@@ -1971,6 +2015,77 @@ mod tests {
     use crate::protocol::SidecarOutcome;
 
     use super::*;
+
+    #[test]
+    fn large_event_recovery_preserves_generation_sequence_and_target() {
+        let message = inline_client::MessageRecord {
+            chat_id: InlineId::new(7),
+            message_id: InlineId::new(22),
+            sender_id: InlineId::new(3),
+            timestamp: 100,
+            is_outgoing: false,
+            content: inline_client::MessageContent::Text {
+                text: "🟢".repeat(50_000),
+            },
+            reply_to_message_id: None,
+            metadata: Default::default(),
+            transaction: None,
+        };
+        let mut envelope = SidecarEventEnvelope::current(ClientEvent::MessageStored { message })
+            .with_session_namespace("fixture")
+            .with_generation("test-generation")
+            .with_sequence(12);
+        let full = event_payload(&envelope).unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<SidecarEventEnvelope>(&full).unwrap(),
+            envelope
+        );
+        let ClientEvent::MessageStored { message } = &mut envelope.event else {
+            unreachable!()
+        };
+        // Escaping can take the wire encoding over the limit even when
+        // the text fits in a smaller byte count.
+        message.content = inline_client::MessageContent::Text {
+            text: "\u{1}".repeat(EVENT_MESSAGE_LIMIT / 6 + 1),
+        };
+        let compact = event_payload(&envelope).unwrap().unwrap();
+        assert!(compact.len() < 512);
+        let restored: SidecarEventEnvelope = serde_json::from_str(&compact).unwrap();
+        assert_eq!(
+            restored,
+            SidecarEventEnvelope {
+                event: ClientEvent::MessageUpserted {
+                    chat_id: InlineId::new(7),
+                    message_id: InlineId::new(22)
+                },
+                ..envelope
+            }
+        );
+    }
+
+    #[test]
+    fn oversized_non_message_reconciles_only_its_own_sequence() {
+        let envelope = SidecarEventEnvelope::current(ClientEvent::MessageActionAnswered {
+            interaction_id: InlineId::new(1),
+            toast: Some("x".repeat(EVENT_MESSAGE_LIMIT)),
+        })
+        .with_session_namespace("fixture")
+        .with_generation("test-generation")
+        .with_sequence(43);
+        let compact = event_payload(&envelope).unwrap().unwrap();
+        assert!(compact.len() < 512);
+        let marker: serde_json::Value = serde_json::from_str(&compact).unwrap();
+        assert_eq!(marker["generation"], "test-generation");
+        assert_eq!(marker["session_namespace"], "fixture");
+        assert_eq!(marker["sequence"], 43);
+        assert_eq!(marker["reliability"], "Lossless");
+        assert!(
+            marker["event"]["ReconcileRequired"]["event_bytes"]
+                .as_u64()
+                .unwrap()
+                > EVENT_MESSAGE_LIMIT as u64
+        );
+    }
 
     #[test]
     fn reply_threads_preserve_chat_page_offset() {
