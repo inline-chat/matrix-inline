@@ -70,6 +70,8 @@ func (ic *InlineClient) applyWorkspaceDeleteRule(ctx context.Context, spaceID, c
 				}
 			}
 		}
+		// Preserve verified demotions even if we cannot persist a promotion.
+		var promoted []id.UserID
 		for userID, admin := range admins {
 			if !admin {
 				continue
@@ -89,17 +91,24 @@ func (ic *InlineClient) applyWorkspaceDeleteRule(ctx context.Context, spaceID, c
 				current := pl.GetUserLevel(mxid)
 				if current < level && pl.EnsureUserLevelAs(bot, mxid, level) {
 					grants[mxid] = deleteGrant{UserID: userID, Previous: current, Inherited: current == pl.UsersDefault}
-					changed = true
+					promoted = append(promoted, mxid)
 				}
 			}
 		}
 		if !maps.Equal(grants, meta.DeleteGrants) {
+			previous := meta.DeleteGrants
 			meta.DeleteGrants = grants
 			if err := portal.Save(ctx); err != nil {
+				// Never publish a grant we could not reverse after restart.
+				meta.DeleteGrants = previous
+				for _, mxid := range promoted {
+					pl.SetUserLevel(mxid, grants[mxid].Previous)
+				}
 				ic.loginLog().Warn().Err(err).Msg("Couldn't save workspace delete grants")
+				return changed
 			}
 		}
-		return changed
+		return changed || len(promoted) > 0
 	}
 }
 

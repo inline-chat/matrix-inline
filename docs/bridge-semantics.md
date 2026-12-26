@@ -55,7 +55,9 @@ read from Inline when the room's members are synced and again after a workspace
 member changes. If they can't be read, the room keeps its power levels and
 Inline still enforces the rule.
 
-On a confirmed demotion, the bridge restores the previous Matrix level (or the
+The bridge records each new grant before raising a Matrix power level. If
+storage fails, it skips the promotion and still applies confirmed demotions.
+On demotion, the bridge restores the previous Matrix level (or the
 room default) for each user or ghost it promoted to 50. It leaves pre-existing
 grants and changes to other levels alone. This includes separate reply rooms
 and existing hidden rooms. An incomplete list or unknown role cannot confirm

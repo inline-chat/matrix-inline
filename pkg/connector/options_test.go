@@ -217,6 +217,34 @@ func TestWorkspaceDeleteGrantRestoresOnlyBridgeChanges(t *testing.T) {
 	}
 }
 
+func TestWorkspacePromotionWaitsForDurableGrant(t *testing.T) {
+	ic, m, portal := workspaceLevelClient(t)
+	ic.workspaceAdmins = map[int64]map[int64]bool{5: {2: true}}
+	const promoted = "@g2:example.org"
+	levels := m.levels[portal.MXID]
+	levels.SetUserLevel(promoted, 23)
+	update := func(ctx context.Context) *bridgev2.ChatMemberList {
+		members := ic.chatMemberListFromParticipants(ctx, &sidecar.ChatParticipantsPage{Participants: []sidecar.ChatParticipantRecord{{UserID: 2}}})
+		ic.applyWorkspaceDeleteRule(ctx, 5, 8, members)
+		return members
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	prepared := update(ctx)
+	cancel() // The role fetch succeeded, but the grant cannot be persisted.
+	prepared.PowerLevels.Apply("", levels)
+	if levels.GetUserLevel(promoted) != 23 || len(portalIdentityMetadata(portal).DeleteGrants) != 0 {
+		t.Fatalf("untracked power after failed save: %d", levels.GetUserLevel(promoted))
+	}
+	update(t.Context()).PowerLevels.Apply("", levels)
+	restored, err := ic.UserLogin.Bridge.DB.Portal.GetByKey(t.Context(), portal.PortalKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if levels.GetUserLevel(promoted) != 50 || restored.Metadata.(*PortalMetadata).DeleteGrants[promoted].Previous != 23 {
+		t.Fatal("retry did not record the original power level")
+	}
+}
+
 func TestWorkspaceDeleteGrantAtCreation(t *testing.T) {
 	ctx := t.Context()
 	ic, m, _ := workspaceLevelClient(t)
@@ -294,28 +322,38 @@ func TestWorkspaceDeleteGrantSaveFailure(t *testing.T) {
 	ctx := t.Context()
 	ic, m, portal := workspaceLevelClient(t)
 	db := ic.UserLogin.Bridge.DB
+	pl := m.levels[portal.MXID]
+	const first, second = "@g2:example.org", "@g4:example.org"
+	refresh := func(admin int64) {
+		ic.workspaceAdmins = map[int64]map[int64]bool{5: {2: admin == 2, 4: admin == 4}}
+		members := ic.chatMemberListFromParticipants(ctx, &sidecar.ChatParticipantsPage{Participants: []sidecar.ChatParticipantRecord{{UserID: 2}, {UserID: 4}}})
+		ic.applyWorkspaceDeleteRule(ctx, 5, 8, members)
+		if !members.PowerLevels.Apply("", pl) {
+			t.Fatalf("no power level change for admin %d", admin)
+		}
+	}
+	refresh(2)
+	if pl.GetUserLevel(first) != 50 {
+		t.Fatal("missing initial grant")
+	}
 	if _, err := db.Exec(ctx, "CREATE TRIGGER fail_save BEFORE UPDATE ON portal BEGIN SELECT RAISE(FAIL, 'save failed'); END"); err != nil {
 		t.Fatal(err)
 	}
-	pl := m.levels[portal.MXID]
-	refresh := func(admin bool) {
-		ic.workspaceAdmins = map[int64]map[int64]bool{5: {2: admin}}
-		members := ic.chatMemberListFromParticipants(ctx, &sidecar.ChatParticipantsPage{Participants: []sidecar.ChatParticipantRecord{{UserID: 2}}})
-		ic.applyWorkspaceDeleteRule(ctx, 5, 8, members)
-		if !members.PowerLevels.Apply("", pl) {
-			t.Fatalf("no power level update for admin=%t", admin)
-		}
-	}
-	refresh(true)
-	if pl.GetUserLevel("@g2:example.org") != 50 {
-		t.Fatal("missing grant")
+	refresh(4)
+	if pl.GetUserLevel(first) != pl.UsersDefault || pl.GetUserLevel(second) != pl.UsersDefault {
+		t.Fatal("a failed save must block the new grant and keep the demotion")
 	}
 	if _, err := db.Exec(ctx, "DROP TRIGGER fail_save"); err != nil {
 		t.Fatal(err)
 	}
-	refresh(false)
-	if pl.GetUserLevel("@g2:example.org") != pl.UsersDefault {
-		t.Fatal("failed save prevented demotion")
+	refresh(4)
+	row, err := db.Portal.GetByKey(ctx, portal.PortalKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grants := row.Metadata.(*PortalMetadata).DeleteGrants
+	if pl.GetUserLevel(first) != pl.UsersDefault || pl.GetUserLevel(second) != 50 || len(grants) != 1 || grants[second].UserID != 4 {
+		t.Fatal("retry did not record only the current admin")
 	}
 }
 
