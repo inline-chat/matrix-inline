@@ -92,9 +92,7 @@ func fnInlineStatus(ce *commands.Event) {
 		return
 	}
 	current, err := client.Sidecar.Status(ce.Ctx)
-	if canSendPrivateResult(ce) {
-		ce.Reply(inlineStatusSummary(login, client, current, err))
-	}
+	replyPrivate(ce, "%s", inlineStatusSummary(login, client, current, err))
 }
 
 func fnInlineReconnect(ce *commands.Event) {
@@ -102,12 +100,12 @@ func fnInlineReconnect(ce *commands.Event) {
 	if client == nil {
 		return
 	}
-	ce.Reply("Reconnecting Inline login `%s`...", login.ID)
+	ce.Reply("Reconnecting Inline...")
 	if err := reconnectInlineLogin(ce.Ctx, ce.Bridge, login, client); err != nil {
-		ce.Reply("Inline reconnect failed: %v", err)
+		replyPrivate(ce, "Inline reconnect failed: %v", err)
 		return
 	}
-	ce.Reply("Inline reconnect requested. Use `$cmdprefix inline-status` to check the result.")
+	replyPrivate(ce, "Inline reconnect requested. Use `$cmdprefix inline-status` to check the result.")
 }
 
 func fnInlineSettings(ce *commands.Event) {
@@ -115,7 +113,7 @@ func fnInlineSettings(ce *commands.Event) {
 	if client == nil {
 		return
 	}
-	ce.Reply(inlineSettingsSummary(client))
+	replyPrivate(ce, "%s", inlineSettingsSummary(client))
 }
 
 func fnInlineHiddenChats(ce *commands.Event) {
@@ -133,20 +131,20 @@ func fnInlineHiddenChats(ce *commands.Event) {
 	client.Disconnect()
 	if err := client.persistHiddenDialogsOverride(ce.Ctx, policy); err != nil {
 		client.Connect(ce.Ctx)
-		ce.Reply("Failed to save Inline hidden chat setting: %v", err)
+		replyPrivate(ce, "Failed to save Inline hidden chat setting: %v", err)
 		return
 	}
 	if err := loadAndConnectInlineLogin(ce.Ctx, ce.Bridge, login); err != nil {
 		client.Connect(ce.Ctx)
-		ce.Reply("Hidden chat setting was saved, but the Inline bridge reconnect failed: %v", err)
+		replyPrivate(ce, "Hidden chat setting was saved, but the Inline bridge reconnect failed: %v", err)
 		return
 	}
 	updated, ok := login.Client.(*InlineClient)
 	if !ok {
-		ce.Reply("Hidden chat setting was saved, but the reloaded Inline client is unavailable.")
+		replyPrivate(ce, "Hidden chat setting was saved, but the reloaded Inline client is unavailable.")
 		return
 	}
-	ce.Reply("Inline hidden chat setting updated.\n\n%s", inlineSettingsSummary(updated))
+	replyPrivate(ce, "Inline hidden chat setting updated.\n\n%s", inlineSettingsSummary(updated))
 }
 
 func parseHiddenDialogsCommand(args []string) (hiddenDialogsPolicy, error) {

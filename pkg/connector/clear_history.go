@@ -111,6 +111,11 @@ func fnInlineClearHistory(ce *commands.Event) {
 		ce.Reply("This room isn't connected to your Inline account.")
 		return
 	}
+	// Link resolution and redaction may have taken time. Recheck before
+	// issuing a confirmation code, so a withheld prompt leaves no new code.
+	if code == "" && !canSendPrivateResult(ce) {
+		return
+	}
 	prompt, confirmed := client.authorizeHistoryClear(historyClearConfirmation{request: request, actor: ce.User.MXID, source: ce.OrigRoomID, target: portal.MXID, code: code})
 	if prompt != "" {
 		effect := "all messages in this chat"
@@ -129,13 +134,13 @@ func fnInlineClearHistory(ce *commands.Event) {
 		return
 	}
 	if err := client.Sidecar.ClearHistory(ce.Ctx, request); err != nil {
-		ce.Reply("%s", inlineMutationError(actionClear, err).Message)
+		replyPrivate(ce, "%s", inlineMutationError(actionClear, err).Message)
 		return
 	}
 	// Only Inline's ChatHistoryCleared updates decide which events to redact.
 	if request.KeepLastDays > 0 {
-		ce.Reply("Inline cleared this chat's older history for everyone (days kept: %d). Messages here disappear as the update arrives.", request.KeepLastDays)
+		replyPrivate(ce, "Inline cleared this chat's older history for everyone (days kept: %d). Messages here disappear as the update arrives.", request.KeepLastDays)
 	} else {
-		ce.Reply("Inline cleared this chat's history for everyone. Messages here disappear as the update arrives.")
+		replyPrivate(ce, "Inline cleared this chat's history for everyone. Messages here disappear as the update arrives.")
 	}
 }

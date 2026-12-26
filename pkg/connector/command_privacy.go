@@ -218,6 +218,12 @@ func canSendPrivateResult(ce *commands.Event) bool {
 	return false
 }
 
+func replyPrivate(ce *commands.Event, format string, args ...any) {
+	if canSendPrivateResult(ce) {
+		ce.Reply(format, args...)
+	}
+}
+
 func (target *commandTarget) reply(ce *commands.Event, text string) {
 	if !canSendPrivateResult(ce) {
 		return

@@ -187,18 +187,18 @@ func changeInlinePin(ce *commands.Event, unpin bool) {
 		return
 	}
 	if target.chatID != portalChatID(target.portal.PortalKey) || target.row.ThreadRoot != "" {
-		ce.Reply("Messages inside a Matrix thread can't be pinned or unpinned from here. Use Inline instead.")
+		replyPrivate(ce, "Messages inside a Matrix thread can't be pinned or unpinned from here. Use Inline instead.")
 		return
 	}
 	if err := target.client.Sidecar.PinMessage(ce.Ctx, sidecar.PinMessageRequest{ChatID: target.chatID, MessageID: target.messageID, Unpin: unpin}); err != nil {
 		ce.Log.Err(err).Bool("unpin", unpin).Msg("Failed to change Inline pin")
-		ce.Reply("%s", inlineMutationError(actionPin, err).Message)
+		replyPrivate(ce, "%s", inlineMutationError(actionPin, err).Message)
 		return
 	}
 	target.client.forgetPins(target.chatID)
 	if unpin {
-		ce.Reply("Unpinned in Inline.")
+		replyPrivate(ce, "Unpinned in Inline.")
 	} else {
-		ce.Reply("Pinned in Inline.")
+		replyPrivate(ce, "Pinned in Inline.")
 	}
 }

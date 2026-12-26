@@ -34,10 +34,10 @@ func fnInlineRepairRoom(ce *commands.Event) {
 	}
 	summary, err := client.repairRoomClassification(ce.Ctx, chatID, len(ce.Args) == 2)
 	if err != nil {
-		ce.Reply("Inline room repair failed: %v", err)
+		replyPrivate(ce, "Inline room repair failed: %v", err)
 		return
 	}
-	ce.Reply("%s", summary)
+	replyPrivate(ce, "%s", summary)
 }
 
 func (ic *InlineClient) repairRoomClassification(ctx context.Context, chatID int64, apply bool) (string, error) {

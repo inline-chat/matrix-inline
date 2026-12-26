@@ -530,3 +530,61 @@ func TestRestartLoadsThreadReadScopeFromSavedParent(t *testing.T) {
 		t.Error("confirmed detach still targeted parent")
 	}
 }
+
+// A second person is invited after the bridge accepts the command.
+type changingCommandRoom struct {
+	*threadMatrix
+	reads int
+}
+
+func (m *changingCommandRoom) State(ctx context.Context, room id.RoomID) (mautrix.RoomStateMap, error) {
+	state, err := m.threadMatrix.State(ctx, room)
+	m.reads++
+	if err == nil && m.reads > 1 {
+		state[event.StateMember]["@guest:example.org"] = &event.Event{
+			Content: event.Content{Parsed: &event.MemberEventContent{Membership: event.MembershipInvite}},
+		}
+	}
+	return state, err
+}
+
+func TestCommandRechecksAudienceBeforeSendingResults(t *testing.T) {
+	for _, cmd := range []string{"inline-repair-room 7", "inline-pin", "inline-clear-history all"} {
+		t.Run(cmd, func(t *testing.T) {
+			b := newThreadBridge(t)
+			b.setLoggedIn(true)
+			b.UserLogin.Bridge.Matrix = &changingCommandRoom{threadMatrix: b.matrix}
+			var target id.EventID
+			if cmd == "inline-pin" {
+				target = "$root"
+			}
+			sent := b.runOpenCommand(b.UserLogin.User, b.room.MXID, cmd, target)
+			if len(sent) != 2 || sent[0].redacts != "$cmd" {
+				t.Fatalf("expected command redaction then a notice, got %+v", sent)
+			}
+			b.wantNotice(sent[1:], b.room.MXID, "I couldn't verify that this room is still private, so I withheld the result.")
+			if b.pendingClear != nil || len(b.inline.clears) != 0 || (cmd == "inline-pin" && len(b.inline.pinRequests) != 1) {
+				t.Fatal("the room change repeated or lost a write")
+			}
+		})
+	}
+}
+
+func TestWithholdingClearResultDoesNotAllowReplay(t *testing.T) {
+	b := newThreadBridge(t)
+	ce := b.clearCommand()
+	b.tryClear(ce, "7")
+	if b.pendingClear == nil {
+		t.Fatal("expected a confirmation")
+	}
+	confirm := "7 --confirm " + b.pendingClear.code
+	ce.Bridge.Matrix = &changingCommandRoom{threadMatrix: b.matrix}
+	if answer := b.tryClear(ce, confirm); answer != "I couldn't verify that this room is still private, so I withheld the result." {
+		t.Fatalf("shared a result with an invitee: %q", answer)
+	}
+	ce.Bridge.Matrix = b.matrix
+	b.tryClear(ce, confirm)
+	if b.pendingClear != nil || len(b.inline.clears) != 1 {
+		t.Fatal("withheld result did not consume the confirmation exactly once")
+	}
+}
