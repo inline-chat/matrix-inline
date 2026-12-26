@@ -15,10 +15,14 @@ import (
 type inlineAction string
 
 const (
+	actionPress  inlineAction = "press"
 	actionSend   inlineAction = "send"
 	actionEdit   inlineAction = "edit"
+	actionClear  inlineAction = "clear history"
 	actionDelete inlineAction = "delete"
+	actionPin    inlineAction = "pin"
 	actionReact  inlineAction = "react"
+	actionAck    inlineAction = "ack"
 	actionChat   inlineAction = "change chat"
 )
 
@@ -40,23 +44,47 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 	final := func(reason event.MessageStatusReason, message string) bridgev2.MessageStatus {
 		return status.WithStatus(event.MessageStatusFail).WithIsCertain(true).WithErrorReason(reason).WithMessage(message)
 	}
+	if action == actionClear && (category == "PermissionDenied" || category == "InvalidInput") {
+		return final(event.MessageStatusNoPermission, "You can't clear this chat's history in Inline. Check your permissions there.")
+	}
 	switch category {
 	case "PermissionDenied":
+		if action == actionPress {
+			return final(event.MessageStatusNoPermission, "Your Inline account doesn't have access to this bot action.")
+		}
 		if action == actionDelete {
 			return final(event.MessageStatusNoPermission, "You can't delete this message in Inline. In workspaces, only admins can delete other people's messages.")
 		}
 		return final(event.MessageStatusNoPermission, "You don't have permission to do that in this Inline chat.")
 	case "InvalidInput", "Unsupported":
+		if action == actionChat && category == "InvalidInput" && sidecarErr.Reason == sidecar.ReasonChildThreads {
+			const blocked = "This chat still has child threads. Nothing was deleted. Review them in Inline before deleting this chat."
+			status.InternalError = fmt.Errorf("%s (%w)", blocked, status.InternalError)
+			return final(event.MessageStatusUnsupported, blocked)
+		}
 		return final(event.MessageStatusUnsupported, map[inlineAction]string{
+			actionPress:  "Nothing was pressed. Check the code on the latest message or use Inline.",
 			actionSend:   "Inline doesn't accept this message.",
 			actionEdit:   "Inline doesn't accept this edit.",
 			actionDelete: "Inline can't delete this message.",
+			actionPin:    "Inline can't pin or unpin this message.",
 			actionReact:  "Inline doesn't accept this reaction.",
+			actionAck:    "Inline can't ack this message, or it isn't available to you.",
+			actionClear:  "Inline can't clear this chat's history.",
 			actionChat:   "Inline doesn't accept this change.",
 		}[action])
 	case "NotFound":
-		if action == actionSend || action == actionChat {
+		if action == actionPress {
+			return final(event.MessageStatusGenericError, "The bot or message is no longer available in Inline.")
+		}
+		if action == actionPin {
+			return final(event.MessageStatusGenericError, "This message or chat is no longer available to you in Inline.")
+		}
+		if action == actionSend || action == actionChat || action == actionClear {
 			return final(event.MessageStatusGenericError, "This chat is no longer available in Inline.")
+		}
+		if action == actionAck {
+			return final(event.MessageStatusGenericError, "That message isn't available to you in Inline.")
 		}
 		return final(event.MessageStatusGenericError, "That message no longer exists in Inline.")
 	case "Conflict":
@@ -71,11 +99,23 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 			message = fmt.Sprintf("Inline is limiting requests. Try again in %d seconds.", *retryAfter)
 		}
 		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(true).WithErrorReason(event.MessageStatusNetworkError).WithMessage(message)
-	case "CommitOutcomeUnknown":
-		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(false).WithErrorReason(event.MessageStatusNetworkError).WithMessage(unconfirmedSendMessage)
 	default:
-		// Network, timeout, internal and transport failures.
-		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(false).WithErrorReason(event.MessageStatusNetworkError).WithMessage("Couldn't reach Inline. Try again.")
+		message := "Couldn't reach Inline. Try again."
+		switch action {
+		case actionPress:
+			message = "Inline didn't confirm this press. Check Inline before pressing it again."
+		case actionClear:
+			message = "Inline didn't confirm the history clear. Check Inline before trying again."
+		case actionPin:
+			message = "Inline didn't confirm the change. Check the message's pin in Inline before trying again."
+		case actionAck:
+			message = "Inline didn't confirm this. Run the command without set or clear to check."
+		default:
+			if category == "CommitOutcomeUnknown" {
+				message = unconfirmedSendMessage
+			}
+		}
+		return status.WithStatus(event.MessageStatusRetriable).WithIsCertain(false).WithErrorReason(event.MessageStatusNetworkError).WithMessage(message)
 	}
 }
 

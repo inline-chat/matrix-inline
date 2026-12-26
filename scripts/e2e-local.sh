@@ -415,19 +415,16 @@ function matrix_login_token {
 
 function matrix_auth_json {
 	local token=$1 method=$2 path=$3 body=${4:-}
-	if [[ -n "${body}" ]]; then
-		curl -fsS \
-			-X "${method}" \
-			-H "Authorization: Bearer ${token}" \
-			-H "Content-Type: application/json" \
-			-d "${body}" \
-			"${HOMESERVER_ADDRESS}${path}"
-	else
-		curl -fsS \
-			-X "${method}" \
-			-H "Authorization: Bearer ${token}" \
-			"${HOMESERVER_ADDRESS}${path}"
+	local -a args=(-fsS -X "${method}" -H "Authorization: Bearer ${token}")
+	if [[ "${method}" == PUT && "${path}" == */send/m.room.message/* ]]; then
+		# Synapse rate-limits bursts of commands. Respect Retry-After and
+		# retry only a send with the same Matrix transaction ID.
+		args+=(--retry 5 --retry-max-time 60)
 	fi
+	if [[ -n "${body}" ]]; then
+		args+=(-H "Content-Type: application/json" -d "${body}")
+	fi
+	curl "${args[@]}" "${HOMESERVER_ADDRESS}${path}"
 }
 
 function test_user_mxid {
@@ -465,11 +462,7 @@ function create_management_room {
 
 function send_matrix_text {
 	local token=$1 room_id=$2 body=$3
-	local txn send_body encoded_room
-	txn="e2e-$(date +%s%N)"
-	send_body=$(jq -nc --arg body "${body}" '{msgtype:"m.text", body:$body}')
-	encoded_room=$(uri_encode "${room_id}")
-	matrix_auth_json "${token}" PUT "/_matrix/client/v3/rooms/${encoded_room}/send/m.room.message/${txn}" "${send_body}" >/dev/null
+	send_matrix_content "${token}" "${room_id}" "$(jq -nc --arg body "${body}" '{msgtype:"m.text", body:$body}')"
 }
 
 function matrix_join_room {
@@ -501,27 +494,10 @@ function wait_for_room_message_body {
 	return 1
 }
 
-function sidecar_post_json {
-	local path=$1 body=${2:-}
-	if [[ -n "${body}" ]]; then
-		curl -fsS -H "X-Inline-Protocol-Version: 7" \
-			-X POST \
-			-H "Content-Type: application/json" \
-			-d "${body}" \
-			"${SIDECAR_URL}${path}"
-	else
-		curl -fsS -H "X-Inline-Protocol-Version: 7" -X POST "${SIDECAR_URL}${path}"
-	fi
-}
-
-function require_sidecar_ok {
-	local label=$1 response=$2
-	if jq -e '.outcome.status == "ok"' >/dev/null <<<"${response}"; then
-		return 0
-	fi
-	echo "Sidecar ${label} failed:" >&2
-	jq . >&2 <<<"${response}"
-	return 1
+function check_adapter {
+	(cd "${ROOT}" && go run -tags goolm ./scripts/adaptercheck \
+		--url "${SIDECAR_URL}" --bridge-db "${BRIDGE_DATA}/matrix-inline.db" \
+		--mxid "@${TEST_USER}:${SERVER_NAME}" "$@")
 }
 
 function uri_encode {
@@ -722,10 +698,8 @@ function fixture_ensure_login {
 
 function fixture_prepare_logged_in_portals {
 	local token=$1 bot_mxid=$2
-	local room_id dm_room group_room
-	echo "==> Creating fixture management room with ${bot_mxid}"
-	room_id=$(create_management_room "${token}" "${bot_mxid}" "matrix-inline fixture management")
-	wait_for_bot_message "${token}" "${room_id}" "${bot_mxid}" "Inline bridge bot|management room|Use .*help"
+	local dm_room group_room
+	check_management_room "${token}" "${bot_mxid}"
 	fixture_ensure_login "${token}"
 
 	echo "==> Waiting for fixture portals and backfilled messages"
@@ -742,16 +716,23 @@ function fixture_prepare_logged_in_portals {
 
 function smoke {
 	start
-
-	echo "==> Adapter status"
-	curl -fsS "${SIDECAR_URL}/status" | jq .
-	echo "==> Adapter resume"
-	curl -fsS -H "X-Inline-Protocol-Version: 7" -X POST "${SIDECAR_URL}/rpc/resume" | jq .
-
-	local token bot_localpart bot_mxid room_id
+	local token bot_localpart
 	token=$(matrix_login_token)
 	bot_localpart=$(bridge_config_value appservice.bot.username)
-	bot_mxid="@${bot_localpart}:${SERVER_NAME}"
+	check_management_room "${token}" "@${bot_localpart}:${SERVER_NAME}"
+}
+
+function check_management_room {
+	local token=$1 bot_mxid=$2 room_id
+	echo "==> Checking adapter and any existing test login"
+	local result expected
+	result=$(check_adapter)
+	echo "${result}" | jq .
+	expected="not logged in"
+	if jq -e '.login' >/dev/null <<<"${result}"; then
+		# Match a login entry, never the greeting from the Inline bridge bot.
+		expected='[(]Inline[)] -'
+	fi
 
 	echo "==> Creating management room with ${bot_mxid}"
 	room_id=$(create_management_room "${token}" "${bot_mxid}" "matrix-inline e2e management")
@@ -759,29 +740,26 @@ function smoke {
 
 	echo "==> Sending command through Matrix appservice transaction"
 	send_matrix_text "${token}" "${room_id}" "!inline list-logins"
-	wait_for_bot_message "${token}" "${room_id}" "${bot_mxid}" "not logged in"
+	wait_for_bot_message "${token}" "${room_id}" "${bot_mxid}" "${expected}"
 
 	echo "Local Matrix/appservice smoke check passed."
 }
 
 function live_assert_logged_in_adapter {
-	local resume status dialog_limit history_limit dialogs_body dialogs_response dialog_count chat_id history_body history_response message_count group_chat_id participants_body participants_response participants_count
-	local token bot_localpart bot_mxid room_id login_count named_login_count profile_name_count avatar_count
-	echo "==> Resuming Inline adapter session"
-	resume=$(sidecar_post_json "/rpc/resume")
-	require_sidecar_ok "resume" "${resume}"
-	status=$(jq -r '.outcome.data.data.status // empty' <<<"${resume}")
-	case "${status}" in
-	Connected | Reconnecting) ;;
-	*)
-		echo "Inline adapter status is ${status:-unknown}, not Connected/Reconnecting." >&2
-		echo "Run scripts/e2e-local.sh smoke to create a local management room, log in there, then rerun scripts/e2e-local.sh live-check or scripts/e2e-local.sh live-restart-check." >&2
+	local result dialog_count message_count token=${1:-} bot_localpart bot_mxid room_id
+	echo "==> Checking this user's Inline login, profile and adapter requests"
+	result=$(check_adapter --live --dialogs "${MATRIX_INLINE_E2E_DIALOG_LIMIT:-20}" --history "${MATRIX_INLINE_E2E_HISTORY_LIMIT:-5}")
+	echo "${result}" | jq .
+	dialog_count=$(jq -r '.dialogs' <<<"${result}")
+	message_count=$(jq -r '.messages' <<<"${result}")
+	if [[ "${dialog_count}" == "0" && "${MATRIX_INLINE_E2E_ALLOW_EMPTY_DIALOGS:-0}" != "1" ]]; then
+		echo "No Inline dialogs returned. Set MATRIX_INLINE_E2E_ALLOW_EMPTY_DIALOGS=1 only for an intentionally empty account." >&2
 		return 1
-		;;
-	esac
-	echo "Inline adapter status: ${status}"
+	fi
 
-	token=$(matrix_login_token)
+	if [[ -z "${token}" ]]; then
+		token=$(matrix_login_token)
+	fi
 	bot_localpart=$(bridge_config_value appservice.bot.username)
 	bot_mxid="@${bot_localpart}:${SERVER_NAME}"
 
@@ -790,60 +768,6 @@ function live_assert_logged_in_adapter {
 	wait_for_bot_message "${token}" "${room_id}" "${bot_mxid}" "Inline bridge bot|management room|Use .*help"
 	send_matrix_text "${token}" "${room_id}" "!inline inline-status"
 	wait_for_bot_message "${token}" "${room_id}" "${bot_mxid}" 'Sidecar: `?(Connected|Reconnecting)'
-
-	login_count=$(bridge_db_scalar "SELECT COUNT(*) FROM user_login;")
-	named_login_count=$(bridge_db_scalar "SELECT COUNT(*) FROM user_login WHERE remote_name = 'Inline';")
-	profile_name_count=$(bridge_db_scalar "SELECT COUNT(*) FROM user_login WHERE remote_profile LIKE '%Inline%';")
-	avatar_count=$(bridge_db_scalar "SELECT COUNT(*) FROM user_login WHERE remote_profile LIKE '%mxc://%';")
-	echo "Bridge logins: ${login_count}; names pinned: ${named_login_count}; profiles named: ${profile_name_count}; profiles with avatar: ${avatar_count}"
-	if (( login_count == 0 || named_login_count != login_count || profile_name_count != login_count || avatar_count == 0 )); then
-		echo "Bridge user_login metadata is missing or not pinned to Inline." >&2
-		return 1
-	fi
-
-	dialog_limit="${MATRIX_INLINE_E2E_DIALOG_LIMIT:-20}"
-	history_limit="${MATRIX_INLINE_E2E_HISTORY_LIMIT:-5}"
-	dialogs_body=$(jq -nc --argjson limit "${dialog_limit}" '{limit:$limit}')
-
-	echo "==> Fetching Inline dialogs"
-	dialogs_response=$(sidecar_post_json "/rpc/dialogs" "${dialogs_body}")
-	require_sidecar_ok "dialogs" "${dialogs_response}"
-	dialog_count=$(jq -r '.outcome.data.data.dialogs | length' <<<"${dialogs_response}")
-	echo "Inline dialogs returned: ${dialog_count}"
-	if [[ "${dialog_count}" == "0" && "${MATRIX_INLINE_E2E_ALLOW_EMPTY_DIALOGS:-0}" != "1" ]]; then
-		echo "No Inline dialogs returned. Set MATRIX_INLINE_E2E_ALLOW_EMPTY_DIALOGS=1 only for an intentionally empty account." >&2
-		return 1
-	fi
-	if [[ "${dialog_count}" == "0" ]]; then
-		echo "Live adapter check passed for an empty Inline account."
-		return 0
-	fi
-
-	chat_id=$(jq -r '
-		(.outcome.data.data.dialogs | map(select(.last_message_id != null))[0].chat_id)
-		// (.outcome.data.data.dialogs[0].chat_id)
-	' <<<"${dialogs_response}")
-	history_body=$(jq -nc --argjson chat_id "${chat_id}" --argjson limit "${history_limit}" '{chat_id:$chat_id, limit:$limit}')
-
-	echo "==> Fetching Inline history for chat ${chat_id}"
-	history_response=$(sidecar_post_json "/rpc/history" "${history_body}")
-	require_sidecar_ok "history" "${history_response}"
-	message_count=$(jq -r '.outcome.data.data.messages | length' <<<"${history_response}")
-	echo "Inline history messages returned: ${message_count}"
-
-	group_chat_id=$(jq -r '
-		(.outcome.data.data.dialogs | map(select(.peer_user_id == null))[0].chat_id) // empty
-	' <<<"${dialogs_response}")
-	if [[ -n "${group_chat_id}" ]]; then
-		participants_body=$(jq -nc --argjson chat_id "${group_chat_id}" '{chat_id:$chat_id}')
-		echo "==> Fetching Inline participants for group chat ${group_chat_id}"
-		participants_response=$(sidecar_post_json "/rpc/chat/participants" "${participants_body}")
-		require_sidecar_ok "chat participants" "${participants_response}"
-		participants_count=$(jq -r '.outcome.data.data.participants | length' <<<"${participants_response}")
-		echo "Inline participants returned: ${participants_count}"
-	else
-		echo "No group chat found in the first ${dialog_limit} dialogs; skipping participant fetch."
-	fi
 
 	wait_for_bridge_delivery "${token}" "${dialog_count}" "${message_count}"
 
@@ -884,6 +808,9 @@ function fixture_check {
 	fixture_prepare_logged_in_portals "${token}" "${bot_mxid}"
 	dm_room="${FIXTURE_DM_ROOM}"
 
+	# Exercise the same account checks as a live login against the fixture.
+	live_assert_logged_in_adapter "${token}"
+
 	echo "==> Sending Matrix outbound message through DM portal"
 	initial_sent_count=$(fixture_sent_count)
 	send_matrix_text "${token}" "${dm_room}" "fixture outbound from matrix"
@@ -893,8 +820,26 @@ function fixture_check {
 	echo "==> Pushing fixture realtime inbound message"
 	inbound_text="fixture realtime inbound $(date +%s)"
 	wait_for_fixture_event_clients 1
+	# Exercise delivery through Synapse on both sides of the WebSocket
+	# library's 32 KiB default. Check the prefix and Matrix's size notice.
+	local large_prefix="large inline $(date +%s) "
+	fixture_push_message 101 "${large_prefix}$(printf '%034000d' 0)"
+	wait_for_room_message_body "${token}" "${dm_room}" "${large_prefix}"
+	wait_for_room_message_body "${token}" "${dm_room}" "message cut off, open Inline to read the rest"
 	fixture_push_message 101 "${inbound_text}"
 	wait_for_room_message_body "${token}" "${dm_room}" "${inbound_text}"
+
+	echo "==> Checking command privacy in a separate fixture management room"
+	local privacy_room visibility_path
+	privacy_room=$(create_management_room "${token}" "${bot_mxid}" "matrix-inline fixture privacy")
+	wait_for_bot_message "${token}" "${privacy_room}" "${bot_mxid}" "Inline bridge bot|management room|Use .*help"
+	visibility_path="/_matrix/client/v3/rooms/$(uri_encode "${privacy_room}")/state/m.room.history_visibility"
+	matrix_auth_json "${token}" PUT "${visibility_path}" '{"history_visibility":"world_readable"}' >/dev/null
+	send_matrix_text "${token}" "${privacy_room}" "!inline inline-settings"
+	wait_for_bot_message "${token}" "${privacy_room}" "${bot_mxid}" "Send this command in a private room"
+	matrix_auth_json "${token}" PUT "${visibility_path}" '{"history_visibility":"joined"}' >/dev/null
+	send_matrix_text "${token}" "${privacy_room}" "!inline inline-settings"
+	wait_for_bot_message "${token}" "${privacy_room}" "${bot_mxid}" "Inline settings.*|Hidden chats:"
 
 	echo "Fixture Matrix/appservice portal and message flow passed."
 }
@@ -1024,6 +969,22 @@ function assert_fixture_sent {
 	echo "In Inline chat ${chat_id}: ${text}"
 }
 
+function wait_for_fixture_pin {
+	local token=$1 room_id=$2 event_id=$3 expected=$4
+	local endpoint="/_matrix/client/v3/rooms/$(uri_encode "${room_id}")/state/m.room.pinned_events"
+	local pins=""
+	for _ in $(seq 1 75); do
+		if pins=$(matrix_auth_json "${token}" GET "${endpoint}" 2>/dev/null) &&
+			jq -e --arg event "${event_id}" --argjson expected "${expected}" \
+				'(.pinned | type) == "array" and ((.pinned | index($event) != null) == $expected)' >/dev/null <<<"${pins}"; then
+			return 0
+		fi
+		sleep 1
+	done
+	echo "Expected pin ${event_id} present=${expected}, got ${pins}" >&2
+	return 1
+}
+
 function fixture_thread_check {
 	SIDECAR_MODE=fixture
 	require_live_commands
@@ -1054,17 +1015,6 @@ function fixture_thread_check {
 	assert_in_thread "${token}" "${group_room}" "first reply ${run}" "${group_root}"
 	first_reply=$(wait_for_matrix_event "${token}" "${group_room}" "first reply ${run}" | jq -r .event_id)
 	first_reply_id=$(curl -fsS -X POST -H "Content-Type: application/json" -d "{\"chat_id\":${group_thread}}" "${SIDECAR_URL}/rpc/history" | jq '.outcome.data.data.messages[0].message_id')
-
-	echo "==> A thread that was quiet before this version waits for a new reply"
-	fixture_push_thread_reply 202 "${quiet_message}" "old reply ${run}" "{\"timestamp\":$(($(date +%s) - 86400))}" >/dev/null
-	settle_room "${token}" "${group_room}" 202
-	if [[ "$(matrix_event_by_body "${token}" "${group_room}" "old reply ${run}")" != "[]" ]]; then
-		echo "A thread that was already quiet was posted to Matrix" >&2
-		return 1
-	fi
-	fixture_push_thread_reply 202 "${quiet_message}" "new reply ${run}" >/dev/null
-	assert_in_thread "${token}" "${group_room}" "new reply ${run}" "${quiet_root}"
-	assert_in_thread "${token}" "${group_room}" "old reply ${run}" "${quiet_root}"
 
 	echo "==> Matrix replies reach the thread's own Inline chat"
 	send_matrix_content "${token}" "${group_room}" "$(matrix_thread_content "from matrix ${run}" "${group_root}" "${first_reply}" true)"
@@ -1118,6 +1068,7 @@ function fixture_thread_check {
 
 	echo "==> Replies missed while the bridge is down arrive once, in the thread"
 	stop_pid "bridge" "${RUN_DIR}/bridge.pid"
+	fixture_push_thread_reply 202 "${quiet_message}" "quiet reply ${run}" "$(jq -nc --argjson timestamp "$(($(date +%s) - 86400))" '{quiet:true, timestamp:$timestamp}')" >/dev/null
 	fixture_push_thread_reply 202 "${group_message}" "missed one ${run}" '{"missed":true}' >/dev/null
 	fixture_push_thread_reply 202 "${group_message}" "missed two ${run}" '{"missed":true}' >/dev/null
 	start_bridge
@@ -1128,6 +1079,9 @@ function fixture_thread_check {
 	settle_room "${token}" "${group_room}" 202
 	wait_for_matrix_event "${token}" "${group_room}" "missed two ${run}" >/dev/null
 	wait_for_matrix_event "${token}" "${group_room}" "after restart ${run}" >/dev/null
+
+	echo "==> A quiet thread is discovered without any live update"
+	assert_in_thread "${token}" "${group_room}" "quiet reply ${run}" "${quiet_root}"
 
 	echo "==> Synapse lists the threads, and no thread got a room"
 	local threads
@@ -1141,6 +1095,30 @@ function fixture_thread_check {
 		return 1
 	fi
 
+	echo "==> Commands require explicit targets and do not clear a parent from a thread"
+	local prefix
+	prefix=$(bridge_config_value bridge.command_prefix)
+	send_matrix_content "${token}" "${group_room}" "$(matrix_thread_content "${prefix} inline-open-replies" "${group_root}" "${group_root}" true)"
+	wait_for_bot_message "${token}" "${group_room}" "${bot_mxid}" "For privacy, send this command"
+	send_matrix_content "${token}" "${group_room}" "$(jq -nc --arg body "${prefix} inline-open-replies" --arg reply "${group_root}" \
+		'{msgtype:"m.text", body:$body, "m.relates_to":{"m.in_reply_to":{event_id:$reply}}}')"
+	wait_for_bot_message "${token}" "${group_room}" "${bot_mxid}" "Replies to that message belong in its thread"
+	send_matrix_content "${token}" "${group_room}" "$(matrix_thread_content "${prefix} inline-clear-history all" "${group_root}" "${group_root}" true)"
+	wait_for_bot_message "${token}" "${group_room}" "${bot_mxid}" "History can only be cleared from the room"
+	send_matrix_text "${token}" "${group_room}" "${prefix} inline-clear-history 30 --threads"
+	wait_for_bot_message "${token}" "${group_room}" "${bot_mxid}" "recent and nested replies.*--confirm"
+
+	echo "==> Pin commands round-trip via Inline and update actual Matrix state"
+	local verb
+	for verb in pin unpin; do
+		send_matrix_content "${token}" "${group_room}" "$(jq -nc --arg body "${prefix} inline-${verb}" --arg reply "${group_root}" \
+			'{msgtype:"m.text", body:$body, "m.relates_to":{"m.in_reply_to":{event_id:$reply}}}')"
+		if [[ "${verb}" == "pin" ]]; then
+			wait_for_fixture_pin "${token}" "${group_room}" "${group_root}" true
+		else
+			wait_for_fixture_pin "${token}" "${group_room}" "${group_root}" false
+		fi
+	done
 	echo "Fixture reply thread check passed."
 }
 

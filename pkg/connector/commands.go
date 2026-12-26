@@ -13,6 +13,23 @@ import (
 )
 
 var (
+	commandInlineOpenReplies = &commands.FullHandler{
+		Func:    fnInlineOpenReplies,
+		Name:    "inline-open-replies",
+		Aliases: []string{"ireplies"},
+		Help: commands.HelpMeta{
+			Section:     commands.HelpSectionMisc,
+			Description: "Reply to a message in a bridged room or use a link in your private management room to open its replies",
+			Args:        "[<message link>]",
+		},
+	}
+	commandInlineClearHistory = &commands.FullHandler{
+		Func:          fnInlineClearHistory,
+		Name:          "inline-clear-history",
+		RequiresLogin: true,
+
+		Help: commands.HelpMeta{Section: commands.HelpSectionMisc, Description: "Clear this chat's history for everyone in Inline", Args: "[<message link>] <days|all> [--threads]"},
+	}
 	commandInlineStatus = &commands.FullHandler{
 		Func:          fnInlineStatus,
 		Name:          "inline-status",
@@ -62,46 +79,46 @@ func registerInlineCommands(bridge *bridgev2.Bridge) {
 		bridge.Log.Warn().Msg("Bridge command processor does not support custom Inline commands")
 		return
 	}
-	processor.AddHandlers(commandInlineStatus, commandInlineReconnect, commandInlineSettings, commandInlineHiddenChats, commandInlineRepairRoom)
+	processor.AddHandlers(
+		commandInlineStatus, commandInlineReconnect, commandInlineSettings,
+		commandInlineHiddenChats, commandInlineOpenReplies, commandInlineRepairRoom,
+		commandInlineAck, commandInlinePin, commandInlineUnpin, commandInlineClearHistory, commandInlinePress,
+	)
 }
 
 func fnInlineStatus(ce *commands.Event) {
 	login, client := inlineCommandLogin(ce)
 	if client == nil {
-		ce.Reply("Your default login is not an Inline login.")
 		return
 	}
 	current, err := client.Sidecar.Status(ce.Ctx)
-	ce.Reply(inlineStatusSummary(login, client, current, err))
+	replyPrivate(ce, "%s", inlineStatusSummary(login, client, current, err))
 }
 
 func fnInlineReconnect(ce *commands.Event) {
 	login, client := inlineCommandLogin(ce)
 	if client == nil {
-		ce.Reply("Your default login is not an Inline login.")
 		return
 	}
-	ce.Reply("Reconnecting Inline login `%s`...", login.ID)
+	ce.Reply("Reconnecting Inline...")
 	if err := reconnectInlineLogin(ce.Ctx, ce.Bridge, login, client); err != nil {
-		ce.Reply("Inline reconnect failed: %v", err)
+		replyPrivate(ce, "Inline reconnect failed: %v", err)
 		return
 	}
-	ce.Reply("Inline reconnect requested. Use `$cmdprefix inline-status` to check the result.")
+	replyPrivate(ce, "Inline reconnect requested. Use `$cmdprefix inline-status` to check the result.")
 }
 
 func fnInlineSettings(ce *commands.Event) {
 	_, client := inlineCommandLogin(ce)
 	if client == nil {
-		ce.Reply("Your default login is not an Inline login.")
 		return
 	}
-	ce.Reply(inlineSettingsSummary(client))
+	replyPrivate(ce, "%s", inlineSettingsSummary(client))
 }
 
 func fnInlineHiddenChats(ce *commands.Event) {
 	login, client := inlineCommandLogin(ce)
 	if client == nil {
-		ce.Reply("Your default login is not an Inline login.")
 		return
 	}
 	policy, err := parseHiddenDialogsCommand(ce.Args)
@@ -114,20 +131,20 @@ func fnInlineHiddenChats(ce *commands.Event) {
 	client.Disconnect()
 	if err := client.persistHiddenDialogsOverride(ce.Ctx, policy); err != nil {
 		client.Connect(ce.Ctx)
-		ce.Reply("Failed to save Inline hidden chat setting: %v", err)
+		replyPrivate(ce, "Failed to save Inline hidden chat setting: %v", err)
 		return
 	}
 	if err := loadAndConnectInlineLogin(ce.Ctx, ce.Bridge, login); err != nil {
 		client.Connect(ce.Ctx)
-		ce.Reply("Hidden chat setting was saved, but the Inline bridge reconnect failed: %v", err)
+		replyPrivate(ce, "Hidden chat setting was saved, but the Inline bridge reconnect failed: %v", err)
 		return
 	}
 	updated, ok := login.Client.(*InlineClient)
 	if !ok {
-		ce.Reply("Hidden chat setting was saved, but the reloaded Inline client is unavailable.")
+		replyPrivate(ce, "Hidden chat setting was saved, but the reloaded Inline client is unavailable.")
 		return
 	}
-	ce.Reply("Inline hidden chat setting updated.\n\n%s", inlineSettingsSummary(updated))
+	replyPrivate(ce, "Inline hidden chat setting updated.\n\n%s", inlineSettingsSummary(updated))
 }
 
 func parseHiddenDialogsCommand(args []string) (hiddenDialogsPolicy, error) {
@@ -161,15 +178,22 @@ func inlineSettingsSummary(client *InlineClient) string {
 }
 
 func inlineCommandLogin(ce *commands.Event) (*bridgev2.UserLogin, *InlineClient) {
-	login := ce.User.GetDefaultLogin()
-	if login == nil {
+	if !privateCommandRoom(ce) {
+		ce.Reply("Send this command in a private room with the bridge bot.")
 		return nil, nil
 	}
-	client, ok := login.Client.(*InlineClient)
-	if !ok {
-		return login, nil
+	if ce.Portal != nil {
+		ce.Redact()
+		if client := commandClient(ce, ce.Portal); client != nil {
+			return client.UserLogin, client
+		}
+	} else if login := ce.User.GetDefaultLogin(); login != nil && login.UserMXID == ce.User.MXID {
+		if client, ok := login.Client.(*InlineClient); ok && client.UserLogin == login {
+			return login, client
+		}
 	}
-	return login, client
+	ce.Reply("No Inline login is available for this room.")
+	return nil, nil
 }
 
 func reconnectInlineLogin(ctx context.Context, bridge *bridgev2.Bridge, login *bridgev2.UserLogin, current *InlineClient) error {

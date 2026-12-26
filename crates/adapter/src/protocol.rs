@@ -8,17 +8,17 @@ use inline_client::{
     ChatStateSnapshot, ClientErrorCategory, ClientEvent, ClientFailure, ClientStatus,
     ConnectRequest, CreateDmRequest, CreateReplyThreadRequest, CreateThreadRequest, CreatedChat,
     DeleteChatRequest, DeleteMessageRequest, DialogsPage, DialogsRequest, EditMessageRequest,
-    EventReliability, HistoryPage, HistoryRequest, InlineId, MessageMutation, ReactRequest,
-    ReadRequest, RemoveChatParticipantRequest, ReplyThreadAnchorRequest, ReplyThreadAnchorResult,
-    SearchUsersRequest, SendTextRequest, SetDialogArchivedRequest, SetDialogPinnedRequest,
-    SetMarkedUnreadRequest, SpaceMembersPage, SpaceMembersRequest, TypingRequest,
-    UpdateChatInfoRequest, UpdateDialogNotificationsRequest, UploadHandle, UploadRequest,
-    UsersPage, UsersRequest,
+    EventReliability, HistoryPage, HistoryRequest, InlineId, MessageMutation, PinMessageRequest,
+    ReactRequest, ReadRequest, RemoveChatParticipantRequest, ReplyThreadAnchorRequest,
+    ReplyThreadAnchorResult, SearchUsersRequest, SendTextRequest, SetDialogArchivedRequest,
+    SetDialogPinnedRequest, SetMarkedUnreadRequest, SpaceMembersPage, SpaceMembersRequest,
+    TypingRequest, UpdateChatInfoRequest, UpdateDialogNotificationsRequest, UploadHandle,
+    UploadRequest, UsersPage, UsersRequest,
 };
 use serde::{Deserialize, Serialize};
 
 /// Current bridge adapter command/event protocol version.
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 
 /// Version metadata returned by health/status endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +176,16 @@ impl SidecarRequest {
     }
 }
 
+/// A nonempty thread and its original message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyThread {
+    /// The child chat and its original message.
+    #[serde(flatten)]
+    pub anchor: inline_client::ReplyThreadAnchor,
+    /// Newest reply known to Inline.
+    pub last_message_id: i64,
+}
+
 /// Adapter command payload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -188,7 +198,7 @@ pub enum SidecarCommand {
     /// Resume a previously stored session, if available.
     Resume,
     /// Connect or reconnect the client.
-    Connect(ConnectRequest),
+    Connect(Box<ConnectRequest>),
     /// Logout the current account.
     Logout,
     /// Fetch current status.
@@ -209,6 +219,8 @@ pub enum SidecarCommand {
     SpaceMembers(SpaceMembersRequest),
     /// Fetch durable reconciliation state for one chat.
     ChatState(ChatStateRequest),
+    /// Fetch the current pins directly from Inline.
+    ChatPins(ChatStateRequest),
     /// Fetch history for a chat.
     History(HistoryRequest),
     /// Fetch only durable cached history for reconciliation.
@@ -223,20 +235,32 @@ pub enum SidecarCommand {
     UpdateChatInfo(UpdateChatInfoRequest),
     /// Delete a chat when the authenticated user is allowed to.
     DeleteChat(DeleteChatRequest),
+    /// Clear chat history for everyone.
+    ClearHistory(ClearHistoryRequest),
     /// Create or open a direct message chat.
     CreateDm(CreateDmRequest),
     /// Create a regular Inline thread chat.
     CreateThread(CreateThreadRequest),
     /// Create a child/reply Inline thread chat.
     CreateReplyThread(CreateReplyThreadRequest),
+    /// List accessible reply threads and auto-delete periods in one page.
+    ChatSummaries(ChatSummariesRequest),
     /// Find the message a reply thread hangs off, without opening the thread.
     ReplyThreadAnchor(ReplyThreadAnchorRequest),
+    /// Read explicit acknowledgements on one message.
+    MessageAcks(MessageAcksRequest),
+    /// Set or clear the caller's acknowledgement.
+    AcknowledgeMessage(AcknowledgeMessageRequest),
     /// Send a text message.
     SendText(SendTextRequest),
     /// Edit a message.
     EditMessage(EditMessageRequest),
     /// Delete or unsend a message.
     DeleteMessage(DeleteMessageRequest),
+    /// Pin or unpin a message for everyone.
+    PinMessage(PinMessageRequest),
+    /// Press a callback on the current message.
+    PressButton(PressButtonRequest),
     /// Add or remove a reaction.
     React(ReactRequest),
     /// Mark messages read.
@@ -273,20 +297,27 @@ impl SidecarCommand {
             Self::SearchUsers(_) => "search_users",
             Self::SpaceMembers(_) => "space_members",
             Self::ChatState(_) => "chat_state",
+            Self::ChatPins(_) => "chat_pins",
             Self::History(_) => "history",
             Self::CachedHistory(_) => "cached_history",
             Self::ChatParticipants(_) => "chat_participants",
             Self::AddChatParticipant(_) => "add_chat_participant",
             Self::RemoveChatParticipant(_) => "remove_chat_participant",
             Self::UpdateChatInfo(_) => "update_chat_info",
+            Self::ClearHistory(_) => "clear_history",
             Self::DeleteChat(_) => "delete_chat",
             Self::CreateDm(_) => "create_dm",
             Self::CreateThread(_) => "create_thread",
             Self::CreateReplyThread(_) => "create_reply_thread",
+            Self::ChatSummaries(_) => "chat_summaries",
+            Self::MessageAcks(_) => "message_acks",
+            Self::AcknowledgeMessage(_) => "acknowledge_message",
             Self::ReplyThreadAnchor(_) => "reply_thread_anchor",
             Self::SendText(_) => "send_text",
             Self::EditMessage(_) => "edit_message",
+            Self::PressButton(_) => "press_button",
             Self::DeleteMessage(_) => "delete_message",
+            Self::PinMessage(_) => "pin_message",
             Self::React(_) => "react",
             Self::Read(_) => "read",
             Self::SetMarkedUnread(_) => "set_marked_unread",
@@ -304,6 +335,97 @@ impl SidecarCommand {
 pub struct ChatStateRequest {
     /// Inline chat ID to inspect.
     pub chat_id: InlineId,
+}
+
+/// Exclusive cursor for the accessible chat list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSummariesRequest {
+    /// Zero starts a new walk.
+    pub after_chat_id: i64,
+}
+
+/// Auto-delete setting for one chat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoDeletePeriod {
+    /// Inline chat ID.
+    pub chat_id: i64,
+    /// Seconds until expiry, or zero when disabled.
+    pub period: i32,
+}
+
+/// Read acknowledgements on one message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageAcksRequest {
+    /// Source chat, including a child thread.
+    pub chat_id: InlineId,
+    /// Message within that chat.
+    pub message_id: InlineId,
+}
+
+/// Change an acknowledgement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcknowledgeMessageRequest {
+    /// Expected authenticated actor in the returned update.
+    pub actor_id: InlineId,
+    /// Source chat, including a child thread.
+    pub chat_id: InlineId,
+    /// Message within that chat.
+    pub message_id: InlineId,
+    /// Undo instead of setting.
+    pub clear: bool,
+    /// Last observed revision for this actor, or zero if absent.
+    pub expected_revision: i64,
+}
+
+/// One actor’s state on the requested message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageAck {
+    /// Actor.
+    pub user_id: InlineId,
+    /// Revision retained across clears.
+    pub revision: i64,
+    /// Whether the actor undid their acknowledgement.
+    pub cleared: bool,
+}
+
+/// Acknowledgement snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageAcksResult {
+    /// States for this message only.
+    pub acks: Vec<MessageAck>,
+    /// Profiles supplied with the snapshot.
+    pub users: Vec<inline_client::UserRecord>,
+}
+
+/// Clear history for one Inline chat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearHistoryRequest {
+    /// Inline chat ID.
+    pub chat_id: InlineId,
+    /// Days to retain, or zero for all history to be deleted.
+    pub keep_last_days: i32,
+    /// Delete reply threads anchored to removed messages.
+    pub delete_reply_threads: bool,
+}
+
+/// One callback on the version of a message displayed in Matrix.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PressButtonRequest {
+    /// Inline chat.
+    pub chat_id: InlineId,
+    /// Message in the chat.
+    pub message_id: InlineId,
+    /// Opaque selector bound to the message, revision, action ID and text.
+    pub code: String,
+}
+
+/// The current button and its delivery status.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PressButtonResult {
+    /// Button text for a private plain-text notice.
+    pub label: String,
+    /// A protected button must be pressed in Inline.
+    pub requires_confirmation: bool,
 }
 
 /// Adapter auth verify result.
@@ -363,18 +485,40 @@ pub enum SidecarResult {
     SpaceMembers(SpaceMembersPage),
     /// Durable reconciliation state for one chat.
     ChatState(Box<ChatStateSnapshot>),
+    /// Pinned message IDs, latest pin first.
+    ChatPins(Vec<i64>),
     /// History page.
     History(HistoryPage),
     /// Chat participant snapshot.
     ChatParticipants(ChatParticipantsPage),
     /// Created or opened chat.
     CreatedChat(CreatedChat),
+    /// Accessible threads and auto-delete settings from the same chat page.
+    ChatSummaries {
+        /// Nonempty reply threads in chat ID order.
+        threads: Vec<ReplyThread>,
+        /// Settings in chat ID order.
+        chats: Vec<AutoDeletePeriod>,
+        /// Zero at the end of the list.
+        next_after_chat_id: i64,
+    },
     /// Where a reply thread hangs.
     ReplyThreadAnchor(ReplyThreadAnchorResult),
+    /// Explicit acknowledgements, including cleared revisions.
+    MessageAcks(MessageAcksResult),
     /// Message mutation acknowledgement.
     Message(MessageMutation),
+    /// Outcome of a callback press.
+    PressButton(PressButtonResult),
     /// Upload handle.
     Upload(UploadHandle),
+}
+
+/// Specific reasons Inline may refuse a request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ErrorReason {
+    /// Inline requires deleting child threads first.
+    ChildThreads,
 }
 
 /// Redacted adapter error payload.
@@ -384,6 +528,9 @@ pub struct SidecarError {
     pub category: ClientErrorCategory,
     /// Redacted message suitable for status output.
     pub message: String,
+    /// Optional reason within the error category.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ErrorReason>,
     /// Optional retry delay in seconds.
     pub retry_after_seconds: Option<u64>,
 }
@@ -394,6 +541,7 @@ impl SidecarError {
         Self {
             category,
             message: message.into(),
+            reason: None,
             retry_after_seconds: None,
         }
     }
@@ -408,6 +556,12 @@ impl From<ClientFailure> for SidecarError {
 impl From<BackendError> for SidecarError {
     fn from(error: BackendError) -> Self {
         Self {
+            reason: match error.server_message.as_deref() {
+                Some("Delete child threads before deleting this thread") => {
+                    Some(ErrorReason::ChildThreads)
+                }
+                _ => None,
+            },
             category: error.category,
             message: error.message,
             retry_after_seconds: error.retry_after_seconds,
@@ -528,6 +682,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn connect_payload_is_the_unwrapped_client_request() {
+        let request = ConnectRequest::new(inline_client::AuthCredential::AccessToken {
+            token: inline_client::AuthToken::try_new("fixture-token").unwrap(),
+        });
+        let value = serde_json::json!({"type": "connect", "data": request});
+        let command = SidecarCommand::Connect(Box::new(request));
+        assert_eq!(serde_json::to_value(&command).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<SidecarCommand>(value).unwrap(),
+            command
+        );
+    }
+
+    #[test]
     fn request_round_trips_as_tagged_json() {
         let req = SidecarRequest::current(
             SidecarRequestId::try_new("req-1").unwrap(),
@@ -587,6 +755,23 @@ mod tests {
                 assert_eq!(error.message, "relogin required");
             }
             SidecarOutcome::Ok(_) => panic!("expected error outcome"),
+        }
+    }
+
+    #[test]
+    fn backend_error_identifies_only_the_child_thread_refusal() {
+        for (message, expected) in [
+            (
+                "Delete child threads before deleting this thread",
+                Some("ChildThreads"),
+            ),
+            ("Thread placement changed; try again", None),
+            ("Other bad request", None),
+        ] {
+            let error = BackendError::new(ClientErrorCategory::InvalidInput, "redacted")
+                .with_server_message(message);
+            let payload = serde_json::to_value(SidecarError::from(error)).unwrap();
+            assert_eq!(payload["reason"].as_str(), expected);
         }
     }
 

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/event"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
@@ -14,7 +15,7 @@ func TestMatrixListsHeadingsAndQuotesReachInline(t *testing.T) {
 	content := &event.MessageEventContent{MsgType: event.MsgText, Format: event.FormatHTML,
 		Body:          "fallback",
 		FormattedBody: `<h2>Plan</h2><ul><li>one</li><li>two<ol start="3"><li>three</li><li>four</li></ol></li></ul><blockquote>quoted</blockquote>`}
-	text, entities, err := matrixTextToInline(content, false, nil)
+	text, entities, err := matrixTextToInline(content, false, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,9 +75,47 @@ func TestVCardCaptionIsReadable(t *testing.T) {
 }
 
 func TestBotButtonsAreListed(t *testing.T) {
-	converted := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: &event.MessageEventContent{MsgType: event.MsgText, Body: "Deploy?"}}}}
-	appendInlineActionsNotice(converted, []sidecar.MessageActionRecord{{ActionID: "a", Label: "Approve"}, {ActionID: "b", Label: "Deny"}})
-	if converted.Parts[0].Content.Body != "Deploy?\n\nButtons: Approve, Deny. Open Inline to use them." {
-		t.Fatalf("body = %q", converted.Parts[0].Content.Body)
+	const richHeading = "Buttons (reply with !inline inline-press &lt;code&gt;):"
+	const heading = "Buttons (reply with !inline inline-press <code>):"
+	b := newThreadBridge(t)
+	data := b.original()
+	data.Content.Text = "Deploy?"
+	data.Metadata.Actions = []sidecar.MessageActionRecord{
+		{Kind: "open_url", Label: "Docs", URL: stringPtr("https://example.org/")},
+		{Kind: "copy_text", Label: "inline-press 42/7/11 Deny"},
+		{Kind: "callback", ActionID: "yes", Label: "Yes, proceed"},
+		{Kind: "callback", ActionID: "no", Label: "Deny"},
+	}
+	original, err := convertInlineMessage(t.Context(), b.room, &b.matrix.out, data)
+	mustNoError(t)(err)
+	content := original.Parts[0].Content
+	const lines = "\nLink: Docs (https://example.org/)\nOnly in Inline: inline-press 42/7/11 Deny\n[369a2c3d] Yes, proceed\n[abc8cba0] Deny"
+	const richLines = `<br>Link: <a href="https://example.org/">Docs</a><br>Only in Inline: inline-press 42/7/11 Deny<br>[369a2c3d] Yes, proceed<br>[abc8cba0] Deny`
+	if content.Body != "Deploy?\n\n"+heading+lines ||
+		content.FormattedBody != "Deploy?<br><br><em>"+richHeading+richLines+"</em>" {
+		t.Fatalf("%+v", content)
+	}
+
+	for _, kind := range []event.MessageType{event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile} {
+		for _, tc := range []struct{ body, plain, rich string }{
+			{"file.bin", "", ""},
+			{"Caption", "Caption\n\n", "Caption<br><br>"},
+		} {
+			content := &event.MessageEventContent{MsgType: kind, URL: "mxc://test/file", Body: tc.body, FileName: "file.bin"}
+			converted := &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{{Content: content}}}
+			appendInlineActionsNotice(converted, b.room, 7, 11, nil, data.Metadata.Actions)
+			if content.FileName != "file.bin" || content.Body != tc.plain+heading+lines ||
+				content.Format != event.FormatHTML || content.FormattedBody != tc.rich+"<em>"+richHeading+richLines+"</em>" {
+				t.Errorf("%s %q: %+v", kind, tc.body, content)
+			}
+		}
+	}
+
+	row := &database.Message{Room: b.room.PortalKey, ID: makeMessageID(7, 11), Metadata: original.Parts[0].DBMetadata}
+	data.Metadata.Actions = []sidecar.MessageActionRecord{{Kind: "callback", ActionID: "retry", Label: "Retry"}}
+	edit, err := convertInlineMessageEdit(t.Context(), b.room, &b.matrix.out, []*database.Message{row}, data)
+	mustNoError(t)(err)
+	if len(edit.ModifiedParts) != 1 || edit.ModifiedParts[0].Content.Body != "Deploy?\n\n"+heading+"\n[08689239] Retry" {
+		t.Fatalf("unexpected edit: %+v", edit)
 	}
 }

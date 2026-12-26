@@ -94,9 +94,10 @@ func downloadBoundedMatrixMedia(ctx context.Context, client matrixMediaDownloade
 		return nil, permanentMediaFailure(fmt.Errorf("Matrix media contains no bytes"))
 	}
 	if content.File != nil {
-		// DecryptInPlace verifies SHA-256 of the entire bounded ciphertext before
-		// exposing any plaintext to the sidecar, including for chunked responses.
-		if err := content.File.DecryptInPlace(data); err != nil {
+		// Before exposing plaintext, verify the SHA-256 of the entire ciphertext
+		// for AES-CTR or authenticate every FLOE segment, including the last.
+		data, err = content.File.DecryptInPlaceReturn(data)
+		if err != nil {
 			return nil, permanentMediaFailure(fmt.Errorf("verify Matrix attachment: %w", err))
 		}
 	}

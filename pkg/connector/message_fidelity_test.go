@@ -31,7 +31,7 @@ func TestMatrixRichTextUsesUTF16AndVerifiedMentions(t *testing.T) {
 			return fidelityInt(42)
 		}
 		return nil
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func TestInlineRichTextEscapesCrossingsAndMalformedRanges(t *testing.T) {
 	if content.Format != event.FormatHTML || strings.Contains(content.FormattedBody, "<ab>") || strings.Contains(content.FormattedBody, "javascript") || strings.Contains(content.FormattedBody, "<code>") {
 		t.Fatalf("HTML = %q", content.FormattedBody)
 	}
-	roundTrip, entities, err := matrixTextToInline(content, false, nil)
+	roundTrip, entities, err := matrixTextToInline(content, false, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +286,7 @@ type fidelityDownloadFunc func(context.Context, id.ContentURI) (*http.Response, 
 func (f fidelityDownloadFunc) Download(ctx context.Context, uri id.ContentURI) (*http.Response, error) {
 	return f(ctx, uri)
 }
-func TestBoundedMatrixMediaRejectsLyingLengthAndEncryptedHashMismatch(t *testing.T) {
+func TestBoundedMatrixMediaEncryptedAttachments(t *testing.T) {
 	file := attachment.NewEncryptedFile()
 	encrypted := file.Encrypt([]byte("plaintext"))
 	encrypted[0] ^= 0xff
@@ -300,6 +300,17 @@ func TestBoundedMatrixMediaRejectsLyingLengthAndEncryptedHashMismatch(t *testing
 	if _, err := downloadBoundedMatrixMedia(t.Context(), downloader, content, 2); err == nil || !isPermanentMediaFailure(err) {
 		t.Fatalf("lying Content-Length = %v", err)
 	}
+	floe := attachment.NewFLOEFile()
+	encrypted, err := floe.Encrypt([]byte("photo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	content.File.EncryptedFile = *floe.ToStandard()
+	data, err := downloadBoundedMatrixMedia(t.Context(), downloader, content, int64(len(encrypted)))
+	if err != nil || string(data) != "photo" {
+		t.Fatalf("FLOE download = %q, %v", data, err)
+	}
+
 	content.Info = &event.FileInfo{Size: 100}
 	calls := 0
 	neverDownload := fidelityDownloadFunc(func(context.Context, id.ContentURI) (*http.Response, error) {
@@ -348,5 +359,59 @@ func TestMatrixEditRejectsAttachmentReplacementBeforeSourceMutation(t *testing.T
 	legitimate.FileName = "picture.jpg"
 	if err := validateCaptionEdit(original, legitimate); err != nil {
 		t.Fatalf("caption with original filename rejected: %v", err)
+	}
+}
+
+func TestMatrixTableCellsAndEmojiRetainTextAndOffsets(t *testing.T) {
+	content := &event.MessageEventContent{MsgType: event.MsgText, Body: "Build :failed: Mon Tue 1 20", Format: event.FormatHTML,
+		FormattedBody: `<p>Build <img data-mx-emoticon src="mxc://example/one" alt=":failed:"></p><table>
+          <thead><tr><th>Mon</th> <th>Tue</th></tr></thead>
+          <tbody><tr><td>1</td><td><strong>20</strong></td></tr>
+          <tr><td></td><td><img data-mx-emoticon alt="🟢" src="mxc://example/two"><i>ok</i></td></tr></tbody>
+        </table><p>End</p>`}
+	text, entities, err := matrixTextToInline(content, false, nil, nil)
+	const want = "Build :failed:\nMon\tTue\n1\t20\n\t🟢ok\nEnd"
+	if err != nil || text != want {
+		t.Fatalf("table and emoji %q, err=%v", text, err)
+	}
+	if len(entities) != 2 {
+		t.Fatalf("entities: %+v", entities)
+	}
+	for i, label := range []string{"20", "ok"} {
+		if e := entities[i]; e.Offset != int64(utf16Length(text[:strings.Index(text, label)])) || e.Length != 2 {
+			t.Fatalf("entity %s moved: %+v", label, e)
+		}
+	}
+}
+
+func TestMatrixEmojiCaptionAndTableSections(t *testing.T) {
+	for html, want := range map[string]string{
+		`12<table><tr><td>34</td></tr></table>56`:                        "12\n34\n56",
+		`<img data-mx-emoticon src="mxc://example/one">`:                 ":unnamed-emoji:",
+		`<img data-mx-emoticon src="mxc://example/one" alt=":success:">`: ":success:",
+		`<img data-mx-emoticon title=":retry:" src="mxc://example/one">`: ":retry:",
+		`<img alt="&lt;img&gt;" src="https://invalid.example/photo">`:    "<img>",
+		`<table><caption>Amounts</caption><tr><td><p>1</p></td><td><p>2</p></td><td></td></tr><tfoot><tr><td>Total</td><td>3</td></tr></tfoot></table>`: "Amounts\n1\t2\t\nTotal\t3",
+		`<mx-reply><img data-mx-emoticon alt=":quoted:"></mx-reply><b>hello</b> <img data-mx-emoticon alt=":new:">`:                                     "hello :new:",
+	} {
+		content := &event.MessageEventContent{MsgType: event.MsgImage, Body: "caption", FileName: "photo.png", Format: event.FormatHTML, FormattedBody: html}
+		text, _, err := matrixTextToInline(content, true, nil, nil)
+		if err != nil || text != want {
+			t.Errorf("%s => %q (want %q), err=%v", html, text, want, err)
+		}
+	}
+}
+
+func TestMatrixTableAndEmojiSentToInline(t *testing.T) {
+	b := newThreadBridge(t)
+	msg := b.matrixReply("$formatted", nil)
+	msg.ThreadRoot, msg.Content.RelatesTo = nil, nil
+	msg.Content.Body = "Build :failed: Mon Tue 1 20"
+	msg.Content.Format = event.FormatHTML
+	msg.Content.FormattedBody = `Build <img data-mx-emoticon src="mxc://example/one" alt=":failed:"><table><tr><th>Mon</th><th>Tue</th></tr><tr><td>1</td><td>20</td></tr></table>`
+	_, err := b.HandleMatrixMessage(t.Context(), msg)
+	mustNoError(t)(err)
+	if len(b.inline.sends) != 1 || b.inline.sends[0].Text != "Build :failed:\nMon\tTue\n1\t20" {
+		t.Fatalf("sent %+v", b.inline.sends)
 	}
 }

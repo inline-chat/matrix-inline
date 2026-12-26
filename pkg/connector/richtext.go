@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -106,9 +107,29 @@ func (ic *InlineClient) matrixMentionResolver(mxid id.UserID) *int64 {
 	return &userID
 }
 
+const server = `(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|%5B(?:[0-9A-Fa-f.]|%3A)+%5D)(?:(?::|%3A)[0-9]+)?`
+
+// Only group 1, the link itself, is replaced.
+var matrixEventLinks = regexp.MustCompile(`(?:^|[\s\p{Z}\p{Ps}\p{Pi}<"'])` +
+	`(https://matrix\.to/#/(?:!|%21)[^/?\s<>"]+/(?:\$|%24)(?:[A-Za-z0-9_+=-]|%2F)+(?:(?::|%3A)` + server + `)?` +
+	`(?:\?via=` + server + `(?:&via=` + server + `)*)?)`)
+
+var linkEnds = regexp.MustCompile(`^[?.:;,!]*(?:$|[\s\p{Z}\p{Pe}\p{Pf}>"'。、！？，])`)
+
+// Inline detects visible web URLs even over explicit link entities, so a label
+// that is itself a link to the same message is rewritten too.
+func rewriteLinkLabel(node *xhtml.Node, link string, messageLink func(string) string) {
+	for node.FirstChild != nil && node.FirstChild.NextSibling == nil {
+		node = node.FirstChild
+	}
+	if node.Type == xhtml.TextNode && messageLink(node.Data) == link {
+		node.Data = link
+	}
+}
+
 // matrixTextToInline walks the Matrix HTML tree directly. Markdown is not an
 // intermediate representation, so literal punctuation and nested entities survive.
-func matrixTextToInline(content *event.MessageEventContent, caption bool, resolve func(id.UserID) *int64) (string, []sidecar.MessageEntityRecord, error) {
+func matrixTextToInline(content *event.MessageEventContent, caption bool, resolve func(id.UserID) *int64, messageLink func(string) string) (string, []sidecar.MessageEntityRecord, error) {
 	entities := make([]sidecar.MessageEntityRecord, 0)
 	if content == nil {
 		return "", entities, fmt.Errorf("missing Matrix message content")
@@ -117,27 +138,26 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 	if caption {
 		text = content.GetCaption()
 	}
-	if content.Format != event.FormatHTML || content.FormattedBody == "" || (caption && text == "") {
-		if !utf8.ValidString(text) {
-			return "", nil, fmt.Errorf("Inline text must be valid UTF-8")
+	nodes := []*xhtml.Node{{Type: xhtml.TextNode, Data: text}}
+	if content.Format == event.FormatHTML && content.FormattedBody != "" && (!caption || text != "") {
+		if len(content.FormattedBody) > 1<<20 {
+			return "", nil, fmt.Errorf("Matrix formatted message is too large")
 		}
-		if utf16Length(text) > maxInlineTextUTF16Units {
-			return "", nil, errInlineTextTooLong
+		var err error
+		nodes, err = xhtml.ParseFragment(strings.NewReader(content.FormattedBody), &xhtml.Node{Type: xhtml.ElementNode, Data: "div", DataAtom: atom.Div})
+		if err != nil {
+			return "", nil, fmt.Errorf("parse Matrix formatted text: %w", err)
 		}
-		return text, entities, nil
-	}
-	if len(content.FormattedBody) > 1<<20 {
-		return "", nil, fmt.Errorf("Matrix formatted message is too large")
-	}
-	nodes, err := xhtml.ParseFragment(strings.NewReader(content.FormattedBody), &xhtml.Node{Type: xhtml.ElementNode, Data: "div", DataAtom: atom.Div})
-	if err != nil {
-		return "", nil, fmt.Errorf("parse Matrix formatted text: %w", err)
+	} else if !utf8.ValidString(text) {
+		return "", nil, fmt.Errorf("Inline text must be valid UTF-8")
 	}
 	var body strings.Builder
 	units := int64(0)
 	write := func(value string) { body.WriteString(value); units += int64(utf16Length(value)) }
+	// Keep an initial paragraph inside its cell instead of breaking the row.
+	cellStart := int64(-1)
 	newline := func() {
-		if body.Len() > 0 && !strings.HasSuffix(body.String(), "\n") {
+		if units != cellStart && body.Len() > 0 && !strings.HasSuffix(body.String(), "\n") {
 			write("\n")
 		}
 	}
@@ -148,13 +168,36 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		next    int
 	}
 	var lists []openList
-	var walk func(*xhtml.Node, int, bool) error
-	walk = func(node *xhtml.Node, depth int, inPre bool) error {
+	var walk func(*xhtml.Node, int, bool, bool) error
+	walk = func(node *xhtml.Node, depth int, inPre, skipLinks bool) error {
 		if depth > 128 {
 			return fmt.Errorf("Matrix formatted text nesting is too deep")
 		}
 		if node.Type == xhtml.TextNode {
-			write(node.Data)
+			if node.Parent != nil && !inPre {
+				switch node.Parent.Data {
+				case "table", "thead", "tbody", "tfoot", "tr", "colgroup":
+					// Source indentation between structural elements isn't a cell.
+					if strings.TrimSpace(node.Data) == "" {
+						return nil
+					}
+				}
+			}
+			last := 0
+			if !skipLinks && messageLink != nil {
+				// inline-client refuses more than 1,024 entities.
+				for _, match := range matrixEventLinks.FindAllStringSubmatchIndex(node.Data, max(0, 1024-len(entities))) {
+					start, end := match[2], match[3]
+					if href := messageLink(node.Data[start:end]); href != "" && linkEnds.MatchString(node.Data[end:]) {
+						write(node.Data[last:start])
+						offset := units
+						write(href)
+						entities = append(entities, sidecar.MessageEntityRecord{Kind: "TYPE_TEXT_URL", Offset: offset, Length: units - offset, Value: &href})
+						last = end
+					}
+				}
+			}
+			write(node.Data[last:])
 			return nil
 		}
 		if node.Type != xhtml.ElementNode {
@@ -165,7 +208,11 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		case "script", "style", "mx-reply":
 			return nil
 		}
+		customEmoji := false
 		for _, a := range node.Attr {
+			if a.Key == "data-mx-emoticon" {
+				customEmoji = true
+			}
 			if a.Key == "data-mx-forwarded-notice" {
 				// The bridge's own "Forwarded from" line, back in an edit.
 				return nil
@@ -177,7 +224,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			return nil
 		}
 		heading := len(tag) == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6'
-		block := heading || tag == "p" || tag == "div" || tag == "blockquote" || tag == "li" || tag == "pre" || tag == "ul" || tag == "ol"
+		block := heading || tag == "table" || tag == "caption" || tag == "tr" || tag == "p" || tag == "div" || tag == "blockquote" || tag == "li" || tag == "pre" || tag == "ul" || tag == "ol"
 		if block {
 			newline()
 		}
@@ -190,6 +237,18 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			return ""
 		}
 		switch tag {
+		case "img":
+			// Inline has no embedded Matrix images. Keep the visible label
+			// as literal text, without resolving the image URL or parsing HTML.
+			label := attr("alt")
+			if customEmoji && strings.TrimSpace(label) == "" {
+				label = attr("title")
+				if strings.TrimSpace(label) == "" {
+					label = ":unnamed-emoji:"
+				}
+			}
+			write(label)
+			return nil
 		case "ul", "ol":
 			list := openList{ordered: tag == "ol", next: 1}
 			if n, err := strconv.Atoi(attr("start")); err == nil && list.ordered {
@@ -248,6 +307,12 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			if href != "" {
 				entity.Kind = "TYPE_TEXT_URL"
 				entity.Value = &href
+				if !skipLinks && messageLink != nil {
+					if link := messageLink(href); link != "" {
+						rewriteLinkLabel(node, link, messageLink)
+						href = link
+					}
+				}
 				parsed, _ := url.Parse(href)
 				if parsed.Host == "matrix.to" && strings.HasPrefix(parsed.Fragment, "/@") && resolve != nil {
 					target := strings.SplitN(strings.TrimPrefix(parsed.Fragment, "/"), "?", 2)[0]
@@ -259,10 +324,20 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 				}
 			}
 		}
+		cells := 0
 		for child := node.FirstChild; child != nil; child = child.NextSibling {
-			if err := walk(child, depth+1, inPre || tag == "pre"); err != nil {
+			previousStart := cellStart
+			if tag == "tr" && child.Type == xhtml.ElementNode && (child.Data == "th" || child.Data == "td") {
+				if cells > 0 {
+					write("\t")
+				}
+				cells++
+				cellStart = units
+			}
+			if err := walk(child, depth+1, inPre || tag == "pre", skipLinks || tag == "pre" || tag == "code" || tag == "a"); err != nil {
 				return err
 			}
+			cellStart = previousStart
 		}
 		entity.Length = units - start
 		if entity.Kind != "" && entity.Length > 0 {
@@ -271,7 +346,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 				return fmt.Errorf("Matrix formatted text has too many entities")
 			}
 		}
-		if block && node.NextSibling != nil {
+		if block && tag != "tr" && node.NextSibling != nil {
 			newline()
 		}
 		if units > maxInlineTextUTF16Units {
@@ -279,9 +354,14 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		}
 		return nil
 	}
-	for _, node := range nodes {
-		if err := walk(node, 0, false); err != nil {
+	for i, node := range nodes {
+		if err := walk(node, 0, false, false); err != nil {
 			return "", nil, err
+		}
+		// ParseFragment detaches its top-level nodes, so a table here
+		// has no NextSibling even when more text follows.
+		if node.DataAtom == atom.Table && i+1 < len(nodes) {
+			newline()
 		}
 	}
 	text = body.String()
@@ -306,7 +386,7 @@ type formattedSpan struct {
 	mention     id.UserID
 }
 
-func applyInlineEntities(content *event.MessageEventContent, text string, entities []sidecar.MessageEntityRecord, resolve nativeMentionResolver, chatLink func(int64) string) {
+func applyInlineEntities(content *event.MessageEventContent, text string, entities []sidecar.MessageEntityRecord, resolve nativeMentionResolver, chatLink func(int64, int64) string) {
 	// An explicit empty mention set disables legacy @room/display-name inference.
 	content.Mentions = &event.Mentions{}
 	if text == "" || !utf8.ValidString(text) || len(text) > 1<<20 || len(entities) > 2048 {
@@ -357,6 +437,9 @@ func applyInlineEntities(content *event.MessageEventContent, text string, entiti
 				value = "tel:" + value
 			}
 			href := safeEntityURL(value)
+			if href == "" && (entity.Kind == "TYPE_URL" || entity.Kind == "TYPE_TEXT_URL") {
+				href = inlineMessageLink(value, chatLink)
+			}
 			if href == "" {
 				continue
 			}
@@ -376,7 +459,7 @@ func applyInlineEntities(content *event.MessageEventContent, text string, entiti
 			if entity.ChatID == nil || chatLink == nil {
 				continue
 			}
-			href := chatLink(*entity.ChatID)
+			href := chatLink(*entity.ChatID, 0)
 			if href == "" {
 				continue
 			}
@@ -512,6 +595,10 @@ func fitMatrixContentText(content *event.MessageEventContent) bool {
 		}
 		used += size
 		cut = offset + utf8.RuneLen(r)
+	}
+	lastLine := strings.LastIndexByte(content.Body[:cut], '\n') + 1
+	if line := content.Body[lastLine:]; len(line) > 10 && line[0] == '[' && line[9:11] == "] " && validButtonCode(line[1:9]) {
+		cut = lastLine
 	}
 	content.Body = strings.TrimRightFunc(content.Body[:cut], func(r rune) bool { return r == ' ' || r == '\n' || r == '\t' }) + matrixTextCutOffNotice
 	return true

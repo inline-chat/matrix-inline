@@ -112,7 +112,7 @@ func TestHistoryCompletionRejectsAdmissionAndBackgrounding(t *testing.T) {
 		}
 	}
 	request := historyRequestForDelivery(sidecar.DialogRecord{ChatID: 7}, 0, 20)
-	if request.AfterMessageID == nil || *request.AfterMessageID != 0 {
+	if request.AfterMessageID != nil || request.BeforeMessageID == nil || *request.BeforeMessageID != 21 {
 		t.Fatal("initial catchup requests latest window instead of oldest page")
 	}
 }
@@ -174,14 +174,13 @@ func (*deliveryTestNetwork) LoadUserLogin(_ context.Context, login *bridgev2.Use
 func (*deliveryTestNetwork) GetCapabilities() *bridgev2.NetworkGeneralCapabilities {
 	return &bridgev2.NetworkGeneralCapabilities{}
 }
-func TestFrameworkBackgroundResultCannotCommitDelivery(t *testing.T) {
-	db := testBridgeDatabase(t)
-	br := bridgev2.NewBridge(db.BridgeID, db.Database, zerolog.Nop(), &bridgeconfig.BridgeConfig{SplitPortals: true}, &deliveryTestMatrix{}, &deliveryTestNetwork{}, func(*bridgev2.Bridge) bridgev2.CommandProcessor { return nil })
-	br.BackgroundCtx = t.Context()
-	if err := db.User.Insert(t.Context(), &database.User{MXID: "@test:example.org"}); err != nil {
+
+func insertTestLogin(t *testing.T, br *bridgev2.Bridge, metadata *UserLoginMetadata) *bridgev2.UserLogin {
+	t.Helper()
+	if err := br.DB.User.Insert(t.Context(), &database.User{MXID: "@test:example.org"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "42", UserMXID: "@test:example.org", Metadata: &UserLoginMetadata{}}); err != nil {
+	if err := br.DB.UserLogin.Insert(t.Context(), &database.UserLogin{ID: "42", UserMXID: "@test:example.org", Metadata: metadata}); err != nil {
 		t.Fatal(err)
 	}
 	login, err := br.GetExistingUserLoginByID(t.Context(), "42")
@@ -189,6 +188,14 @@ func TestFrameworkBackgroundResultCannotCommitDelivery(t *testing.T) {
 		t.Fatalf("load login: %v", err)
 	}
 	t.Cleanup(login.BridgeState.Destroy)
+	return login
+}
+
+func TestFrameworkBackgroundResultCannotCommitDelivery(t *testing.T) {
+	db := testBridgeDatabase(t)
+	br := bridgev2.NewBridge(db.BridgeID, db.Database, zerolog.Nop(), &bridgeconfig.BridgeConfig{SplitPortals: true}, &deliveryTestMatrix{}, &deliveryTestNetwork{}, func(*bridgev2.Bridge) bridgev2.CommandProcessor { return nil })
+	br.BackgroundCtx = t.Context()
+	login := insertTestLogin(t, br, &UserLoginMetadata{})
 	key := networkid.PortalKey{ID: "7", Receiver: "42"}
 	if err := db.Portal.Insert(t.Context(), &database.Portal{PortalKey: key, MXID: "!room:example.org"}); err != nil {
 		t.Fatal(err)
@@ -242,19 +249,29 @@ func TestFrameworkBackgroundResultCannotCommitDelivery(t *testing.T) {
 	}
 }
 
-func TestPrivateReadTransportDoesNotClearManualUnread(t *testing.T) {
+func TestPrivateReadTransportPreservesThreadsAndManualUnread(t *testing.T) {
 	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		if r.Method != "POST" || !strings.HasSuffix(r.URL.Path, "/read_markers") {
+		if r.Method != "POST" {
 			t.Errorf("unexpected read side effect: %s %s", r.Method, r.URL.Path)
 		}
 		var request map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Error(err)
 		}
-		if request["m.read.private"] != "$safe" || request["m.fully_read"] != "$safe" {
-			t.Errorf("missing private markers: %+v", request)
+		switch calls {
+		case 1:
+			if !strings.HasSuffix(r.URL.Path, "/receipt/m.read.private/$safe") || request["thread_id"] != "main" {
+				t.Errorf("expected private main timeline receipt: %s %+v", r.URL.Path, request)
+			}
+		case 2:
+			if !strings.HasSuffix(r.URL.Path, "/read_markers") || request["m.fully_read"] != "$safe" {
+				t.Errorf("expected fully-read marker: %s %+v", r.URL.Path, request)
+			}
+		}
+		if _, unthreaded := request["m.read.private"]; unthreaded {
+			t.Error("unthreaded receipt would clear unread replies")
 		}
 		if _, public := request["m.read"]; public {
 			t.Error("source receipt exposed publicly")
@@ -284,7 +301,7 @@ func TestPrivateReadTransportDoesNotClearManualUnread(t *testing.T) {
 	if err := writePrivateReadMarkers(t.Context(), intent, "!room:example.org", "$safe"); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 1 {
+	if calls != 2 {
 		t.Fatalf("receipt made %d writes", calls)
 	}
 }

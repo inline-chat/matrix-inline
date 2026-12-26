@@ -3,8 +3,6 @@ package connector
 import (
 	"context"
 	"fmt"
-	"net"
-	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -14,6 +12,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -45,9 +44,11 @@ const (
 )
 
 type InlineConnector struct {
-	br     *bridgev2.Bridge
-	Config Config
-	names  *nameTemplates
+	emojiAssets    *emojiAssets
+	useDirectMedia bool
+	br             *bridgev2.Bridge
+	Config         Config
+	names          *nameTemplates
 }
 
 type Config struct {
@@ -57,15 +58,20 @@ type Config struct {
 	SidecarURL    string `yaml:"sidecar_url" json:"sidecar_url"`
 	HiddenDialogs string `yaml:"hidden_dialogs" json:"hidden_dialogs"`
 
-	DMOnly                bool   `yaml:"dm_only" json:"dm_only"`
-	MuteChannelsByDefault bool   `yaml:"mute_channels_by_default" json:"mute_channels_by_default"`
-	ArchiveToLowPriority  bool   `yaml:"archive_to_low_priority" json:"archive_to_low_priority"`
-	DisplaynameTemplate   string `yaml:"displayname_template" json:"displayname_template"`
-	ChatNameTemplate      string `yaml:"chat_name_template" json:"chat_name_template"`
-	WorkspaceNameTemplate string `yaml:"workspace_name_template" json:"workspace_name_template"`
+	EmojiAvatarDir         string `yaml:"emoji_avatar_dir" json:"emoji_avatar_dir"`
+	WorkspaceAvatarInRooms bool   `yaml:"workspace_avatar_in_rooms" json:"workspace_avatar_in_rooms"`
+	BridgePresence         bool   `yaml:"bridge_presence" json:"bridge_presence"`
+	DMOnly                 bool   `yaml:"dm_only" json:"dm_only"`
+	MuteChannelsByDefault  bool   `yaml:"mute_channels_by_default" json:"mute_channels_by_default"`
+	ArchiveToLowPriority   bool   `yaml:"archive_to_low_priority" json:"archive_to_low_priority"`
+	DisplaynameTemplate    string `yaml:"displayname_template" json:"displayname_template"`
+	ChatNameTemplate       string `yaml:"chat_name_template" json:"chat_name_template"`
+	WorkspaceNameTemplate  string `yaml:"workspace_name_template" json:"workspace_name_template"`
 }
 
 type UserLoginMetadata struct {
+	// The Rust client also emits ChatDeleted when this login is removed.
+	RemovedChats           map[int64]bool                  `json:"removed_chats,omitempty"`
 	AccountID              string                          `json:"account_id"`
 	RemoteName             string                          `json:"remote_name,omitempty"`
 	ProfileAvatarID        string                          `json:"profile_avatar_id,omitempty"`
@@ -79,10 +85,6 @@ type UserLoginMetadata struct {
 	HiddenDialogs          string                          `json:"hidden_dialogs,omitempty"`
 	WorkspaceNavigation    map[string]*WorkspaceNavigation `json:"workspace_navigation,omitempty"`
 	SessionInvalidated     bool                            `json:"session_invalidated,omitempty"`
-	// ThreadsSince is when this login first ran a bridge with reply threads, in
-	// Unix seconds. Threads that have been quiet since before then stay out of
-	// Matrix until someone replies.
-	ThreadsSince int64 `json:"threads_since,omitempty"`
 }
 
 type MessageMetadata struct {
@@ -100,16 +102,19 @@ type MessageMetadata struct {
 }
 
 type PortalMetadata struct {
+	DeleteGrants           map[id.UserID]deleteGrant `json:"delete_grants,omitempty"`
+	Opened                 bool                      `json:"opened,omitempty"`
+	PendingPins            *[]id.EventID             `json:"pending_pins,omitempty"`
+	PinnedEvents           []id.EventID              `json:"pinned_events,omitempty"`
 	HistoryCheckpoint      int64                     `json:"history_checkpoint,omitempty"`
 	ChildTopicOwned        bool                      `json:"child_topic_owned,omitempty"`
+	AutoDeletePeriod       int32                     `json:"auto_delete_period,omitempty"`
 	OwnedChildTopic        string                    `json:"owned_child_topic,omitempty"`
 	UserTopic              bool                      `json:"user_topic,omitempty"`
 	InlineParentChatID     *int64                    `json:"inline_parent_chat_id,omitempty"`
 	InlineParentMessageID  *int64                    `json:"inline_parent_message_id,omitempty"`
 	ClassificationRepair   *RoomClassificationRepair `json:"classification_repair,omitempty"`
 	HistoryCoverageVersion uint32                    `json:"history_coverage_version,omitempty"`
-	// ThreadRepliesSkipped counts a reply thread's replies that stay out of Matrix.
-	ThreadRepliesSkipped int `json:"thread_replies_skipped,omitempty"`
 }
 
 func (meta *PortalMetadata) CopyFrom(other any) {
@@ -134,6 +139,7 @@ func (meta *MessageMetadata) CopyFrom(other any) {
 	}
 }
 
+var _ bridgev2.DirectMediableNetwork = (*InlineConnector)(nil)
 var _ bridgev2.NetworkConnector = (*InlineConnector)(nil)
 
 func (ic *InlineConnector) Init(bridge *bridgev2.Bridge) {
@@ -153,6 +159,11 @@ func (ic *InlineConnector) Start(ctx context.Context) error {
 	}
 	if err := ic.validateConfig(); err != nil {
 		return err
+	}
+	if mx, ok := ic.br.Matrix.(*matrix.Connector); ok && mx.Config != nil {
+		if dm := mx.Config.DirectMedia; dm.Enabled && dm.ServerName == "" {
+			return fmt.Errorf("direct_media.server_name is required when direct media is enabled")
+		}
 	}
 	if err := validatePortalEventDelivery(ic.br.Config); err != nil {
 		return err
@@ -174,7 +185,7 @@ func validatePortalEventDelivery(cfg *bridgeconfig.BridgeConfig) error {
 }
 
 func (ic *InlineConnector) GetBridgeInfoVersion() (info, capabilities int) {
-	return 2, 1
+	return 2, 2
 }
 
 func (ic *InlineConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilities {
@@ -221,6 +232,14 @@ sidecar_url: http://127.0.0.1:29342
 # Whether dialogs hidden from Inline's normal chat list should be projected to Matrix.
 # Per-account bridge bot settings can override this default.
 hidden_dialogs: exclude
+# Forward online/offline updates to ghosts in private rooms. The homeserver
+# must support presence. Matrix sets its own last-active time.
+bridge_presence: false
+# Optional local directory of emoji PNGs named by codepoint (e.g. 1f680.png).
+# With matching art, the default room name shows just the title.
+emoji_avatar_dir: ""
+# Reuse the workspace photo on non-DM rooms without an emoji image.
+workspace_avatar_in_rooms: false
 # Bridge only direct messages. Threads, workspace channels and workspace Spaces
 # are skipped. Rooms that already exist are kept.
 dm_only: false
@@ -260,7 +279,7 @@ func (ic *InlineConnector) GetDBMetaTypes() database.MetaTypes {
 func (ic *InlineConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
 	meta := login.Metadata.(*UserLoginMetadata)
 	sidecarURL := ic.sidecarURL(meta.SidecarURL)
-	if err := validateSidecarURL(sidecarURL); err != nil {
+	if err := sidecar.ValidateURL(sidecarURL); err != nil {
 		return err
 	}
 	login.Client = newInlineClient(login, meta, sidecarURL)
@@ -297,7 +316,7 @@ func (ic *InlineConnector) CreateLogin(ctx context.Context, user *bridgev2.User,
 		return nil, err
 	}
 	sidecarURL := ic.sidecarURL("")
-	if err := validateSidecarURL(sidecarURL); err != nil {
+	if err := sidecar.ValidateURL(sidecarURL); err != nil {
 		return nil, err
 	}
 	return &InlineCodeLogin{
@@ -322,7 +341,7 @@ func (ic *InlineConnector) sidecarURL(override string) string {
 }
 
 func (ic *InlineConnector) validateConfig() error {
-	if err := validateSidecarURL(ic.sidecarURL("")); err != nil {
+	if err := sidecar.ValidateURL(ic.sidecarURL("")); err != nil {
 		return err
 	}
 	if _, err := parseHiddenDialogsPolicy(ic.Config.HiddenDialogs); err != nil {
@@ -333,6 +352,14 @@ func (ic *InlineConnector) validateConfig() error {
 		return err
 	}
 	ic.names = names
+	ic.emojiAssets = nil
+	if dir := strings.TrimSpace(ic.Config.EmojiAvatarDir); dir != "" {
+		stat, err := os.Stat(dir)
+		if err != nil || !stat.IsDir() {
+			return fmt.Errorf("emoji_avatar_dir must point to a readable directory")
+		}
+		ic.emojiAssets = &emojiAssets{dir: dir}
+	}
 	icon := strings.TrimSpace(ic.Config.NetworkIcon)
 	if icon == "" {
 		return nil
@@ -362,27 +389,6 @@ func (ic *InlineConnector) hiddenDialogsPolicy() hiddenDialogsPolicy {
 		return hiddenDialogsExclude
 	}
 	return policy
-}
-
-func validateSidecarURL(rawURL string) error {
-	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return fmt.Errorf("invalid Inline sidecar URL: %w", err)
-	}
-	if parsed.Scheme != "http" || parsed.Host == "" || parsed.User != nil {
-		return fmt.Errorf("Inline sidecar URL must be an unauthenticated loopback http URL")
-	}
-	if (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return fmt.Errorf("Inline sidecar URL must not include a path, query, or fragment")
-	}
-	host := strings.TrimSpace(parsed.Hostname())
-	if !strings.EqualFold(host, "localhost") {
-		ip := net.ParseIP(host)
-		if ip == nil || !ip.IsLoopback() {
-			return fmt.Errorf("Inline sidecar URL must use a loopback host")
-		}
-	}
-	return nil
 }
 
 func configString(value, fallback string) string {
@@ -418,6 +424,9 @@ func newInlineClient(login *bridgev2.UserLogin, meta *UserLoginMetadata, sidecar
 		historyLoaded:          make(map[int64]struct{}),
 	}
 	if connector := connectorForLogin(login); connector != nil {
+		client.emojiAssets = connector.emojiAssets
+		client.workspaceAvatarInRooms = connector.Config.WorkspaceAvatarInRooms
+		client.bridgePresence = connector.Config.BridgePresence
 		client.dmOnly = connector.Config.DMOnly
 		client.muteChannelsByDefault = connector.Config.MuteChannelsByDefault
 		client.archiveToLowPriority = connector.Config.ArchiveToLowPriority

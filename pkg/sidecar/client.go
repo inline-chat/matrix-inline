@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -16,6 +17,10 @@ import (
 
 	"github.com/coder/websocket"
 )
+
+// Keep this in sync with EVENT_MESSAGE_LIMIT in the Rust adapter. One
+// event includes JSON escaping, formatting and metadata, not just text.
+const maxEventBytes = 8 << 20
 
 type Client struct {
 	BaseURL          string
@@ -46,6 +51,28 @@ func (err *EventReplayUnavailableError) Is(target error) bool {
 	return target == ErrEventReplayUnavailable
 }
 
+// ValidateURL restricts the adapter to direct, unauthenticated loopback HTTP.
+func ValidateURL(rawURL string) error {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("invalid Inline sidecar URL: %w", err)
+	}
+	if parsed.Scheme != "http" || parsed.Host == "" || parsed.User != nil {
+		return fmt.Errorf("Inline sidecar URL must be an unauthenticated loopback http URL")
+	}
+	if (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return fmt.Errorf("Inline sidecar URL must not include a path, query, or fragment")
+	}
+	host := strings.TrimSpace(parsed.Hostname())
+	if !strings.EqualFold(host, "localhost") {
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return fmt.Errorf("Inline sidecar URL must use a loopback host")
+		}
+	}
+	return nil
+}
+
 func NewClient(baseURL string) *Client {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if baseURL == "" {
@@ -53,7 +80,11 @@ func NewClient(baseURL string) *Client {
 	}
 	return &Client{
 		BaseURL: baseURL,
-		HTTP:    &http.Client{Timeout: 2 * time.Minute},
+		HTTP: &http.Client{
+			Timeout: 2 * time.Minute,
+			// A redirect must never forward an account header to a different service.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
 }
 
@@ -180,6 +211,14 @@ func (c *Client) SpaceMembers(ctx context.Context, request SpaceMembersRequest) 
 	return &result, nil
 }
 
+func (c *Client) ChatPins(ctx context.Context, request ChatStateRequest) ([]int64, error) {
+	var result []int64
+	if err := c.doRPC(ctx, http.MethodPost, "/rpc/chat/pins", request, "chat_pins", &result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 func (c *Client) ChatState(ctx context.Context, request ChatStateRequest) (*ChatStateSnapshot, error) {
 	var snapshot ChatStateSnapshot
 	if err := c.doRPC(ctx, http.MethodPost, "/rpc/state/chat", request, "chat_state", &snapshot); err != nil {
@@ -224,6 +263,10 @@ func (c *Client) UpdateChatInfo(ctx context.Context, request UpdateChatInfoReque
 	return c.doRPC(ctx, http.MethodPost, "/rpc/chat/info", request, "empty", nil)
 }
 
+func (c *Client) ClearHistory(ctx context.Context, request ClearHistoryRequest) error {
+	return c.doRPC(ctx, http.MethodPost, "/rpc/chat/clear-history", request, "empty", nil)
+}
+
 func (c *Client) DeleteChat(ctx context.Context, request DeleteChatRequest) error {
 	return c.doRPC(ctx, http.MethodPost, "/rpc/chat/delete", request, "empty", nil)
 }
@@ -250,6 +293,14 @@ func (c *Client) CreateReplyThread(ctx context.Context, request CreateReplyThrea
 		return nil, err
 	}
 	return &chat, nil
+}
+
+func (c *Client) ChatSummaries(ctx context.Context, request ChatSummariesRequest) (*ChatSummariesPage, error) {
+	var result ChatSummariesPage
+	if err := c.doRPC(ctx, http.MethodPost, "/rpc/chats/summaries", request, "chat_summaries", &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
 }
 
 // ReplyThreadAnchor finds the message a reply thread hangs off without opening
@@ -310,8 +361,20 @@ func (c *Client) EditMessage(ctx context.Context, request EditMessageRequest) er
 	return c.doRPC(ctx, http.MethodPost, "/rpc/edit", request, "empty", nil)
 }
 
+func (c *Client) PressButton(ctx context.Context, request PressButtonRequest) (*PressButtonResult, error) {
+	var result PressButtonResult
+	if err := c.doRPC(ctx, http.MethodPost, "/rpc/message/press", request, "press_button", &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 func (c *Client) DeleteMessage(ctx context.Context, request DeleteMessageRequest) error {
 	return c.doRPC(ctx, http.MethodPost, "/rpc/delete", request, "empty", nil)
+}
+
+func (c *Client) PinMessage(ctx context.Context, request PinMessageRequest) error {
+	return c.doRPC(ctx, http.MethodPost, "/rpc/pin", request, "empty", nil)
 }
 
 func (c *Client) React(ctx context.Context, request ReactRequest) error {
@@ -380,6 +443,7 @@ func (c *Client) EventsAfterGeneration(ctx context.Context, namespace, generatio
 		}
 		return nil, err
 	}
+	conn.SetReadLimit(maxEventBytes)
 	return &EventStream{conn: conn}, nil
 }
 
@@ -566,4 +630,17 @@ func (err *HTTPError) Error() string {
 		return fmt.Sprintf("Inline sidecar %s %s returned HTTP %d", err.Method, err.Path, err.StatusCode)
 	}
 	return fmt.Sprintf("Inline sidecar %s %s returned HTTP %d: %s", err.Method, err.Path, err.StatusCode, err.Body)
+}
+
+// MessageAcks includes cleared states so a later set can use the current revision.
+func (c *Client) MessageAcks(ctx context.Context, request MessageAcksRequest) (*MessageAcksResult, error) {
+	var result MessageAcksResult
+	if err := c.doRPC(ctx, http.MethodPost, "/rpc/message/acks", request, "message_acks", &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+func (c *Client) AcknowledgeMessage(ctx context.Context, request AcknowledgeMessageRequest) error {
+	return c.doRPC(ctx, http.MethodPost, "/rpc/message/acknowledge", request, "empty", nil)
 }

@@ -31,9 +31,11 @@ Adapter health:
 curl -fsS http://127.0.0.1:29342/health | jq .
 ```
 
-Account-specific adapter endpoints require the bridge's private session
-namespace header. Use `inline-status` for routine account checks rather than
-copying that namespace into shell history.
+Health without an account header describes the adapter process. The
+`/status` and `/rpc/*` endpoints require the bridge's private session
+namespace header. Use `inline-status` in your private bridge management
+room or the [SQLite account check](smoke-test.md#local-checks). Keep
+namespaces out of shell history.
 
 Bridge status from Matrix:
 
@@ -93,9 +95,15 @@ Adapter event cursors are `(generation, sequence)` pairs. If the adapter SQLite
 database is restored behind the Matrix database, the adapter rotates to a new
 generation and returns a structured reset. The Go bridge then performs
 authoritative reconciliation and atomically replaces its saved cursor before
-resuming replay. Protocol v6 requires the Go bridge and Rust sidecar to be
-upgraded together. Events an older sidecar stored replay under the current
-version, since protocol changes only add optional fields.
+resuming replay. Protocol v8 requires the Go bridge and Rust sidecar to be
+upgraded together. Stored events replay under the current version.
+
+The adapter and bridge allow 8 MiB per live or replayed WebSocket event,
+including JSON escaping and metadata. For a larger message the adapter sends
+its chat and message IDs at the same sequence. The bridge fetches the message
+over HTTP. Other oversized durable events request state reconciliation.
+The bridge only acknowledges the sequence after successful recovery. Matrix
+event size limits still apply to the displayed text.
 
 Dialog reconciliation uses stable chat-ID keyset pagination and persists its
 next cursor in login metadata. Activity reordering cannot skip rows, and large
@@ -110,7 +118,7 @@ or the configured size ceiling) produce a stable Matrix unavailable notice and
 allow the lossless cursor to continue. Timeouts, 429, and 5xx remain retryable.
 
 See [bridge semantics](bridge-semantics.md) for workspace navigation, room repair,
-rich messages, read projection and protocol-v5 upgrade details.
+rich messages, bot buttons, read projection and protocol upgrade details.
 
 ### Hidden Inline dialogs
 
@@ -138,6 +146,21 @@ history and removed reactions still reach a room that already exists, including
 deletions missed while the bridge was offline. If the Inline dialog later becomes visible, normal
 reconciliation resumes and fills its missing history from durable state.
 
+To open replies to one message, send `inline-open-replies <message link>`
+in your private management room. You can also choose **Reply** on the exact
+message in a private bridged room and send `!inline inline-open-replies`.
+The bridge checks membership and Inline access. It refuses thread fallbacks,
+redirected commands and shared rooms. If the bridge cannot decrypt an event
+again, use a link in the management room.
+
+An existing Matrix thread gets a link to its root. Only the private management
+room gets a link to a separate room. Commands in the parent just confirm
+that the room opened. A separate reply room can open with
+up to 20 recent replies. A partial fetch leaves earlier history eligible for
+recovery. Only the selected room is included under `exclude` while you remain
+joined or invited. Leaving the room ends the exception. Under `dm_only` the
+command opens no separate room. It never creates an Inline thread.
+
 ### DMs only, muted channels, archive tags and names
 
 These network options default to the bridge's built-in behavior:
@@ -147,6 +170,9 @@ network:
   # Bridge only direct messages. Threads, workspace channels and workspace
   # Spaces are skipped, and creating group chats from Matrix is turned off.
   dm_only: false
+  bridge_presence: false
+  emoji_avatar_dir: ""
+  workspace_avatar_in_rooms: false
   # Start new workspace channel rooms muted, once, when the room is made.
   mute_channels_by_default: false
   # Put chats archived in Inline under Low priority in Matrix. Low priority in
@@ -171,6 +197,38 @@ the other person's name. A template that doesn't parse, or names a field that
 doesn't exist, stops the bridge at startup. A template that renders blank falls
 back to the built-in name. Existing rooms and ghosts pick up a change on their
 next info refresh.
+
+### Room avatars
+
+To use local artwork, point `network.emoji_avatar_dir` to a readable directory
+of PNGs. For Docker you can place it under `data/emoji` and configure
+`/data/emoji`. Use lowercase hexadecimal Unicode code points separated by
+hyphens, such as `1f680.png` or `1f469-200d-1f4bb.png`. This matches the
+[Twemoji 72x72 directory](https://github.com/jdecked/twemoji/tree/main/assets/72x72).
+Supply your own artwork or follow your provider's license and attribution
+terms. The bridge downloads no emoji assets.
+
+Use regular files up to 1 MiB and 512 by 512 pixels. Restart after replacing
+artwork. Rooms with matching art show the title alone by default. Missing
+artwork leaves the emoji in the name. Custom name templates keep control
+of the full name. Set `network.workspace_avatar_in_rooms` to reuse the
+Matrix Space photo in rooms without emoji artwork on the next room refresh.
+DM avatars stay tied to the contact. Set workspace photos in Inline.
+
+### Ghost presence
+
+`network.bridge_presence` is off by default. Enable it only on a homeserver
+with presence support. The bridge forwards live online and offline updates
+for existing ghosts whose joined rooms are private to the same Matrix
+account and backed by accessible Inline chats. Unknown status, self updates
+and ghosts with an unverified audience are skipped. The bridge keeps the
+latest change and attempts at most one update per ghost every 30 seconds.
+
+[Matrix sets its own activity time](https://spec.matrix.org/latest/client-server-api/#put_matrixclientv3presenceuseridstatus).
+It can differ from Inline. The bridge never publishes an Inline last-seen
+timestamp or focus status and never sends Matrix presence to Inline. A
+homeserver may silently ignore presence or time it out. If it reports the
+endpoint as unsupported, the bridge stops trying until reconnect.
 
 ## Backups
 
@@ -253,21 +311,11 @@ docker compose up -d
 
 ## User Commands
 
-In the bridge management room:
-
-```text
-login
-inline-status
-inline-reconnect
-logout <login ID>
-```
-
-Short aliases:
-
-```text
-istatus
-ireconnect
-```
+See the [command table](../README.md#commands) for account controls, reply
+links, acks, pins and bot buttons. Use a private management room with the
+bridge bot. The bridged room prefix defaults to `!inline`. Confirm a
+[history clear](bridge-semantics.md#clearing-a-chats-history) only after
+reviewing its scope. It affects every participant.
 
 ## Troubleshooting
 
@@ -325,8 +373,7 @@ message, so later messages wait behind it.
 
 - Confirm the adapter store path is stable.
 - Confirm the service user owns the store directory.
-- Run:
-
-```sh
-curl -fsS -H "X-Inline-Protocol-Version: 7" -X POST http://127.0.0.1:29342/rpc/resume | jq .
-```
+- Run `inline-status` in your private bridge management room. Use
+  `inline-reconnect` to request a reconnect, then check `inline-status` again.
+- For a local SQLite bridge, the [account check](smoke-test.md#local-checks)
+  calls resume for the selected login and prints only status and counts.

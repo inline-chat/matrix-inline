@@ -2,10 +2,15 @@
 
 ## Upgrading
 
-Upgrade the Go bridge and Rust adapter together: this source uses adapter
-protocol **5**. Bare `/rpc/*` requests require the
-`X-Inline-Protocol-Version: 7` header; `/rpc` validates its versioned envelope.
-`/health` and `/status` remain usable for diagnostics. Build the native client revision pinned in the CI workflows.
+Upgrade the **Go bridge and Rust adapter together** from protocol 7 to **8**.
+Use the [pinned Inline client revision](../.github/workflows/ci.yml). The local
+adapter accepts `X-Inline-Protocol-Version: 8` on bare `/rpc/*` requests and
+checks the versioned envelope on `/rpc`. Use `/health` to check the process.
+`/status` and account RPCs need the login namespace. Use the
+[account probe](smoke-test.md#local-checks) to supply it privately.
+The paired update adds thread and chat lookups, pins,
+acks, bot button presses, history clears and a typed child-thread refusal.
+
 Back up both databases before upgrading. Native client structure and directory
 state use additive SQLite changes; preserve the backup if rolling back binaries.
 The bridge retains existing Matrix room IDs and message mappings.
@@ -22,9 +27,13 @@ conversation that isn't a [reply thread](#reply-threads) keeps a separate room
 and its own history and audience. Its topic
 can show parent context and a backlink when the parent is accessible and already
 mapped for that login. Private child details are never written into the parent.
-Hidden dialogs remain excluded by default.
+If Inline confirms that the parent is inaccessible, the bridge removes its
+link even on an existing hidden room. A temporary failure preserves the link.
+This cleanup does not invite the user back. Hidden dialogs remain excluded
+by default.
 
-User-authored Matrix topics are preserved. Pending child context and workspace
+User-authored Matrix topics are preserved. An [auto-delete](#auto-delete)
+change in these rooms appears in a separate notice. Pending child context and workspace
 links retry in bounded passes even when the room is idle. Workspace Spaces are
 scoped to the source account. Confirmed workspace removal removes navigation;
 a temporary refresh failure retains known navigation. Neither cached membership
@@ -36,16 +45,24 @@ within a ten-second budget. Partial successes are retained, and an incomplete
 pass does not erase previously proven membership. Larger accounts may need
 multiple passes before every workspace has current detail.
 
-Leaving a bridged room in Matrix keeps you out of it: resyncs and participant
-refreshes don't add you back. A new message in that chat brings you back in,
-the same as other mautrix bridges.
+Resyncs and participant refreshes respect a Matrix leave. Ordinary bridged
+chats can invite you again on a new message. For an explicitly opened hidden
+reply room under `exclude`, leaving stops that room's exception.
 
 In a workspace chat, only workspace admins and owners can delete other people's
 messages, so only they get the Matrix power level to redact others. Roles are
 read from Inline when the room's members are synced and again after a workspace
 member changes. If they can't be read, the room keeps its power levels and
-Inline still enforces the rule. Someone demoted in Inline keeps the Matrix level
-until a member change refreshes the room.
+Inline still enforces the rule.
+
+The bridge records each new grant before raising a Matrix power level. If
+storage fails, it skips the promotion and still applies confirmed demotions.
+On demotion, the bridge restores the previous Matrix level (or the
+room default) for each user or ghost it promoted to 50. It leaves pre-existing
+grants and changes to other levels alone. This includes separate reply rooms
+and existing hidden rooms. An incomplete list or unknown role cannot confirm
+a demotion. A room admin must review grants made before this upgrade, when the
+bridge didn't record who it promoted.
 
 Existing rooms previously classified as group DMs require an explicit repair:
 
@@ -68,26 +85,87 @@ to the Inline thread on that message, which is created if there isn't one. As in
 Inline's own apps, replying follows the thread. Reading one doesn't follow it,
 and reading a thread the account never opened changes nothing in Inline.
 
-- A thread that already had its own room keeps it. Replying under the original
-  message fails with a status that names that room.
+- A thread that already had its own room keeps it. Reply in that room. Sending under the
+  original message fails without disclosing the other room’s name.
 - A thread inside a thread, a subthread that isn't about one message, and a
   followed thread whose original message or parent chat isn't available keep a
-  room of their own. A thread the account never opened gets no room.
-- After an upgrade, a thread that was already quiet appears on its next reply,
-  with up to 20 of its latest messages. Backfill of a new room brings up to 50
-  per thread, set by `backfill.threads.max_initial_messages`.
+  room of their own. A thread the account never opened gets no room unless
+  explicitly opened with `inline-open-replies`.
+- If a deletion or Inline history clear removes the original message but keeps
+  the thread, new replies go to a room of its own, unless it's hidden or was
+  never opened and hidden chats are excluded. Replies already in Matrix stay put
+  and aren't posted again. Clearing or deleting the thread later removes them
+  there too. Losing access to a thread does not authorize redacting its
+  replies from the shared parent timeline.
+- A quiet thread loads once its original message is in Matrix. The bridge looks
+  for these during paginated dialog scans. Large accounts may need several passes.
+- In a new room, a thread starts with its first replies, up to
+  `backfill.threads.max_initial_messages` (50 by default). The rest follow in
+  order, except around a restart.
+- Old replies can notify when they arrive, on Beeper too.
 - A quote from outside the thread fails with a status. So does a thread reply
-  whose original message isn't bridged.
+  if neither its original message nor the thread message it follows is bridged.
 - Matrix can't show who is typing in one thread, so typing there isn't bridged
   from Inline.
-- Inline keeps separate reads for a chat and its threads. Reading the chat in
-  Matrix leaves its threads unread in Inline. A receipt on a thread message that
-  isn't limited to that thread also reads the chat up to that point.
-- Reading the chat in Inline clears everything before that point in the Matrix
-  room, thread messages included.
+- Main and thread reads stay separate in both directions. A public Matrix
+  receipt for a reply can advance only the corresponding Inline thread. If the
+  receipt names the wrong thread or the bridge cannot establish coverage, it
+  withholds the read. A main receipt never advances a child. Private read
+  markers sent to Matrix use `thread_id: main` or the exact thread root.
 
 Inline doesn't tell Matrix clients which threads the account follows. Each
 client decides which threads notify.
+
+### Opening replies
+
+Choose **Reply** on the original message and send `!inline inline-open-replies`
+or send `inline-open-replies <message link>` to the bridge bot. For a Matrix
+thread the bot returns the original message link. Otherwise it can open a
+separate room for just that reply chat after checking access and verifying
+both directions of the reply link. A separate room's link appears only in
+the private management room. The bridge never follows
+a thread on your behalf. An inaccessible or missing chat gets the same answer.
+
+Opening a separate room starts with up to 20 recent replies. A partial page
+cannot advance the completed history checkpoint over a gap. Reopening checks
+membership and can catch up from a saved checkpoint. Leaving the room ends
+its exception to hidden chat filtering.
+
+### Private message commands
+
+For opening replies, message acks, pins and bot buttons, use a link in the
+management room with only you and the bridge bot. You can also explicitly
+reply to a bridged message in a private room where the only other accounts
+are the bridge bot and its ghosts. Both kinds of room must be invite-only
+with no public history. The bridge checks current room state, including
+pending invitations, the room’s login and the message mapping. It tries
+to redact the command in the bridged room. Anyone with access to room
+history may see the command and answer.
+
+If a client supplies a fallback reply for a thread, or encryption prevents
+a second read of the command, send the bot a message link instead. Commands
+through `sudo` or a different room are refused.
+
+## Auto-delete
+
+The bridge shows the current Inline timer in the room topic when it manages
+that topic. It removes its warning when the timer is disabled. A Matrix topic
+set or cleared by a user stays intact. The bot posts a notice there when the
+timer changes. The warning also explains that deleting an expired message
+can remove **recent replies** beneath it.
+
+The bridge cycles through accessible chats in batches of 100, normally every
+30 seconds. Excluded rooms and threads without a separate room do not get a
+topic. A failed lookup leaves the last known setting intact. Change the timer
+in Inline.
+
+## Message acks
+
+Reply with `!inline inline-ack` or send `inline-ack <message link>` to the bot
+to see current acknowledgments. Append `set` or `clear` to change your own
+ack on that message only. Multiple messages can have independent acks. The
+bridge checks the current revision before writing. Reads, delivery and
+reactions do not change acks.
 
 ## People and chat creation
 
@@ -103,7 +181,33 @@ Native child creation and true group-DM creation are not advertised.
 
 Deleting a thread or channel room from Matrix deletes it in Inline for every
 participant, so rooms offer only "delete for everyone". A "delete for me"
-request fails without changing Inline.
+request fails without changing Inline. If the chat still has child threads,
+including ones Matrix doesn't show, Inline refuses, nothing is deleted and
+you're told why.
+
+## Clearing a chat's history
+
+**This deletes messages for everyone in the Inline chat.** Either participant
+can clear a DM. A chat's creator or a workspace admin or owner can clear a
+thread or channel when Inline permits it.
+
+In the private room's main timeline, send `!inline inline-clear-history 30`
+to keep the last 30 days. In the management room, send
+`inline-clear-history <message link> 30` with a link to a main timeline
+message. A number from 1 through 36500 keeps that many days. Use `all` to
+remove the entire history. A reply or a command inside a Matrix thread
+cannot clear its parent room.
+
+- By default, replies to removed messages remain and may move to their own
+  room as described in [reply threads](#reply-threads).
+- Adding `--threads` deletes the threads under those messages, **including
+  recent and nested replies and threads with their own rooms**.
+- Review the bot's warning. To proceed, send the exact command it provides
+  with `--confirm` and the code within two minutes. Only the latest prompt
+  for the login works, with the same sender, room, chat and options. A lost
+  response consumes the code. Check Inline before starting over.
+- The bridge waits for Inline's removal updates before redacting Matrix copies.
+  A history clear is a one-time action. It leaves the auto-delete timer alone.
 
 ## Rich messages, edits and media
 
@@ -112,8 +216,11 @@ preformatted text and safe links. Supported user mentions retain verified
 identity; unknown identities remain readable text. When Inline says a message
 mentions the logged-in user (a group mention, for one), the Matrix event
 mentions them too, never `@room`. A link to another Inline chat links to its
-room when that chat is bridged for the login. Unicode ranges use checked UTF-16
-coordinates.
+room when that chat is bridged for the login. A link to an already bridged
+message in the same room opens it on the other side, keeping its label. Other
+Matrix message links are sent unchanged. Other `inline://` message links show as
+text, including those to the same batch of imported history and those the sending
+app didn't mark as links. Unicode ranges use checked UTF-16 coordinates.
 
 Text and captions from Matrix are accepted up to Inline's 100,000 UTF-16 unit
 limit. Inline text that would not fit in a Matrix event first loses its
@@ -125,11 +232,14 @@ A Matrix reply whose original message isn't bridged fails with a status instead
 of being sent without its quote.
 
 Blockquotes bridge both ways. Matrix lists become written markers (`•`, `1.`)
-indented by nesting, and headings become bold lines. A Matrix location is sent
+indented by nesting, and headings become bold lines. Matrix tables become text
+with tabs between cells and line breaks between rows. Custom emoji keep their
+text label. The bridge never downloads an inline image to read its label.
+A Matrix location is sent
 as an Apple Maps link with its description; a contact card keeps its file and
 gets a caption with the name, phone numbers and emails. Reactions use the
-fully-qualified emoji form. A bot message's buttons are listed under its text,
-since Matrix can't show or press them; buttons that open a web page are links.
+fully-qualified emoji form. A bot message's buttons are listed under its text;
+[bot buttons](#bot-buttons) covers pressing them.
 A forwarded Inline message starts with "↷ Forwarded from <name>" (marked
 `data-mx-forwarded-notice`, linked to the original when it is bridged), and the
 line isn't sent back when the message is edited in Matrix. Inline link preview
@@ -186,19 +296,70 @@ be told apart. Ghost avatars are keyed on the photo URL without its signature,
 which Inline renews, so they upload only when the photo changes; existing
 ghosts re-upload once.
 
+### Direct media
+
+With [direct media](deployment.md#direct-media) on, only newly bridged files are
+links to the bridge; avatars and link preview images are still uploaded. A file
+opens only while the bridge runs, its message exists with the same file, and the
+account that bridged it can read it. Copies already cached by a homeserver or
+client can outlast that.
+
+To go back to uploading without breaking old links, keep `enabled: true` and add
+`serve_only: true`.
+
+Encrypted rooms keep the usual encrypted upload unless you set
+`direct_media.encrypted: true` to opt into FLOE, which many clients cannot open.
+A file without a stable Inline file ID also uses the usual upload. Anyone who
+has a direct media link may fetch the file while the bridging account has
+access. Inline cannot check the identity of the Matrix viewer.
+
+### View-once media
+
+Inline currently has no view-once message type. Ordinary uploads can persist
+on Matrix. When Inline introduces single-view media, the agreed default is a
+notice directing the recipient to open Inline. The bridge should neither copy
+the bytes nor create a direct media link. Any future option to copy media
+will require explicit operator opt-in because Matrix cannot enforce a single
+view. No such setting or sending command exists today.
+
+## Bot buttons
+
+A bot message or media caption can show a short code next to a callback,
+for example `[5153c944] Approve`. Use **Reply** and send
+`!inline inline-press 5153c944` or send `inline-press <message link> 5153c944`
+in the management room. The alias is `ipress`. Use the code displayed on
+your own message. A code is specific to its chat, message, revision, button
+ID and label. It cannot grant access. The bridge looks up the current message
+in Inline and accepts only one matching callback.
+
+- Destructive actions, buttons asking for confirmation, forms and widgets
+  require Inline. Web buttons can appear as links. Sticker events, truncated
+  messages or messages bridged before this version may lack codes.
+- A successful press means Inline accepted the interaction. The bridge cannot
+  safely attribute a bot's toast or alert to a message because interaction IDs
+  are scoped to each bot. Check Inline for the bot's answer.
+- The bridge suppresses recent duplicate command events in memory. An
+  uncertain press is never retried by the command handler. Check Inline
+  before sending a fresh command, which can press a button again.
+
 ## Delivery and read state
 
 The bridge waits for completed framework handling and verifies durable message
 mappings. A queued/backgrounded response cannot acknowledge lossless source
 work. History coverage is separate from live arrivals; a newer live message does
 not skip an older history page. Failed backfill conversion returns an error so
-its cursor does not silently advance. Backfill itself does not mark the room read.
+its cursor does not silently advance. Older history and reply threads are
+matched against Matrix by message ID, not by time, so a message isn't left out
+because its sender's clock is off. Backfill itself does not mark the room read.
 
 A send that Inline hasn't confirmed when the request returns stays pending
 until Inline's copy of the message arrives or the transaction fails, for at most
-two minutes. Inline's copy of text sent or edited from Matrix is recorded as the
-baseline rather than shown as an edit; only text Inline changed afterwards
-arrives as an edit.
+two minutes. Until the transaction identifies the message, history can
+defer untagged outgoing messages in that same chat and thread. The bridge
+keeps the previous history checkpoint and matches the original Matrix event
+by transaction or confirmed Inline ID. Incoming messages still arrive.
+Inline’s copy of text sent or edited from Matrix sets the baseline. Only
+later changes in Inline appear as edits.
 
 A failing source event is replayed with backoff rather than skipped. An update
 for a message that is no longer in history, or a profile update for a user not
@@ -208,15 +369,16 @@ per type. Malformed events still stall the stream.
 
 Source read intents are stored durably per login and account namespace. With the
 supported double-puppet transport, the bridge sends private read/fully-read
-markers only for a verified prefix of the Matrix timeline. An unread or unmapped
-event is a barrier, including unknown message types. Inspection is limited to
+markers only for a verified prefix of the Matrix timeline. An unread message or an
+unknown message type normally stops the marker. Inspection is limited to
 20 pages of 500 events and a five-second deadline; unproven work remains pending
 and retries during dialog scans. Large or partially mapped timelines can delay
 read projection.
 
-Verified plaintext edits by the original sender can be traversed. Encrypted or
-unverifiable edits, and redacted events whose durable mapping has been removed,
-remain barriers.
+In both directions, read sync skips unmapped events that are redacted or
+sent by the bridge bot, even in encrypted rooms. Other unmapped messages
+stop read sync unless they are verified plaintext edits by the original
+sender. Encrypted or unverifiable edits still stop it.
 
 In the other direction, an explicit public Matrix receipt needs a real mapped
 event, completed source history coverage through that message, and verified
@@ -227,9 +389,12 @@ read mutation. Unverifiable timelines withhold receipts rather than guessing.
 Automatic source-driven marked-unread and mute writes are not performed:
 they can overwrite later Matrix user choices. The one exception is a new room,
 which starts muted if the chat is muted in Inline, or if it's a workspace
-channel and `mute_channels_by_default` is on. That mute is never reapplied, and
-it isn't echoed back to Inline. Once the user unmutes the room, later mutes are
-theirs and do reach Inline.
+channel and `mute_channels_by_default` is on. A thread with no setting of its
+own follows the nearest one above it that the bridge can find through saved
+links. That mute is never reapplied, and it isn't echoed back to Inline.
+Unmuting the room clears only that chat's own setting in Inline, so Inline's
+apps still follow a mute above it. Once the user unmutes the room, later mutes
+are theirs and do reach Inline.
 
 A pinned Inline chat is a Favourite in Matrix, and Low priority in Matrix
 archives the chat in Inline. Chats archived in Inline go to Low priority only
@@ -241,3 +406,16 @@ don't loop. Private marker writes do not
 clear the Matrix marked-unread flag. Explicit Matrix user unread/mute changes
 still reach Inline. The pinned framework forwards public Matrix receipts but
 not private user receipts; that direction remains a framework limitation.
+
+## Pinned messages
+
+Pins from existing Inline dialogs appear in their corresponding Matrix rooms
+once the message is mapped. The bridge fetches the latest list from Inline,
+preserves unrelated Matrix pins and retries incomplete state writes. A
+Matrix client's native pin button changes Matrix only.
+
+Use **Reply** with `!inline inline-pin` or `!inline inline-unpin` to change
+a pin for everyone in Inline. In the management room, use `inline-pin <link>`
+or `inline-unpin <link>`. The room updates after the bridge reads Inline's
+current pin list. Replies in a Matrix thread cannot be pinned this way.
+Threads with their own rooms have their own pins.
