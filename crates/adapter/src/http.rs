@@ -351,7 +351,10 @@ struct AdapterRequestClient(InlineClient);
 #[derive(Clone, Debug)]
 struct AdapterRequestNamespace(String);
 
-fn request_namespace(headers: &HeaderMap, state: &AdapterHttpState) -> Result<String, Response> {
+fn request_namespace(
+    headers: &HeaderMap,
+    state: &AdapterHttpState,
+) -> Result<String, (StatusCode, String)> {
     let namespace = headers
         .get(SESSION_NAMESPACE_HEADER)
         .and_then(|value| value.to_str().ok())
@@ -362,17 +365,15 @@ fn request_namespace(headers: &HeaderMap, state: &AdapterHttpState) -> Result<St
         .ok_or_else(|| {
             (
                 StatusCode::BAD_REQUEST,
-                "missing x-inline-session-namespace header",
+                "missing x-inline-session-namespace header".to_owned(),
             )
-                .into_response()
         })?;
-    validate_session_namespace(&namespace)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response())?;
+    validate_session_namespace(&namespace).map_err(|error| (StatusCode::BAD_REQUEST, error))?;
     Ok(namespace)
 }
 
 impl FromRequestParts<AdapterHttpState> for AdapterRequestClient {
-    type Rejection = Response;
+    type Rejection = (StatusCode, String);
 
     async fn from_request_parts(
         parts: &mut Parts,
@@ -383,12 +384,12 @@ impl FromRequestParts<AdapterHttpState> for AdapterRequestClient {
             .client_for_namespace(&namespace)
             .await
             .map(Self)
-            .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response())
+            .map_err(|error| (StatusCode::BAD_REQUEST, error))
     }
 }
 
 impl FromRequestParts<AdapterHttpState> for AdapterRequestNamespace {
-    type Rejection = Response;
+    type Rejection = (StatusCode, String);
 
     async fn from_request_parts(
         parts: &mut Parts,
@@ -398,7 +399,7 @@ impl FromRequestParts<AdapterHttpState> for AdapterRequestNamespace {
         state
             .client_for_namespace(&namespace)
             .await
-            .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response())?;
+            .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
         Ok(Self(namespace))
     }
 }
@@ -604,7 +605,7 @@ async fn rpc(
     }
     let namespace = match request_namespace(&headers, &state) {
         Ok(namespace) => namespace,
-        Err(response) => return response,
+        Err(error) => return error.into_response(),
     };
     let client = match state.client_for_namespace(&namespace).await {
         Ok(client) => client,
@@ -641,7 +642,7 @@ async fn rpc_connect(
     State(state): State<AdapterHttpState>,
     Json(request): Json<ConnectRequest>,
 ) -> Response {
-    dispatch_command(state, client, SidecarCommand::Connect(request)).await
+    dispatch_command(state, client, SidecarCommand::Connect(Box::new(request))).await
 }
 
 async fn rpc_logout(
@@ -1353,7 +1354,7 @@ async fn handle_command(
                 .map(SidecarResult::Status)
         }
         SidecarCommand::Connect(connect) => client
-            .connect(connect)
+            .connect(*connect)
             .await
             .map(SidecarStatus::from_client)
             .map(SidecarResult::Status),

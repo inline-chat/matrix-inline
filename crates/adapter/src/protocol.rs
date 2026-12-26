@@ -198,7 +198,7 @@ pub enum SidecarCommand {
     /// Resume a previously stored session, if available.
     Resume,
     /// Connect or reconnect the client.
-    Connect(ConnectRequest),
+    Connect(Box<ConnectRequest>),
     /// Logout the current account.
     Logout,
     /// Fetch current status.
@@ -680,6 +680,20 @@ mod tests {
     use inline_client::{ExternalId, PeerRef, RandomId};
 
     use super::*;
+
+    #[test]
+    fn connect_payload_is_the_unwrapped_client_request() {
+        let request = ConnectRequest::new(inline_client::AuthCredential::AccessToken {
+            token: inline_client::AuthToken::try_new("fixture-token").unwrap(),
+        });
+        let value = serde_json::json!({"type": "connect", "data": request});
+        let command = SidecarCommand::Connect(Box::new(request));
+        assert_eq!(serde_json::to_value(&command).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<SidecarCommand>(value).unwrap(),
+            command
+        );
+    }
 
     #[test]
     fn request_round_trips_as_tagged_json() {
