@@ -450,3 +450,83 @@ func TestThreadReceiptRequiresMatchingRootAndCoveredHistory(t *testing.T) {
 		t.Fatalf("got %d writes, want the exact child only", reads.Load())
 	}
 }
+
+func TestHistoryClearRechecksRoomAccessAtConfirmation(t *testing.T) {
+	for _, change := range []string{"private", "invite", "join", "malformed", "unavailable", "public", "restricted", "world_readable"} {
+		t.Run(change, func(t *testing.T) {
+			b := newThreadBridge(t)
+			ce := b.clearCommand()
+			var confirming atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				var join, history, guest = "invite", "shared", ""
+				if confirming.Load() {
+					switch change {
+					case "invite", "join":
+						guest = change
+					case "malformed":
+						guest = "invalid"
+					case "unavailable":
+						w.WriteHeader(http.StatusForbidden)
+						fmt.Fprint(w, `{"errcode":"M_FORBIDDEN","error":"unavailable"}`)
+						return
+					case "world_readable":
+						history = change
+					case "public", "restricted":
+						join = change
+					}
+				}
+				members := `{"type":"m.room.member","state_key":"@test:example.org","content":{"membership":"join"}},
+                    {"type":"m.room.member","state_key":"@inlinebot:example.org","content":{"membership":"join"}}`
+				if guest != "" {
+					members += fmt.Sprintf(`,{"type":"m.room.member","state_key":"@guest:example.org","content":{"membership":%q}}`, guest)
+				}
+				switch r.Method + " " + r.URL.Path {
+				case "GET /_matrix/client/v3/rooms/!room:example.org/state":
+					fmt.Fprintf(w, `[%s,
+                      {"type":"m.room.join_rules","state_key":"","content":{"join_rule":%q}},
+                      {"type":"m.room.history_visibility","state_key":"","content":{"history_visibility":%q}}]`, members, join, history)
+				default:
+					t.Errorf("wrong room state request %s", r.URL.Path)
+					w.WriteHeader(404)
+				}
+			}))
+			defer server.Close()
+			client, err := mautrix.NewClient(server.URL, ce.Bot.GetMXID(), "fixture")
+			mustNoError(t)(err)
+			ce.Bridge.Bot = &fakeAppserviceIntent{MatrixAPI: ce.Bot, api: &appservice.IntentAPI{Client: client}}
+			b.tryClear(ce, "all")
+			if b.pendingClear == nil {
+				t.Fatal("missing confirmation")
+			}
+			confirming.Store(true)
+			b.tryClear(ce, "all --confirm "+b.pendingClear.code)
+			want := 0
+			if change == "private" {
+				want = 1
+			}
+			if len(b.inline.clears) != want {
+				t.Fatalf("sent %d clear requests after room state changed to %s", len(b.inline.clears), change)
+			}
+		})
+	}
+}
+
+func TestRestartLoadsThreadReadScopeFromSavedParent(t *testing.T) {
+	b := newThreadBridge(t)
+	b.reply(71, 2000)
+	b.stored(b.original())
+	b.wantReplies(71)
+	restarted := openThreadBridge(t, b.UserLogin.Bridge.DB, false)
+	scope, room, err := restarted.readScopeForChat(t.Context(), 70)
+	if err != nil || scope.chatID != 70 || scope.key != b.room.PortalKey || scope.threadRoot != "$root" || room != b.room.MXID {
+		t.Fatalf("unresolved saved thread %+v room=%s err=%v", scope, room, err)
+	}
+	if calls := restarted.inline.takeCalls(); len(calls) != 0 {
+		t.Errorf("fetched from Inline, %v", calls)
+	}
+	restarted.rememberDialog(sidecar.DialogRecord{ChatID: 70, StructureKnown: true})
+	if _, _, err := restarted.readScopeForChat(t.Context(), 70); err == nil {
+		t.Error("confirmed detach still targeted parent")
+	}
+}

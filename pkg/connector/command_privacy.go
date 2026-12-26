@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/commands"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -36,10 +37,17 @@ func privateCommandRoom(ce *commands.Event) bool {
 		}
 	}
 	for user, member := range members {
-		if member == nil {
+		if member == nil || user == "" {
 			return false
 		}
-		if user == ce.User.MXID || user == bot || (member.Membership != event.MembershipJoin && member.Membership != event.MembershipInvite) {
+		switch member.Membership {
+		case event.MembershipLeave, event.MembershipBan, event.MembershipKnock:
+			continue
+		case event.MembershipJoin, event.MembershipInvite:
+		default:
+			return false
+		}
+		if user == ce.User.MXID || user == bot {
 			continue
 		}
 		if ce.Portal != nil {
@@ -52,36 +60,49 @@ func privateCommandRoom(ce *commands.Event) bool {
 	return true
 }
 
-// A cached membership list can lag a join or invite. Ask the homeserver
-// again before sending a private reply or accepting a command.
+type commandStateReader interface {
+	State(context.Context, id.RoomID) (mautrix.RoomStateMap, error)
+}
+
+// Two members alone don't imply a private room. Fetch the access rules
+// and members together, including invitations since the last cached sync.
 func commandMembers(ce *commands.Event) (map[id.UserID]*event.MemberEventContent, error) {
 	ctx, cancel := context.WithTimeout(ce.Ctx, 5*time.Second)
 	defer cancel()
+	reader, _ := ce.Bridge.Matrix.(commandStateReader)
 	if bot, ok := ce.Bridge.Bot.(appserviceIntent); ok {
 		if bot.Matrix() == nil || bot.Matrix().Client == nil {
-			return nil, errors.New("missing room member reader")
+			return nil, errors.New("missing room state reader")
 		}
-		response, err := bot.Matrix().Members(ctx, ce.OrigRoomID)
-		if err != nil {
-			return nil, err
-		}
-		if response == nil {
-			return nil, errors.New("missing room membership")
-		}
-		members := make(map[id.UserID]*event.MemberEventContent, len(response.Chunk))
-		for _, member := range response.Chunk {
-			if member == nil || member.GetStateKey() == "" {
-				return nil, errors.New("missing room member")
-			}
-			parsed, ok := member.Content.Parsed.(*event.MemberEventContent)
-			if !ok || parsed.Membership == "" {
-				return nil, errors.New("invalid room member")
-			}
-			members[id.UserID(member.GetStateKey())] = parsed
-		}
-		return members, nil
+		reader = bot.Matrix().Client
 	}
-	return ce.Bridge.Matrix.GetMembers(ctx, ce.OrigRoomID)
+	if reader == nil {
+		return nil, errors.New("missing room state reader")
+	}
+	state, err := reader.State(ctx, ce.OrigRoomID)
+	if err != nil {
+		return nil, err
+	}
+	rules := state[event.StateJoinRules][""]
+	if rules == nil || rules.Content.AsJoinRules().JoinRule != event.JoinRuleInvite {
+		return nil, errors.New("private commands require an invite-only room")
+	}
+	// Without a visibility event, Matrix uses shared history.
+	if history := state[event.StateHistoryVisibility][""]; history != nil {
+		switch history.Content.AsHistoryVisibility().HistoryVisibility {
+		case event.HistoryVisibilityShared, event.HistoryVisibilityInvited, event.HistoryVisibilityJoined:
+		default:
+			return nil, errors.New("room history is public or unknown")
+		}
+	}
+	members := make(map[id.UserID]*event.MemberEventContent, len(state[event.StateMember]))
+	for mxid, member := range state[event.StateMember] {
+		if member == nil {
+			return nil, errors.New("missing room member")
+		}
+		members[id.UserID(mxid)] = member.Content.AsMember()
+	}
+	return members, nil
 }
 
 // The command processor supplies GetReplyTo, which includes the fallback
@@ -188,7 +209,19 @@ func resolveCommandTarget(ce *commands.Event, replyUsage, linkUsage string, vali
 	return &commandTarget{client: client, portal: portal, row: part, chatID: chatID, messageID: messageID, args: args}
 }
 
+// Looking up a target or opening a room can take several round trips.
+func canSendPrivateResult(ce *commands.Event) bool {
+	if privateCommandRoom(ce) {
+		return true
+	}
+	ce.Reply("I couldn't verify that this room is still private, so I withheld the result.")
+	return false
+}
+
 func (target *commandTarget) reply(ce *commands.Event, text string) {
+	if !canSendPrivateResult(ce) {
+		return
+	}
 	content := &event.MessageEventContent{MsgType: event.MsgNotice, Body: text}
 	fitMatrixContentText(content)
 	if ce.Portal != nil {

@@ -92,7 +92,9 @@ func fnInlineStatus(ce *commands.Event) {
 		return
 	}
 	current, err := client.Sidecar.Status(ce.Ctx)
-	ce.Reply(inlineStatusSummary(login, client, current, err))
+	if canSendPrivateResult(ce) {
+		ce.Reply(inlineStatusSummary(login, client, current, err))
+	}
 }
 
 func fnInlineReconnect(ce *commands.Event) {

@@ -829,6 +829,18 @@ function fixture_check {
 	fixture_push_message 101 "${inbound_text}"
 	wait_for_room_message_body "${token}" "${dm_room}" "${inbound_text}"
 
+	echo "==> Checking command privacy in a separate fixture management room"
+	local privacy_room visibility_path
+	privacy_room=$(create_management_room "${token}" "${bot_mxid}" "matrix-inline fixture privacy")
+	wait_for_bot_message "${token}" "${privacy_room}" "${bot_mxid}" "Inline bridge bot|management room|Use .*help"
+	visibility_path="/_matrix/client/v3/rooms/$(uri_encode "${privacy_room}")/state/m.room.history_visibility"
+	matrix_auth_json "${token}" PUT "${visibility_path}" '{"history_visibility":"world_readable"}' >/dev/null
+	send_matrix_text "${token}" "${privacy_room}" "!inline inline-settings"
+	wait_for_bot_message "${token}" "${privacy_room}" "${bot_mxid}" "Send this command in a private room"
+	matrix_auth_json "${token}" PUT "${visibility_path}" '{"history_visibility":"joined"}' >/dev/null
+	send_matrix_text "${token}" "${privacy_room}" "!inline inline-settings"
+	wait_for_bot_message "${token}" "${privacy_room}" "${bot_mxid}" "Inline settings.*|Hidden chats:"
+
 	echo "Fixture Matrix/appservice portal and message flow passed."
 }
 

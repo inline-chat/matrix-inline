@@ -28,6 +28,21 @@ func (m *threadMatrix) GetMembers(context.Context, id.RoomID) (map[id.UserID]*ev
 	return m.members, m.membersErr
 }
 
+func (m *threadMatrix) State(ctx context.Context, room id.RoomID) (mautrix.RoomStateMap, error) {
+	members, err := m.GetMembers(ctx, room)
+	if err != nil {
+		return nil, err
+	}
+	state := mautrix.RoomStateMap{
+		event.StateJoinRules: {"": {Content: event.Content{Parsed: &event.JoinRulesEventContent{JoinRule: event.JoinRuleInvite}}}},
+		event.StateMember:    {},
+	}
+	for user, member := range members {
+		state[event.StateMember][string(user)] = &event.Event{Content: event.Content{Parsed: member}}
+	}
+	return state, nil
+}
+
 func (i *threadIntent) EnsureInvited(_ context.Context, room id.RoomID, user id.UserID) error {
 	i.invitedRoom, i.invitedUser = room, user
 	return nil
@@ -497,9 +512,11 @@ func (b *threadBridge) commandMembers(mxid id.UserID) {
 	br := b.UserLogin.Bridge
 	b.matrix.out.commandSender = mxid
 	b.matrix.members = map[id.UserID]*event.MemberEventContent{
-		mxid:                 {Membership: event.MembershipJoin},
-		br.Bot.GetMXID():     {Membership: event.MembershipJoin},
-		"@guest:example.org": {Membership: b.matrix.guest},
+		mxid:             {Membership: event.MembershipJoin},
+		br.Bot.GetMXID(): {Membership: event.MembershipJoin},
+	}
+	if b.matrix.guest != "" {
+		b.matrix.members["@guest:example.org"] = &event.MemberEventContent{Membership: b.matrix.guest}
 	}
 }
 
@@ -535,4 +552,17 @@ func TestOpenRepliesNeedsMatchingChildAndParent(t *testing.T) {
 			t.Fatalf("opened a room for mismatched anchor %+v", anchor)
 		}
 	}
+}
+
+func TestOpenRepliesWithholdsLinkWhenAudienceChanges(t *testing.T) {
+	b := nestedReplies(t)
+	b.matrix.out.onCreate = func() {
+		b.matrix.guest = event.MembershipInvite
+		b.commandMembers(b.UserLogin.UserMXID)
+	}
+	sent := b.openReplies(managementRoom, "$sent1")
+	if len(sent) != 2 || sent[0].room != "!80:example.org" {
+		t.Fatalf("expected a reply in the newly opened room and a notice, got %+v", sent)
+	}
+	b.wantNotice(sent[1:], managementRoom, "I couldn't verify that this room is still private, so I withheld the result.")
 }

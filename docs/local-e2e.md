@@ -141,6 +141,10 @@ it also requires at least one bridged message row.
 The helper uses the same account headers as the bridge and prints only status
 and counts. Use a test Matrix user with a single Inline login. It refuses to
 guess which account to check. The fixture runs this path against test data.
+It also verifies that a 34,000-character event does not block the next message.
+In a separate fixture room, it checks that the bridge withholds account
+settings with publicly readable history and responds again once history
+is limited to joined members.
 
 `live-restart-check` runs the same verification, restarts the Rust adapter and
 Go bridge, then repeats the verification against the existing Inline login.

@@ -136,8 +136,9 @@ its exception to hidden chat filtering.
 For opening replies, message acks, pins and bot buttons, use a link in the
 management room with only you and the bridge bot. You can also explicitly
 reply to a bridged message in a private room where the only other accounts
-are the bridge bot and its ghosts. The bridge checks both joined members
-and pending invitations, the room's login, and the message mapping. It tries
+are the bridge bot and its ghosts. Both kinds of room must be invite-only
+with no public history. The bridge checks current room state, including
+pending invitations, the room’s login and the message mapping. It tries
 to redact the command in the bridged room. Anyone with access to room
 history may see the command and answer.
 
