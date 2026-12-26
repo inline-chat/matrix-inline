@@ -51,6 +51,8 @@ func TestDirectMediaConversion(t *testing.T) {
 		intent := &recordingIntent{}
 		downloads.Store(0)
 		if direct {
+			// A direct link requires no upload to the homeserver.
+			br.Network.(*InlineConnector).SetMaxFileSize(1)
 			br.Network.(*InlineConnector).SetUseDirectMedia()
 		}
 		converted, err := convertedContentFromInline(t.Context(), portal, intent, message)

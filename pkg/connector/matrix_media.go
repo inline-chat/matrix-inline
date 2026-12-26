@@ -9,9 +9,41 @@ import (
 
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/appservice"
+	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
+
+var _ bridgev2.MaxFileSizeingNetwork = (*InlineConnector)(nil)
+
+// The framework learns the homeserver limit asynchronously. It applies only
+// to uploads, not to files served on demand through direct media.
+func (ic *InlineConnector) SetMaxFileSize(limit int64) {
+	ic.maxUpload.Store(limit)
+}
+
+func matrixUploadTooLarge(err error) bool {
+	if errors.Is(err, bridgev2.ErrMediaTooLarge) {
+		return true
+	}
+	var mxErr mautrix.RespError
+	if errors.As(err, &mxErr) && mxErr.CanRetry {
+		return false
+	}
+	// A proxy can return a plain 413 without a Matrix error code. A 413
+	// with Retry-After indicates a temporary condition (RFC 9110 section 15.5.14).
+	var httpErr mautrix.HTTPError
+	if errors.As(err, &httpErr) && httpErr.Response != nil {
+		resp := httpErr.Response
+		if !terminalMediaStatus(resp.StatusCode) || resp.Header.Get("Retry-After") != "" {
+			return false
+		}
+		if resp.StatusCode == http.StatusRequestEntityTooLarge {
+			return true
+		}
+	}
+	return errors.Is(err, mautrix.MTooLarge)
+}
 
 type matrixMediaDownloader interface {
 	Download(context.Context, id.ContentURI) (*http.Response, error)

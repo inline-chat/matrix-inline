@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.mau.fi/util/configupgrade"
@@ -44,6 +45,7 @@ const (
 )
 
 type InlineConnector struct {
+	maxUpload      atomic.Int64
 	emojiAssets    *emojiAssets
 	useDirectMedia bool
 	br             *bridgev2.Bridge

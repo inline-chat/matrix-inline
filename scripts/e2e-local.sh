@@ -826,6 +826,16 @@ function fixture_check {
 	fixture_push_message 101 "${large_prefix}$(printf '%034000d' 0)"
 	wait_for_room_message_body "${token}" "${dm_room}" "${large_prefix}"
 	wait_for_room_message_body "${token}" "${dm_room}" "message cut off, open Inline to read the rest"
+
+	local upload_limit caption media
+	upload_limit=$(matrix_auth_json "${token}" GET "/_matrix/client/v1/media/config" | jq -er '.["m.upload.size"] // 0 | select(type == "number") | floor')
+	if (( upload_limit > 0 && upload_limit < 100 * 1024 * 1024 )); then
+		echo "==> Checking a file one byte over the Synapse upload limit"
+		caption="fixture file caption $(date +%s)"
+		media=$(jq -nc --arg text "${caption}" --argjson size "$((upload_limit + 1))" '{chat_id:101,text:$text,declared_file_size:$size}')
+		fixture_post "/fixture/push-message" "${media}" >/dev/null
+		wait_for_room_message_body "${token}" "${dm_room}" "$(printf '[Inline media unavailable: fixture-upload-limit.txt]\n%s' "${caption}")"
+	fi
 	fixture_push_message 101 "${inbound_text}"
 	wait_for_room_message_body "${token}" "${dm_room}" "${inbound_text}"
 

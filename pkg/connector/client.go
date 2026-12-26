@@ -4128,7 +4128,7 @@ func convertedInlineMedia(ctx context.Context, portal *bridgev2.Portal, intent b
 		}
 		info.Size = uint64PtrToInt(content.SizeBytes)
 	} else {
-		data, err := downloadInlineMedia(ctx, content.URL)
+		data, err := downloadInlineMedia(ctx, portal, content)
 		if err != nil {
 			if isPermanentMediaFailure(err) {
 				return convertedInlineMediaUnavailable(content), nil
@@ -4138,6 +4138,9 @@ func convertedInlineMedia(ctx context.Context, portal *bridgev2.Portal, intent b
 
 		mxc, file, err = intent.UploadMedia(ctx, portal.MXID, data, fileName, mimeType)
 		if err != nil {
+			if matrixUploadTooLarge(err) {
+				return convertedInlineMediaUnavailable(content), nil
+			}
 			return nil, fmt.Errorf("failed to upload Inline media to Matrix: %w", err)
 		}
 
@@ -4169,8 +4172,19 @@ func convertedInlineMedia(ctx context.Context, portal *bridgev2.Portal, intent b
 	}, nil
 }
 
-func downloadInlineMedia(ctx context.Context, rawURL string) ([]byte, error) {
-	return downloadInlineURL(ctx, rawURL, maxInlineMediaDownload, "media")
+func downloadInlineMedia(ctx context.Context, portal *bridgev2.Portal, media sidecar.MessageContent) ([]byte, error) {
+	limit := int64(maxInlineMediaDownload)
+	if portal != nil && portal.Bridge != nil {
+		if network, ok := portal.Bridge.Network.(*InlineConnector); ok {
+			if maxUpload := network.maxUpload.Load(); maxUpload > 0 {
+				limit = min(limit, maxUpload)
+			}
+		}
+	}
+	if media.SizeBytes != nil && *media.SizeBytes > uint64(limit) {
+		return nil, permanentMediaFailure(fmt.Errorf("media exceeds %d byte upload limit", limit))
+	}
+	return downloadInlineURL(ctx, media.URL, limit, "media")
 }
 
 func downloadInlineAvatar(ctx context.Context, rawURL string) ([]byte, error) {
