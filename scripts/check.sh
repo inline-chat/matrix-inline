@@ -13,7 +13,7 @@ if [[ ! -d "${INLINE_PUBLIC}" ]]; then
 fi
 
 echo "==> Go format"
-gofmt_files="$(gofmt -l cmd pkg scripts/e2econfig scripts/e2efixture)"
+gofmt_files="$(gofmt -l cmd pkg scripts/adaptercheck scripts/e2econfig scripts/e2efixture)"
 if [[ -n "${gofmt_files}" ]]; then
 	echo "Go files need gofmt:" >&2
 	echo "${gofmt_files}" >&2
@@ -24,7 +24,9 @@ echo "==> Go module tidy"
 go mod tidy -diff
 
 echo "==> Shell syntax"
-bash -n scripts/check.sh scripts/smoke-local.sh scripts/e2e-local.sh docker-run.sh
+for script in scripts/check.sh scripts/smoke-local.sh scripts/e2e-local.sh docker-run.sh; do
+	bash -n "${script}"
+done
 
 if [[ "${SKIP_DOCKER_CHECKS:-0}" == "1" ]]; then
 	echo "==> Compose config skipped (SKIP_DOCKER_CHECKS=1)"

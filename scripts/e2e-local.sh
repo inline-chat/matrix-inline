@@ -501,27 +501,10 @@ function wait_for_room_message_body {
 	return 1
 }
 
-function sidecar_post_json {
-	local path=$1 body=${2:-}
-	if [[ -n "${body}" ]]; then
-		curl -fsS -H "X-Inline-Protocol-Version: 8" \
-			-X POST \
-			-H "Content-Type: application/json" \
-			-d "${body}" \
-			"${SIDECAR_URL}${path}"
-	else
-		curl -fsS -H "X-Inline-Protocol-Version: 8" -X POST "${SIDECAR_URL}${path}"
-	fi
-}
-
-function require_sidecar_ok {
-	local label=$1 response=$2
-	if jq -e '.outcome.status == "ok"' >/dev/null <<<"${response}"; then
-		return 0
-	fi
-	echo "Sidecar ${label} failed:" >&2
-	jq . >&2 <<<"${response}"
-	return 1
+function check_adapter {
+	(cd "${ROOT}" && go run -tags goolm ./scripts/adaptercheck \
+		--url "${SIDECAR_URL}" --bridge-db "${BRIDGE_DATA}/matrix-inline.db" \
+		--mxid "@${TEST_USER}:${SERVER_NAME}" "$@")
 }
 
 function uri_encode {
@@ -743,10 +726,14 @@ function fixture_prepare_logged_in_portals {
 function smoke {
 	start
 
-	echo "==> Adapter status"
-	curl -fsS "${SIDECAR_URL}/status" | jq .
-	echo "==> Adapter resume"
-	curl -fsS -H "X-Inline-Protocol-Version: 8" -X POST "${SIDECAR_URL}/rpc/resume" | jq .
+	echo "==> Checking adapter and any existing test login"
+	local result expected
+	result=$(check_adapter)
+	echo "${result}" | jq .
+	expected="not logged in"
+	if jq -e '.login' >/dev/null <<<"${result}"; then
+		expected='Inline'
+	fi
 
 	local token bot_localpart bot_mxid room_id
 	token=$(matrix_login_token)
@@ -759,27 +746,22 @@ function smoke {
 
 	echo "==> Sending command through Matrix appservice transaction"
 	send_matrix_text "${token}" "${room_id}" "!inline list-logins"
-	wait_for_bot_message "${token}" "${room_id}" "${bot_mxid}" "not logged in"
+	wait_for_bot_message "${token}" "${room_id}" "${bot_mxid}" "${expected}"
 
 	echo "Local Matrix/appservice smoke check passed."
 }
 
 function live_assert_logged_in_adapter {
-	local resume status dialog_limit history_limit dialogs_body dialogs_response dialog_count chat_id history_body history_response message_count group_chat_id participants_body participants_response participants_count
-	local token bot_localpart bot_mxid room_id login_count named_login_count profile_name_count avatar_count
-	echo "==> Resuming Inline adapter session"
-	resume=$(sidecar_post_json "/rpc/resume")
-	require_sidecar_ok "resume" "${resume}"
-	status=$(jq -r '.outcome.data.data.status // empty' <<<"${resume}")
-	case "${status}" in
-	Connected | Reconnecting) ;;
-	*)
-		echo "Inline adapter status is ${status:-unknown}, not Connected/Reconnecting." >&2
-		echo "Run scripts/e2e-local.sh smoke to create a local management room, log in there, then rerun scripts/e2e-local.sh live-check or scripts/e2e-local.sh live-restart-check." >&2
+	local result dialog_count message_count token bot_localpart bot_mxid room_id
+	echo "==> Checking this user's Inline login, profile and adapter requests"
+	result=$(check_adapter --live --dialogs "${MATRIX_INLINE_E2E_DIALOG_LIMIT:-20}" --history "${MATRIX_INLINE_E2E_HISTORY_LIMIT:-5}")
+	echo "${result}" | jq .
+	dialog_count=$(jq -r '.dialogs' <<<"${result}")
+	message_count=$(jq -r '.messages' <<<"${result}")
+	if [[ "${dialog_count}" == "0" && "${MATRIX_INLINE_E2E_ALLOW_EMPTY_DIALOGS:-0}" != "1" ]]; then
+		echo "No Inline dialogs returned. Set MATRIX_INLINE_E2E_ALLOW_EMPTY_DIALOGS=1 only for an intentionally empty account." >&2
 		return 1
-		;;
-	esac
-	echo "Inline adapter status: ${status}"
+	fi
 
 	token=$(matrix_login_token)
 	bot_localpart=$(bridge_config_value appservice.bot.username)
@@ -790,60 +772,6 @@ function live_assert_logged_in_adapter {
 	wait_for_bot_message "${token}" "${room_id}" "${bot_mxid}" "Inline bridge bot|management room|Use .*help"
 	send_matrix_text "${token}" "${room_id}" "!inline inline-status"
 	wait_for_bot_message "${token}" "${room_id}" "${bot_mxid}" 'Sidecar: `?(Connected|Reconnecting)'
-
-	login_count=$(bridge_db_scalar "SELECT COUNT(*) FROM user_login;")
-	named_login_count=$(bridge_db_scalar "SELECT COUNT(*) FROM user_login WHERE remote_name = 'Inline';")
-	profile_name_count=$(bridge_db_scalar "SELECT COUNT(*) FROM user_login WHERE length(trim(json_extract(remote_profile, '$.name'))) > 0;")
-	avatar_count=$(bridge_db_scalar "SELECT COUNT(*) FROM user_login WHERE json_extract(remote_profile, '$.avatar') LIKE 'mxc://%';")
-	echo "Bridge logins: ${login_count}; names pinned: ${named_login_count}; profiles named: ${profile_name_count}; profiles with avatar: ${avatar_count}"
-	if (( login_count == 0 || named_login_count != login_count || profile_name_count != login_count || avatar_count == 0 )); then
-		echo "Bridge login, network name or account profile is missing." >&2
-		return 1
-	fi
-
-	dialog_limit="${MATRIX_INLINE_E2E_DIALOG_LIMIT:-20}"
-	history_limit="${MATRIX_INLINE_E2E_HISTORY_LIMIT:-5}"
-	dialogs_body=$(jq -nc --argjson limit "${dialog_limit}" '{limit:$limit}')
-
-	echo "==> Fetching Inline dialogs"
-	dialogs_response=$(sidecar_post_json "/rpc/dialogs" "${dialogs_body}")
-	require_sidecar_ok "dialogs" "${dialogs_response}"
-	dialog_count=$(jq -r '.outcome.data.data.dialogs | length' <<<"${dialogs_response}")
-	echo "Inline dialogs returned: ${dialog_count}"
-	if [[ "${dialog_count}" == "0" && "${MATRIX_INLINE_E2E_ALLOW_EMPTY_DIALOGS:-0}" != "1" ]]; then
-		echo "No Inline dialogs returned. Set MATRIX_INLINE_E2E_ALLOW_EMPTY_DIALOGS=1 only for an intentionally empty account." >&2
-		return 1
-	fi
-	if [[ "${dialog_count}" == "0" ]]; then
-		echo "Live adapter check passed for an empty Inline account."
-		return 0
-	fi
-
-	chat_id=$(jq -r '
-		(.outcome.data.data.dialogs | map(select(.last_message_id != null))[0].chat_id)
-		// (.outcome.data.data.dialogs[0].chat_id)
-	' <<<"${dialogs_response}")
-	history_body=$(jq -nc --argjson chat_id "${chat_id}" --argjson limit "${history_limit}" '{chat_id:$chat_id, limit:$limit}')
-
-	echo "==> Fetching Inline history for chat ${chat_id}"
-	history_response=$(sidecar_post_json "/rpc/history" "${history_body}")
-	require_sidecar_ok "history" "${history_response}"
-	message_count=$(jq -r '.outcome.data.data.messages | length' <<<"${history_response}")
-	echo "Inline history messages returned: ${message_count}"
-
-	group_chat_id=$(jq -r '
-		(.outcome.data.data.dialogs | map(select(.peer_user_id == null))[0].chat_id) // empty
-	' <<<"${dialogs_response}")
-	if [[ -n "${group_chat_id}" ]]; then
-		participants_body=$(jq -nc --argjson chat_id "${group_chat_id}" '{chat_id:$chat_id}')
-		echo "==> Fetching Inline participants for group chat ${group_chat_id}"
-		participants_response=$(sidecar_post_json "/rpc/chat/participants" "${participants_body}")
-		require_sidecar_ok "chat participants" "${participants_response}"
-		participants_count=$(jq -r '.outcome.data.data.participants | length' <<<"${participants_response}")
-		echo "Inline participants returned: ${participants_count}"
-	else
-		echo "No group chat found in the first ${dialog_limit} dialogs; skipping participant fetch."
-	fi
 
 	wait_for_bridge_delivery "${token}" "${dialog_count}" "${message_count}"
 
@@ -883,6 +811,9 @@ function fixture_check {
 
 	fixture_prepare_logged_in_portals "${token}" "${bot_mxid}"
 	dm_room="${FIXTURE_DM_ROOM}"
+
+	# Exercise the same account checks as a live login against the fixture.
+	live_assert_logged_in_adapter
 
 	echo "==> Sending Matrix outbound message through DM portal"
 	initial_sent_count=$(fixture_sent_count)

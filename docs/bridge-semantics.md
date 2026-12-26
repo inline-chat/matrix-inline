@@ -5,8 +5,10 @@
 Upgrade the **Go bridge and Rust adapter together** from protocol 7 to **8**.
 Use the [pinned Inline client revision](../.github/workflows/ci.yml). The local
 adapter accepts `X-Inline-Protocol-Version: 8` on bare `/rpc/*` requests and
-checks the versioned envelope on `/rpc`. Diagnostics remain available on
-`/health` and `/status`. The paired update adds thread and chat lookups, pins,
+checks the versioned envelope on `/rpc`. Use `/health` to check the process.
+`/status` and account RPCs need the login namespace. Use the
+[account probe](smoke-test.md#local-checks) to supply it privately.
+The paired update adds thread and chat lookups, pins,
 acks, bot button presses, history clears and a typed child-thread refusal.
 
 Back up both databases before upgrading. Native client structure and directory

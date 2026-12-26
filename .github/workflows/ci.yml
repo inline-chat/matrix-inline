@@ -50,6 +50,10 @@ jobs:
         working-directory: matrix-inline
         run: scripts/check.sh
 
+      - name: Check pre-login adapter startup and resume
+        working-directory: matrix-inline
+        run: scripts/smoke-local.sh --start-adapter
+
       - name: Run bridgelint
         working-directory: matrix-inline
         env:

@@ -302,7 +302,9 @@ Run local checks:
 scripts/check.sh
 ```
 
-Run a local adapter smoke test:
+Run a local adapter smoke test with a disposable store. Leave
+`INLINE_CLIENT_STORE` unset. To check a running account, see the
+[account checks](docs/smoke-test.md#local-checks).
 
 ```sh
 scripts/smoke-local.sh --start-adapter

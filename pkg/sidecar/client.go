@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -46,6 +47,28 @@ func (err *EventReplayUnavailableError) Is(target error) bool {
 	return target == ErrEventReplayUnavailable
 }
 
+// ValidateURL restricts the adapter to direct, unauthenticated loopback HTTP.
+func ValidateURL(rawURL string) error {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("invalid Inline sidecar URL: %w", err)
+	}
+	if parsed.Scheme != "http" || parsed.Host == "" || parsed.User != nil {
+		return fmt.Errorf("Inline sidecar URL must be an unauthenticated loopback http URL")
+	}
+	if (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return fmt.Errorf("Inline sidecar URL must not include a path, query, or fragment")
+	}
+	host := strings.TrimSpace(parsed.Hostname())
+	if !strings.EqualFold(host, "localhost") {
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return fmt.Errorf("Inline sidecar URL must use a loopback host")
+		}
+	}
+	return nil
+}
+
 func NewClient(baseURL string) *Client {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if baseURL == "" {
@@ -53,7 +76,11 @@ func NewClient(baseURL string) *Client {
 	}
 	return &Client{
 		BaseURL: baseURL,
-		HTTP:    &http.Client{Timeout: 2 * time.Minute},
+		HTTP: &http.Client{
+			Timeout: 2 * time.Minute,
+			// A redirect must never forward an account header to a different service.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
 }
 

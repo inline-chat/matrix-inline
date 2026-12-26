@@ -31,9 +31,11 @@ Adapter health:
 curl -fsS http://127.0.0.1:29342/health | jq .
 ```
 
-Account-specific adapter endpoints require the bridge's private session
-namespace header. Use `inline-status` for routine account checks rather than
-copying that namespace into shell history.
+Health without an account header describes the adapter process. The
+`/status` and `/rpc/*` endpoints require the bridge's private session
+namespace header. Use `inline-status` in your private bridge management
+room or the [SQLite account check](smoke-test.md#local-checks). Keep
+namespaces out of shell history.
 
 Bridge status from Matrix:
 
@@ -363,8 +365,7 @@ message, so later messages wait behind it.
 
 - Confirm the adapter store path is stable.
 - Confirm the service user owns the store directory.
-- Run:
-
-```sh
-curl -fsS -H "X-Inline-Protocol-Version: 8" -X POST http://127.0.0.1:29342/rpc/resume | jq .
-```
+- Run `inline-status` in your private bridge management room. Use
+  `inline-reconnect` to request a reconnect, then check `inline-status` again.
+- For a local SQLite bridge, the [account check](smoke-test.md#local-checks)
+  calls resume for the selected login and prints only status and counts.

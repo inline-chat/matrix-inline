@@ -3,8 +3,6 @@ package connector
 import (
 	"context"
 	"fmt"
-	"net"
-	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -281,7 +279,7 @@ func (ic *InlineConnector) GetDBMetaTypes() database.MetaTypes {
 func (ic *InlineConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
 	meta := login.Metadata.(*UserLoginMetadata)
 	sidecarURL := ic.sidecarURL(meta.SidecarURL)
-	if err := validateSidecarURL(sidecarURL); err != nil {
+	if err := sidecar.ValidateURL(sidecarURL); err != nil {
 		return err
 	}
 	login.Client = newInlineClient(login, meta, sidecarURL)
@@ -318,7 +316,7 @@ func (ic *InlineConnector) CreateLogin(ctx context.Context, user *bridgev2.User,
 		return nil, err
 	}
 	sidecarURL := ic.sidecarURL("")
-	if err := validateSidecarURL(sidecarURL); err != nil {
+	if err := sidecar.ValidateURL(sidecarURL); err != nil {
 		return nil, err
 	}
 	return &InlineCodeLogin{
@@ -343,7 +341,7 @@ func (ic *InlineConnector) sidecarURL(override string) string {
 }
 
 func (ic *InlineConnector) validateConfig() error {
-	if err := validateSidecarURL(ic.sidecarURL("")); err != nil {
+	if err := sidecar.ValidateURL(ic.sidecarURL("")); err != nil {
 		return err
 	}
 	if _, err := parseHiddenDialogsPolicy(ic.Config.HiddenDialogs); err != nil {
@@ -391,27 +389,6 @@ func (ic *InlineConnector) hiddenDialogsPolicy() hiddenDialogsPolicy {
 		return hiddenDialogsExclude
 	}
 	return policy
-}
-
-func validateSidecarURL(rawURL string) error {
-	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return fmt.Errorf("invalid Inline sidecar URL: %w", err)
-	}
-	if parsed.Scheme != "http" || parsed.Host == "" || parsed.User != nil {
-		return fmt.Errorf("Inline sidecar URL must be an unauthenticated loopback http URL")
-	}
-	if (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return fmt.Errorf("Inline sidecar URL must not include a path, query, or fragment")
-	}
-	host := strings.TrimSpace(parsed.Hostname())
-	if !strings.EqualFold(host, "localhost") {
-		ip := net.ParseIP(host)
-		if ip == nil || !ip.IsLoopback() {
-			return fmt.Errorf("Inline sidecar URL must use a loopback host")
-		}
-	}
-	return nil
 }
 
 func configString(value, fallback string) string {

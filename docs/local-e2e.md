@@ -30,6 +30,8 @@ scripts/e2e-local.sh smoke
 The smoke command prepares the environment, starts Synapse, starts the Rust
 adapter and Go bridge, creates a local Matrix test user, invites the bridge bot
 to a management room, and verifies that the bot replies to a command.
+Before the first login this checks process health without initializing an
+account. On subsequent runs it checks the existing test login too.
 
 Data and logs are written to `data/e2e/`, which is ignored by git.
 
@@ -130,10 +132,15 @@ normal adapter store in `data/e2e/bridge/inline-client/`.
 `live-check` does not take Inline credentials. It verifies the already-logged-in
 adapter session by fetching dialogs, recent history, one group member list when
 a group chat is available, and a Matrix management-room `inline-status` command.
-It also checks that the stored bridge login is named `Inline` and has an uploaded
-account avatar, then waits for at least one bridge-created portal room to be
+It reads the test user's login from the local bridge database, verifies that
+the network name is `Inline` and the account has its own display name and
+an uploaded avatar, then waits for at least one bridge-created portal room to be
 visible to the local Matrix user. If sampled Inline history contains messages,
 it also requires at least one bridged message row.
+
+The helper uses the same account headers as the bridge and prints only status
+and counts. Use a test Matrix user with a single Inline login. It refuses to
+guess which account to check. The fixture runs this path against test data.
 
 `live-restart-check` runs the same verification, restarts the Rust adapter and
 Go bridge, then repeats the verification against the existing Inline login.

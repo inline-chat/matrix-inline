@@ -9,6 +9,8 @@ import (
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/id"
+
+	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 )
 
 func TestGetNameUsesProductionDefaults(t *testing.T) {
@@ -127,8 +129,8 @@ func TestValidateSidecarURLRequiresLoopbackHTTP(t *testing.T) {
 		"http://[::1]:29342",
 		"http://localhost:29342/",
 	} {
-		if err := validateSidecarURL(allowed); err != nil {
-			t.Fatalf("validateSidecarURL(%q) error = %v", allowed, err)
+		if err := sidecar.ValidateURL(allowed); err != nil {
+			t.Fatalf("sidecar.ValidateURL(%q) error = %v", allowed, err)
 		}
 	}
 	for _, rejected := range []string{
@@ -138,8 +140,8 @@ func TestValidateSidecarURLRequiresLoopbackHTTP(t *testing.T) {
 		"http://user:pass@127.0.0.1:29342",
 		"http://127.0.0.1:29342/rpc",
 	} {
-		if err := validateSidecarURL(rejected); err == nil {
-			t.Fatalf("validateSidecarURL(%q) = nil, want rejection", rejected)
+		if err := sidecar.ValidateURL(rejected); err == nil {
+			t.Fatalf("sidecar.ValidateURL(%q) = nil, want rejection", rejected)
 		}
 	}
 }
