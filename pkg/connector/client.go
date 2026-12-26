@@ -16,8 +16,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
+	"go.mau.fi/util/dbutil"
+	"go.mau.fi/util/ptr"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -25,6 +29,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 	"github.com/rs/zerolog"
@@ -38,7 +43,6 @@ const (
 	dialogLiveRefreshInterval = 15 * time.Minute
 	dialogRateLimitCooldown   = 2 * time.Minute
 	dialogRateLimitMaxDelay   = 15 * time.Minute
-	startupRPCThrottle        = 1200 * time.Millisecond
 	sidecarEventReconnectLag  = 3 * time.Second
 	reconciliationPageLimit   = 500
 	reconciliationMaxPages    = 10_000
@@ -50,6 +54,7 @@ const (
 
 // Variables rather than constants so tests can shorten them.
 var (
+	startupRPCThrottle          = 1200 * time.Millisecond
 	connectRetryInitialDelay    = 2 * time.Second
 	connectRetryMaxDelay        = 5 * time.Minute
 	sidecarEventReconnectMaxLag = time.Minute
@@ -90,9 +95,12 @@ type InlineClient struct {
 
 	mu                     sync.RWMutex
 	loggedIn               bool
+	pendingClear           *historyClearConfirmation
+	recentPresses          []id.EventID
 	users                  map[int64]sidecar.UserRecord
 	dialogs                map[int64]sidecar.DialogRecord
 	details                map[int64]struct{}
+	pins                   map[int64][]int64
 	history                map[int64]int64
 	historyLoaded          map[int64]struct{}
 	storeNamespace         string
@@ -107,6 +115,7 @@ type InlineClient struct {
 	workspaceStateMu       sync.Mutex
 	navigationMu           sync.Mutex
 	identityRetryCursor    int64
+	chatSummaryCursor      int64
 	readProjectionMu       sync.Mutex
 	readProjectionCursor   int64
 	readProjectionAttempts map[int64]time.Time
@@ -114,14 +123,20 @@ type InlineClient struct {
 	pendingSendsMu sync.Mutex
 	pendingSends   map[networkid.TransactionID]pendingSend
 
-	dmOnly                bool
-	muteChannelsByDefault bool
-	archiveToLowPriority  bool
-	names                 *nameTemplates
-	seededMutes           map[int64]time.Time
-	pendingTags           map[int64]event.RoomTag
-	replyThreads          map[networkid.MessageID]int64 // original message to reply thread
-	failedThreadLookups   map[int64]time.Time
+	emojiAssets            *emojiAssets
+	workspaceAvatarInRooms bool
+	bridgePresence         bool
+	presenceDisabled       bool
+	presence               map[int64]ghostPresence
+	dmOnly                 bool
+	muteChannelsByDefault  bool
+	archiveToLowPriority   bool
+	names                  *nameTemplates
+	seededMutes            map[int64]time.Time
+	pendingTags            map[int64]event.RoomTag
+	behindThreads          map[int64]networkid.MessageID
+	replyThreads           map[networkid.MessageID]int64 // original message to reply thread
+	failedThreadLookups    map[int64]time.Time
 
 	workspaceAdminsMu sync.Mutex
 	workspaceAdmins   map[int64]map[int64]bool
@@ -279,6 +294,7 @@ func (ic *InlineClient) endConnectRetry(run *connectRetryRun) {
 
 func (ic *InlineClient) Disconnect() {
 	ic.mu.Lock()
+	ic.pendingClear = nil
 	cancel := ic.runCancel
 	ic.runCancel = nil
 	retry := ic.connectRetry
@@ -342,17 +358,17 @@ func (ic *InlineClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal
 			name = optionalString(displayName)
 		}
 		if isDMDialog(dialog) {
-			return ic.chatInfoForPortal(portal, ic.chatInfoForDialog(ctx, dialog, name)), nil
+			return ic.chatInfoForPortal(ctx, portal, ic.chatInfoForDialog(ctx, dialog, name))
 		}
 	}
 	info, err := ic.chatInfoForChat(ctx, chatID, name)
 	if err != nil {
 		if dialog, ok := ic.cachedDialog(chatID); ok {
-			return ic.chatInfoForPortal(portal, ic.chatInfoForDialog(ctx, dialog, name)), nil
+			return ic.chatInfoForPortal(ctx, portal, ic.chatInfoForDialog(ctx, dialog, name))
 		}
 		return nil, err
 	}
-	return ic.chatInfoForPortal(portal, info), nil
+	return ic.chatInfoForPortal(ctx, portal, info)
 }
 
 func (ic *InlineClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) (*bridgev2.UserInfo, error) {
@@ -545,7 +561,7 @@ func (ic *InlineClient) handleMatrixLocationMessage(ctx context.Context, msg *br
 }
 
 func (ic *InlineClient) handleMatrixTextMessage(ctx context.Context, msg *bridgev2.MatrixMessage, chatID int64, reply *int64) (*bridgev2.MatrixMessageResponse, error) {
-	text, entities, err := matrixTextToInline(msg.Content, false, ic.matrixMentionResolver)
+	text, entities, err := matrixTextToInline(msg.Content, false, ic.matrixMentionResolver, ic.matrixMessageLinkResolver(ctx, msg.Portal))
 	if err != nil {
 		return nil, unsupportedMatrixOperation(err)
 	}
@@ -564,7 +580,7 @@ func (ic *InlineClient) handleMatrixMediaMessage(ctx context.Context, msg *bridg
 	var err error
 	if !sticker {
 		// A sticker's body describes it; it isn't a caption.
-		caption, entities, err = matrixTextToInline(msg.Content, true, ic.matrixMentionResolver)
+		caption, entities, err = matrixTextToInline(msg.Content, true, ic.matrixMentionResolver, ic.matrixMessageLinkResolver(ctx, msg.Portal))
 		if err != nil {
 			return nil, unsupportedMatrixOperation(err)
 		}
@@ -687,7 +703,7 @@ func (ic *InlineClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.Matr
 	default:
 		return bridgev2.ErrUnsupportedMessageType
 	}
-	text, entities, err := matrixTextToInline(msg.Content, caption, ic.matrixMentionResolver)
+	text, entities, err := matrixTextToInline(msg.Content, caption, ic.matrixMentionResolver, ic.matrixMessageLinkResolver(ctx, msg.Portal))
 	if err != nil {
 		return unsupportedMatrixOperation(err)
 	}
@@ -806,33 +822,37 @@ func (ic *InlineClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridge
 	if err != nil {
 		return fmt.Errorf("invalid Inline read receipt target: %w", err)
 	}
-	room := readScope{key: msg.Portal.PortalKey, chatID: portalChatID(msg.Portal.PortalKey)}
+	room := ic.newReadScope(msg.Portal.PortalKey, portalChatID(msg.Portal.PortalKey), "")
 	if chatID == room.chatID {
-		if msg.Receipt.IsThread() {
+		if msg.Receipt.IsThread() || msg.ExactMessage.ThreadRoot != "" || ic.removedFromChat(chatID) {
 			// Opening a thread shows its original message, not the rest of the chat.
 			return nil
 		}
 		return ic.readInlineChat(ctx, msg, room, messageID)
 	}
-	var threadErr error
-	if dialog, known := ic.cachedDialog(chatID); known && dialog.StructureKnown {
-		// Inline keeps no read state for a thread the account never opened, and
-		// reading it here must not add it to the account's chats.
-		thread, err := ic.threadReadScope(ctx, room.key, chatID, msg.ExactMessage.ThreadRoot)
-		if err == nil {
-			err = ic.readInlineChat(ctx, msg, thread, messageID)
-		}
-		threadErr = err
+	// Only the conversation containing the event was observed. In particular,
+	// an unthreaded receipt on a reply must never acknowledge its parent too.
+	if msg.Receipt.ThreadID == event.ReadReceiptThreadMain || ic.removedFromChat(chatID) {
+		return nil
 	}
-	if msg.Receipt.IsThread() {
-		return threadErr
+	dialog, listed := ic.cachedDialog(chatID)
+	anchor, _ := knownReplyThread(chatID, dialog, nil)
+	if !listed || anchor == nil || anchor.ParentChatID != room.chatID ||
+		makeMessageID(anchor.ParentChatID, anchor.ParentMessageID) != msg.ExactMessage.ThreadRoot {
+		// Reading a reply must never open an unlisted conversation in Inline.
+		return nil
 	}
-	// Any other receipt covers the whole room up to that event.
-	return errors.Join(threadErr, ic.readInlineChat(ctx, msg, room, 0))
+	thread, err := ic.threadReadScope(ctx, room.key, chatID, msg.ExactMessage.ThreadRoot)
+	if err != nil {
+		return err
+	}
+	if msg.Receipt.IsThread() && id.EventID(msg.Receipt.ThreadID) != thread.threadRoot {
+		return nil
+	}
+	return ic.readInlineChat(ctx, msg, thread, messageID)
 }
 
-// readInlineChat marks a chat read in Inline up to messageID, or if that's 0, as
-// far as the chat had come at the event the receipt is for.
+// readInlineChat marks only the chat of the targeted Matrix event.
 func (ic *InlineClient) readInlineChat(ctx context.Context, msg *bridgev2.MatrixReadReceipt, scope readScope, messageID int64) error {
 	messageID, err := ic.verifySourceReadReceipt(ctx, msg, scope, messageID)
 	if err != nil || messageID == 0 {
@@ -891,21 +911,33 @@ func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.
 	if msg.Portal == nil || msg.Portal.OtherUserID != "" {
 		return false, bridgev2.ErrRoomMetadataNotSupported
 	}
-	title := strings.TrimSpace(msg.Content.Name)
-	if title == "" {
+	name := strings.TrimSpace(msg.Content.Name)
+	if name == "" {
 		return false, fmt.Errorf("Inline thread names cannot be empty")
 	}
 	chatID, err := chatIDFromPortal(msg.Portal)
 	if err != nil {
 		return false, err
 	}
-	if err := ic.Sidecar.UpdateChatInfo(ctx, sidecar.UpdateChatInfoRequest{
-		ChatID: chatID,
-		Title:  &title,
-	}); err != nil {
+	dialog, _, err := ic.dialogState(ctx, chatID)
+	if err != nil {
 		return false, inlineMutationError(actionChat, err)
 	}
-	msg.Portal.Name = title
+	rest := strings.TrimPrefix(name, optionalStringValue(dialog.Emoji))
+	// A mark, joiner, skin tone or tag can extend the prefix into a different emoji.
+	next, _ := utf8.DecodeRuneInString(rest)
+	if unicode.IsMark(next) || next == '\u200d' ||
+		(next >= 0x1F3FB && next <= 0x1F3FF) || (next >= 0xE0020 && next <= 0xE007F) {
+		rest = name
+	}
+	title := strings.TrimSpace(rest)
+	if title == "" {
+		return false, fmt.Errorf("Inline thread names cannot be empty")
+	}
+	if err := ic.Sidecar.UpdateChatInfo(ctx, sidecar.UpdateChatInfoRequest{ChatID: chatID, Title: &title}); err != nil {
+		return false, inlineMutationError(actionChat, err)
+	}
+	msg.Portal.Name = name
 	msg.Portal.NameSet = true
 	return true, nil
 }
@@ -999,7 +1031,6 @@ func (ic *InlineClient) startSidecarLoops(ctx context.Context) {
 // retry may start them only while it is still current, so a Disconnect that
 // raced the retry wins.
 func (ic *InlineClient) startSidecarLoopsFor(ctx context.Context, retry *connectRetryRun) {
-	ic.startReplyThreads(ctx)
 	ic.mu.Lock()
 	if retry != nil {
 		if ic.connectRetry != retry {
@@ -1018,10 +1049,45 @@ func (ic *InlineClient) startSidecarLoopsFor(ctx context.Context, retry *connect
 	runCtx, cancel := context.WithCancel(ctx)
 	ic.runCancel = cancel
 	ic.wg.Add(2)
+	if ic.bridgePresence {
+		ic.presenceDisabled = false
+		ic.wg.Add(1)
+		go ic.presenceLoop(runCtx)
+	}
 	ic.mu.Unlock()
 
 	go ic.syncDialogLoop(runCtx)
 	go ic.consumeSidecarEvents(runCtx)
+}
+
+// A single accessible-chat page supplies both topic warnings and reply
+// discovery. Rotate through the full list even if a page contains no threads.
+func (ic *InlineClient) syncChatSummaries(ctx context.Context) error {
+	page, err := ic.Sidecar.ChatSummaries(ctx, sidecar.ChatSummariesRequest{AfterChatID: ic.chatSummaryCursor})
+	if err != nil {
+		return err
+	}
+	if page.NextAfterChatID != 0 && page.NextAfterChatID <= ic.chatSummaryCursor {
+		return errors.New("Inline chat summary cursor did not advance")
+	}
+	ic.chatSummaryCursor = page.NextAfterChatID
+	for _, chat := range page.Chats {
+		dialog, ok := ic.cachedDialog(chat.ChatID)
+		if chat.Period < 0 || !ok || !ic.shouldProjectDialog(ctx, dialog) {
+			continue
+		}
+		if hasRoom, err := ic.hasMatrixRoom(ctx, chat.ChatID); err != nil || !hasRoom {
+			continue
+		}
+		ic.queueTopicUpdate(chat.ChatID, func(ctx context.Context, portal *bridgev2.Portal) bool {
+			if portalIdentityMetadata(portal).AutoDeletePeriod == chat.Period {
+				return false
+			}
+			return ic.updateTopic(ctx, portal, dialog, chat.Period)
+		})
+	}
+
+	return ic.discoverReplyThreads(ctx, page)
 }
 
 func (ic *InlineClient) syncDialogLoop(ctx context.Context) {
@@ -1223,14 +1289,31 @@ func (ic *InlineClient) hiddenDialogsSettings() (defaults, override, effective h
 	return
 }
 
-func (ic *InlineClient) shouldProjectDialog(dialog sidecar.DialogRecord) bool {
+func (ic *InlineClient) shouldProjectDialog(ctx context.Context, dialog sidecar.DialogRecord) bool {
 	if ic.dmOnly && !isDMDialog(dialog) {
 		return false
 	}
 	if ic.effectiveHiddenDialogsPolicy() == hiddenDialogsInclude {
 		return true
 	}
-	return dialog.ChatListHidden == nil || !*dialog.ChatListHidden
+	if dialog.ChatListHidden == nil || !*dialog.ChatListHidden {
+		return true
+	}
+	if !ic.bridgeReady() {
+		return false
+	}
+	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(dialog.ChatID))
+	if err != nil || portal == nil {
+		return false
+	}
+	meta, _ := portal.Metadata.(*PortalMetadata)
+	if meta == nil || !meta.Opened {
+		return false
+	}
+	// A one-room exception to hidden_dialogs must end when the user leaves.
+	// QueueRemoteEvent would otherwise let MarkInPortal re-invite the user.
+	joined, err := ic.isReplyRoomMember(ctx, portal.MXID)
+	return err == nil && joined
 }
 
 func (ic *InlineClient) shouldProjectChat(ctx context.Context, chatID int64, refresh bool) (bool, error) {
@@ -1254,7 +1337,7 @@ func (ic *InlineClient) shouldProjectChat(ctx context.Context, chatID int64, ref
 	if err != nil {
 		return false, err
 	}
-	return ic.projectsTo(place, dialog), nil
+	return ic.projectsTo(ctx, place, dialog), nil
 }
 
 func (ic *InlineClient) skipHiddenChatEvent(ctx context.Context, chatID int64, refresh bool, eventType string) (bool, error) {
@@ -1288,11 +1371,13 @@ func (ic *InlineClient) skipHiddenChatRemoval(ctx context.Context, chatID int64,
 
 // hasMatrixCopy is true for a chat with a room, and for a thread in one.
 func (ic *InlineClient) hasMatrixCopy(ctx context.Context, chatID int64) (bool, error) {
-	if hasRoom, err := ic.hasMatrixRoom(ctx, chatID); err != nil || hasRoom {
+	if hasRoom, err := ic.hasMatrixRoom(ctx, chatID); err != nil || hasRoom || !ic.bridgeReady() {
 		return hasRoom, err
 	}
-	_, threaded, err := ic.savedThreadPlace(ctx, chatID)
-	return threaded, err
+	var found bool
+	err := ic.UserLogin.Bridge.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 `+chatMessageFilter+`)`,
+		ic.chatMessageArgs(chatID)...).Scan(&found)
+	return found, err
 }
 
 // hasMatrixRoom looks the room up without creating a portal row for the chat.
@@ -1448,7 +1533,11 @@ func (ic *InlineClient) syncDialogs(ctx context.Context, refreshLive bool) error
 			if _, err := ic.loadHistoryCheckpoint(ctx, dialog.ChatID); err != nil {
 				ic.UserLogin.Bridge.Log.Warn().Err(err).Int64("chat_id", dialog.ChatID).Msg("Failed to load Inline history checkpoint from bridge database")
 			}
-			if (!isDMDialog(dialog) && ic.needsDialogDetailsSync(dialog.ChatID)) || ic.needsHistoryDelivery(dialog) {
+			pins, known := ic.cachedPins(dialog.ChatID)
+			if err := ic.showPins(ctx, dialog.ChatID, pins); err != nil {
+				ic.UserLogin.Bridge.Log.Warn().Err(err).Int64("chat_id", dialog.ChatID).Msg("Failed to project Inline pins")
+			}
+			if (!known && pinDialog(dialog)) || (!isDMDialog(dialog) && ic.needsDialogDetailsSync(dialog.ChatID)) || ic.needsHistoryDelivery(dialog) {
 				deferredWork = append(deferredWork, dialog)
 			}
 		}
@@ -1477,6 +1566,29 @@ func (ic *InlineClient) syncDialogs(ctx context.Context, refreshLive bool) error
 		ic.readProjectionMu.Unlock()
 	}
 	err := ic.syncDeferredDialogWork(ctx, deferredWork, remainingRPCs)
+	if err == nil {
+		err = ic.drainReplyThreads(ctx)
+	}
+	if err == nil && ic.bridgeReady() {
+		// A live refresh starts discovery immediately. Bound the work on a
+		// large account, and resume at the next successful dialog pass.
+		for n := 0; n < 2; n++ {
+			if listErr := ic.syncChatSummaries(ctx); listErr != nil {
+				if isRateLimitedError(listErr) {
+					err = listErr
+				} else {
+					ic.loginLog().Warn().Err(listErr).Msg("Failed to refresh Inline chat summaries")
+				}
+				break
+			}
+			if !refreshLive || ic.chatSummaryCursor == 0 || n == 1 {
+				break
+			}
+			if err = sleepWithContext(ctx, startupRPCThrottle); err != nil {
+				break
+			}
+		}
+	}
 	if ic.UserLogin != nil && ic.UserLogin.Bridge != nil {
 		ic.UserLogin.Bridge.Log.Debug().
 			Bool("live_refresh", refreshLive).
@@ -1492,6 +1604,31 @@ func (ic *InlineClient) syncDialogs(ctx context.Context, refreshLive bool) error
 }
 
 func (ic *InlineClient) syncDeferredDialogWork(ctx context.Context, dialogs []sidecar.DialogRecord, remainingRPCs int) error {
+	reservedRPCs := remainingRPCs / 2
+	for _, dialog := range dialogs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if remainingRPCs <= reservedRPCs {
+			break
+		}
+		if _, known := ic.cachedPins(dialog.ChatID); known || !pinDialog(dialog) || ic.removedFromChat(dialog.ChatID) {
+			continue
+		}
+		if hasRoom, err := ic.hasMatrixRoom(ctx, dialog.ChatID); err != nil || !hasRoom {
+			continue
+		}
+		if err := ic.fetchPins(ctx, dialog.ChatID); err != nil {
+			if isRateLimitedError(err) {
+				return err
+			}
+			ic.UserLogin.Bridge.Log.Warn().Err(err).Int64("chat_id", dialog.ChatID).Msg("Failed to sync Inline pins")
+		}
+		remainingRPCs--
+		if err := sleepWithContext(ctx, startupRPCThrottle); err != nil {
+			return err
+		}
+	}
 	for _, dialog := range ic.prioritizedHistoryDialogs(dialogs) {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1565,7 +1702,7 @@ func (ic *InlineClient) prioritizedHistoryDialogs(dialogs []sidecar.DialogRecord
 }
 
 func (ic *InlineClient) syncDialogDetails(ctx context.Context, dialog sidecar.DialogRecord) error {
-	if !ic.shouldProjectDialog(dialog) {
+	if !ic.shouldProjectDialog(ctx, dialog) {
 		return nil
 	}
 	name := ic.dialogName(dialog)
@@ -1573,10 +1710,14 @@ func (ic *InlineClient) syncDialogDetails(ctx context.Context, dialog sidecar.Di
 	if err != nil {
 		return err
 	}
+	return ic.queueDialogDetails(dialog.ChatID, info)
+}
+
+func (ic *InlineClient) queueDialogDetails(chatID int64, info *bridgev2.ChatInfo) error {
 	result := ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, &simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatResync,
-			PortalKey:    ic.portalKeyForChat(dialog.ChatID),
+			PortalKey:    ic.portalKeyForChat(chatID),
 			Timestamp:    time.Now(),
 			CreatePortal: true,
 		},
@@ -1587,7 +1728,7 @@ func (ic *InlineClient) syncDialogDetails(ctx context.Context, dialog sidecar.Di
 }
 
 func (ic *InlineClient) syncRecentHistory(ctx context.Context, dialog sidecar.DialogRecord) error {
-	if !ic.shouldProjectDialog(dialog) || !ic.needsHistoryDelivery(dialog) {
+	if !ic.shouldProjectDialog(ctx, dialog) || !ic.needsHistoryDelivery(dialog) {
 		return nil
 	}
 	frontier := ic.historyCheckpoint(dialog.ChatID)
@@ -1629,6 +1770,10 @@ func (ic *InlineClient) syncRecentHistory(ctx context.Context, dialog sidecar.Di
 		}
 		// A terminal empty source page can follow a deleted latest message.
 		pageMax = max(frontier, lastMessageIDValue(dialog))
+		if request.BeforeMessageID != nil {
+			// An empty first window says nothing about IDs beyond it.
+			pageMax = min(pageMax, *request.BeforeMessageID-1)
+		}
 	}
 	if pageMax > frontier {
 		if err := ic.persistHistoryCheckpoint(ctx, dialog.ChatID, pageMax); err != nil {
@@ -1644,8 +1789,13 @@ func historyRequestForDelivery(dialog sidecar.DialogRecord, checkpoint int64, li
 		ChatID: dialog.ChatID,
 		Limit:  &limit,
 	}
-	// An explicit zero requests the oldest source page, not the latest window.
-	request.AfterMessageID = &checkpoint
+	// Zero is not a valid Inline cursor. The first limit positive IDs fit
+	// in a single older page, even if some have already been deleted.
+	if checkpoint == 0 {
+		request.BeforeMessageID = new(int64(limit) + 1)
+	} else {
+		request.AfterMessageID = &checkpoint
+	}
 	return request
 }
 
@@ -1818,12 +1968,33 @@ func (ic *InlineClient) FetchMessages(ctx context.Context, params bridgev2.Fetch
 	}
 	hasMore := page.HasMore && cursor != ""
 	return &bridgev2.FetchMessagesResponse{
-		Messages: messages,
-		Cursor:   cursor,
-		HasMore:  hasMore,
-		Forward:  params.Forward,
-		MarkRead: false,
+		Messages:                withBackfillAnchor(messages, params),
+		AggressiveDeduplication: true,
+		Cursor:                  cursor,
+		HasMore:                 hasMore,
+		Forward:                 params.Forward,
+		MarkRead:                false,
 	}, nil
+}
+
+func withBackfillAnchor(messages []*bridgev2.BackfillMessage, params bridgev2.FetchMessagesParams) []*bridgev2.BackfillMessage {
+	// Inline pages are ordered by ID. Only a page crossing the timestamp
+	// cutoff in mautrix v0.33.0 needs to overlap the anchor. The framework
+	// removes that existing ID before converting any messages.
+	anchor := params.AnchorMessage
+	if anchor == nil || anchor.ID == "" || len(messages) == 0 {
+		return messages
+	}
+	if params.Forward {
+		if !messages[0].Timestamp.Before(anchor.Timestamp) {
+			return messages
+		}
+		return append([]*bridgev2.BackfillMessage{{ID: anchor.ID, Timestamp: anchor.Timestamp}}, messages...)
+	}
+	if !messages[len(messages)-1].Timestamp.After(anchor.Timestamp) {
+		return messages
+	}
+	return append(messages, &bridgev2.BackfillMessage{ID: anchor.ID, Timestamp: anchor.Timestamp})
 }
 
 func historyRequestForBackfill(params bridgev2.FetchMessagesParams) (sidecar.HistoryRequest, error) {
@@ -1856,7 +2027,7 @@ func historyRequestForBackfill(params bridgev2.FetchMessagesParams) (sidecar.His
 		return request, nil
 	}
 	if params.AnchorMessage != nil && params.AnchorMessage.ID != "" {
-		_, messageID, err := parseBackfillAnchor(chatID, params.AnchorMessage.ID)
+		_, messageID, err := parseBackfillAnchor(chatID, threadRootID(params.AnchorMessage))
 		if err != nil {
 			return sidecar.HistoryRequest{}, err
 		}
@@ -1893,7 +2064,8 @@ func (ic *InlineClient) backfillMessagesFromHistory(ctx context.Context, portal 
 }
 
 // backfillChatMessages converts one chat's history for its place in portal.
-// threadRoot is set for a reply thread.
+// threadRoot is set for a reply thread. Messages Matrix already has are left out
+// before conversion, so their media isn't fetched again.
 func (ic *InlineClient) backfillChatMessages(ctx context.Context, portal *bridgev2.Portal, chatID int64, threadRoot networkid.MessageID, records []sidecar.MessageRecord) ([]*bridgev2.BackfillMessage, networkid.PaginationCursor, error) {
 	var cursor networkid.PaginationCursor
 	var cursorChatID, minimumMessageID int64
@@ -1929,13 +2101,13 @@ func (ic *InlineClient) backfillChatMessages(ctx context.Context, portal *bridge
 
 	backfillMessages := make([]*bridgev2.BackfillMessage, 0, len(records))
 	for _, record := range records {
-		if record.ChatID <= 0 || record.MessageID <= 0 {
-			return nil, "", errors.New("invalid Inline message identity in backfill")
-		}
-		if portal != nil && record.ChatID != chatID {
-			return nil, "", errors.New("backfill returned a foreign chat")
-		}
 		messageID := makeMessageID(record.ChatID, record.MessageID)
+		withThread, err := false, error(nil)
+		if threadRoot == "" {
+			if withThread, err = ic.prepareThreadBackfill(ctx, record); err != nil {
+				return nil, "", err
+			}
+		}
 
 		sender := bridgev2.EventSender{
 			Sender:   makeUserID(strconv.FormatInt(record.SenderID, 10)),
@@ -1943,6 +2115,11 @@ func (ic *InlineClient) backfillChatMessages(ctx context.Context, portal *bridge
 		}
 		var intent bridgev2.MatrixAPI
 		if portal != nil && portal.Bridge != nil {
+			if existing, err := portal.Bridge.DB.Message.GetFirstPartByID(ctx, portal.Receiver, messageID); err != nil {
+				return nil, "", fmt.Errorf("check backfill message %s: %w", messageID, err)
+			} else if existing != nil {
+				continue
+			}
 			var ok bool
 			intent, ok = portal.GetIntentFor(ctx, sender, ic.UserLogin, bridgev2.RemoteEventMessage)
 			if !ok {
@@ -1956,13 +2133,7 @@ func (ic *InlineClient) backfillChatMessages(ctx context.Context, portal *bridge
 		if converted == nil {
 			return nil, "", errors.New("backfill conversion returned no message")
 		}
-		withThread := false
-		if threadRoot != "" {
-			root := threadRoot
-			converted.ThreadRoot = &root
-		} else if withThread, err = ic.prepareThreadBackfill(ctx, record); err != nil {
-			return nil, "", err
-		}
+		converted.ThreadRoot = ptr.NonZero(threadRoot)
 		backfillMessages = append(backfillMessages, &bridgev2.BackfillMessage{
 			ConvertedMessage: converted,
 			Sender:           sender,
@@ -2304,7 +2475,7 @@ func (ic *InlineClient) reconcileAccountDeletes(ctx context.Context) error {
 		return fmt.Errorf("fetch Inline account reconciliation state: %w", err)
 	}
 	for _, chatID := range accountState.DeletedChatIDs {
-		if err := eventHandlingResultError("reconciled chat delete", ic.queueChatDelete(chatID)); err != nil {
+		if err := eventHandlingResultError("reconciled chat delete", ic.queueChatDelete(chatID, false)); err != nil {
 			return err
 		}
 	}
@@ -2337,6 +2508,7 @@ func (ic *InlineClient) reconcileSidecarState(ctx context.Context) error {
 }
 
 func (ic *InlineClient) reconcileDialogState(ctx context.Context, dialog sidecar.DialogRecord) error {
+	ic.forgetPins(dialog.ChatID)
 	ic.rememberDialog(dialog)
 	place, project, err := ic.projectDialog(ctx, dialog)
 	if err != nil {
@@ -2380,7 +2552,7 @@ func (ic *InlineClient) reconcileChatContents(ctx context.Context, chatID int64)
 		return fmt.Errorf("fetch Inline chat %d durable state: %w", chatID, err)
 	}
 	if state.Deleted {
-		return eventHandlingResultError("reconciled chat delete", ic.queueChatDelete(chatID))
+		return eventHandlingResultError("reconciled chat delete", ic.queueChatDelete(chatID, false))
 	}
 	if err := ic.reconcileMessageDeletes(ctx, chatID, state.DeletedMessageIDs); err != nil {
 		return err
@@ -2669,6 +2841,7 @@ func (ic *InlineClient) handleSidecarEvent(ctx context.Context, envelope *sideca
 		if envelope.Event.ChatUpserted == nil {
 			return errors.New("malformed ChatUpserted sidecar event")
 		}
+		ic.forgetPins(envelope.Event.ChatUpserted.ChatID)
 		if skip, err := ic.skipHiddenChatEvent(ctx, envelope.Event.ChatUpserted.ChatID, true, envelope.Event.Type); err != nil {
 			return err
 		} else if skip {
@@ -2676,11 +2849,15 @@ func (ic *InlineClient) handleSidecarEvent(ctx context.Context, envelope *sideca
 		}
 		ic.markDialogDetailsStale(envelope.Event.ChatUpserted.ChatID)
 		return eventHandlingResultError("chat resync", ic.queueChatResyncByID(ctx, envelope.Event.ChatUpserted.ChatID))
+	case "UserRemovedFromChat":
+		return ic.recordChatRemoval(ctx, envelope.Event.UserRemovedFromChat, true)
+	case "UserAddedToChat":
+		return ic.recordChatRemoval(ctx, envelope.Event.UserAddedToChat, false)
 	case "ChatDeleted":
 		if envelope.Event.ChatDeleted == nil {
 			return errors.New("malformed ChatDeleted sidecar event")
 		}
-		return eventHandlingResultError("chat delete", ic.queueChatDelete(envelope.Event.ChatDeleted.ChatID))
+		return eventHandlingResultError("chat delete", ic.queueChatDelete(envelope.Event.ChatDeleted.ChatID, true))
 	case "ChatParticipantsChanged":
 		if envelope.Event.ChatParticipantsChanged == nil {
 			return errors.New("malformed ChatParticipantsChanged sidecar event")
@@ -2812,6 +2989,7 @@ func (ic *InlineClient) handleSidecarEvent(ctx context.Context, envelope *sideca
 		if envelope.Event.UserStatusChanged == nil {
 			return errors.New("malformed UserStatusChanged sidecar event")
 		}
+		ic.queuePresence(envelope.Event.UserStatusChanged, time.Now())
 		return nil
 	case "BotPresenceChanged":
 		if envelope.Event.BotPresenceChanged == nil {
@@ -2870,24 +3048,12 @@ func (ic *InlineClient) refreshInlineUserProfile(ctx context.Context, userID int
 }
 
 func (ic *InlineClient) syncMessageUpsert(ctx context.Context, chatID, messageID int64) error {
-	limit := uint32(1)
-	after := messageID - 1
-	page, err := ic.Sidecar.History(ctx, sidecar.HistoryRequest{
-		ChatID:         chatID,
-		Limit:          &limit,
-		AfterMessageID: &after,
-	})
+	msg, err := ic.inlineMessage(ctx, chatID, messageID)
 	if err != nil {
 		return fmt.Errorf("fetch Inline message upsert: %w", err)
 	}
-	ic.cacheUsers(page.Users)
-	for _, msg := range page.Messages {
-		if msg.ChatID != chatID {
-			return fmt.Errorf("Inline history for chat %d returned a row from chat %d", chatID, msg.ChatID)
-		}
-		if msg.MessageID == messageID {
-			return eventHandlingResultError("message upsert", ic.queueInlineMessage(ctx, msg))
-		}
+	if msg != nil {
+		return eventHandlingResultError("message upsert", ic.queueInlineMessage(ctx, *msg))
 	}
 	// The message is no longer in history (deleted since the update). There is
 	// nothing to bridge, and failing would replay this event forever.
@@ -2994,16 +3160,32 @@ func (ic *InlineClient) queueSpaceDialogResync(ctx context.Context, spaceID int6
 	if err := ic.refreshWorkspaceNavigation(ctx); err != nil {
 		return err
 	}
-	ic.mu.RLock()
-	dialogs := make([]sidecar.DialogRecord, 0)
-	for _, dialog := range ic.dialogs {
-		if dialog.SpaceID != nil && *dialog.SpaceID == spaceID {
-			dialogs = append(dialogs, dialog)
-		}
+	dialogs, err := ic.fetchAllDialogsForReconciliation(ctx, 0)
+	if err != nil {
+		return err
 	}
-	ic.mu.RUnlock()
 	for _, dialog := range dialogs {
-		if !ic.shouldProjectDialog(dialog) {
+		if dialog.SpaceID == nil || *dialog.SpaceID != spaceID {
+			continue
+		}
+		if !ic.shouldProjectDialog(ctx, dialog) {
+			// A chat that isn't bridged now may still have a room from before.
+			// Update only its delete levels, so demoted admins lose theirs.
+			portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(dialog.ChatID))
+			if err != nil {
+				return err
+			}
+			if portal == nil || portal.MXID == "" {
+				continue
+			}
+			members := &bridgev2.ChatMemberList{}
+			ic.applyWorkspaceDeleteRule(ctx, spaceID, dialog.ChatID, members)
+			if members.PowerLevels == nil {
+				continue
+			}
+			portal.ProcessChatInfoChange(ctx, bridgev2.EventSender{}, ic.UserLogin, &bridgev2.ChatInfoChange{
+				MemberChanges: members,
+			}, time.Time{})
 			continue
 		}
 		ic.markDialogDetailsStale(dialog.ChatID)
@@ -3014,12 +3196,58 @@ func (ic *InlineClient) queueSpaceDialogResync(ctx context.Context, spaceID int6
 	return nil
 }
 
-func (ic *InlineClient) queueChatDelete(chatID int64) bridgev2.EventHandlingResult {
+// A membership removal is followed by ChatDeleted. Save the distinction before
+// acknowledging the removal so replay after a crash cannot erase shared replies.
+func (ic *InlineClient) recordChatRemoval(ctx context.Context, evt *sidecar.ChatIDEvent, removed bool) error {
+	if evt == nil || evt.ChatID <= 0 {
+		return errors.New("malformed Inline chat membership event")
+	}
+	ic.metadataSaveMu.Lock()
+	defer ic.metadataSaveMu.Unlock()
+	meta, ok := ic.UserLogin.Metadata.(*UserLoginMetadata)
+	if !ok || meta == nil {
+		return errors.New("Inline user login metadata is unavailable")
+	}
+	if meta.RemovedChats[evt.ChatID] == removed {
+		return nil
+	}
+	previous := meta.RemovedChats
+	next := make(map[int64]bool, len(previous)+1)
+	for k, v := range previous {
+		next[k] = v
+	}
+	if removed {
+		next[evt.ChatID] = true
+	} else {
+		delete(next, evt.ChatID)
+	}
+	ic.mu.Lock()
+	meta.RemovedChats = next
+	ic.mu.Unlock()
+	if err := ic.UserLogin.Save(ctx); err != nil {
+		ic.mu.Lock()
+		meta.RemovedChats = previous
+		ic.mu.Unlock()
+		return fmt.Errorf("save Inline chat membership: %w", err)
+	}
+	return nil
+}
+
+func (ic *InlineClient) removedFromChat(chatID int64) bool {
+	ic.mu.RLock()
+	defer ic.mu.RUnlock()
+	meta, ok := ic.UserLogin.Metadata.(*UserLoginMetadata)
+	return ok && meta != nil && meta.RemovedChats[chatID]
+}
+
+func (ic *InlineClient) queueChatDelete(chatID int64, fromEvent bool) bridgev2.EventHandlingResult {
 	ctx := ic.UserLogin.Bridge.BackgroundCtx
-	if place, threaded, err := ic.savedThreadPlace(ctx, chatID); err != nil {
-		return bridgev2.EventHandlingResultFailed.WithError(err)
-	} else if threaded {
-		if err := ic.removeBridgedMessages(ctx, place.key, chatID, nil); err != nil {
+	// A snapshot tombstone alone cannot distinguish deletion from lost access.
+	if fromEvent && !ic.removedFromChat(chatID) {
+		if err := ic.removeBridgedMessages(ctx, chatID, nil, ic.portalKeyForChat(chatID).ID); err != nil {
+			return bridgev2.EventHandlingResultFailed.WithError(err)
+		}
+		if err := ic.resetThreadCheckpoint(ctx, chatID); err != nil {
 			return bridgev2.EventHandlingResultFailed.WithError(err)
 		}
 	}
@@ -3030,6 +3258,7 @@ func (ic *InlineClient) queueChatDelete(chatID int64) bridgev2.EventHandlingResu
 		if threadID == chatID {
 			// The next Matrix reply there starts a new thread.
 			delete(ic.replyThreads, root)
+			delete(ic.behindThreads, threadID)
 		}
 	}
 	ic.mu.Unlock()
@@ -3109,6 +3338,7 @@ func sameDialogRecord(left, right sidecar.DialogRecord) bool {
 	return sameDialogStructure(left, right) && left.ChatID == right.ChatID &&
 		int64PtrEqual(left.PeerUserID, right.PeerUserID) &&
 		stringPtrEqual(left.Title, right.Title) &&
+		stringPtrEqual(left.Emoji, right.Emoji) &&
 		int64PtrEqual(left.LastMessageID, right.LastMessageID) &&
 		int64PtrEqual(left.SyncedThroughMessageID, right.SyncedThroughMessageID) &&
 		boolPtrEqual(left.ChatListHidden, right.ChatListHidden) &&
@@ -3192,8 +3422,21 @@ func (ic *InlineClient) chatInfoForChat(ctx context.Context, chatID int64, name 
 	}
 	info := ic.chatInfoForDialog(ctx, dialog, name)
 	info.Members = ic.chatMemberListFromParticipants(ctx, page)
-	if dialog.SpaceID != nil && info.Members != nil {
-		ic.applyWorkspaceDeleteRule(ctx, *dialog.SpaceID, info.Members)
+	if dialog.SpaceID != nil {
+		// Without participants, workspace roles can still show that an admin was
+		// demoted. The empty list carries only power levels, not membership.
+		if info.Members == nil {
+			hasRoom, err := ic.hasMatrixRoom(ctx, chatID)
+			if err != nil {
+				return nil, err
+			}
+			if !hasRoom {
+				// Keep Members nil so bridgev2 invites the login at room creation.
+				return info, nil
+			}
+			info.Members = &bridgev2.ChatMemberList{}
+		}
+		ic.applyWorkspaceDeleteRule(ctx, *dialog.SpaceID, chatID, info.Members)
 	}
 	return info, nil
 }
@@ -3439,7 +3682,7 @@ func (ic *InlineClient) queueInlineMessage(ctx context.Context, msg sidecar.Mess
 		// connects; on its own that would drop one old reply into every thread.
 		if replies, err := ic.bridgedReplies(ctx, place, msg.ChatID); err != nil {
 			return bridgev2.EventHandlingResultFailed.WithError(err)
-		} else if len(replies) == 0 {
+		} else if len(replies) == 0 || ic.threadBehind(msg.ChatID) {
 			return bridgev2.EventHandlingResultIgnored
 		}
 	}
@@ -3522,42 +3765,39 @@ func (ic *InlineClient) queueChatHistoryClear(ctx context.Context, evt *sidecar.
 	if evt == nil {
 		return nil
 	}
-	if place, threaded, err := ic.savedThreadPlace(ctx, evt.ChatID); err != nil {
-		return err
-	} else if threaded {
-		if err := ic.removeBridgedMessages(ctx, place.key, evt.ChatID, evt.BeforeDate); err != nil {
-			return err
-		}
-	}
-	return ic.removeBridgedMessages(ctx, ic.portalKeyForChat(evt.ChatID), evt.ChatID, evt.BeforeDate)
+	return ic.removeBridgedMessages(ctx, evt.ChatID, evt.BeforeDate, "")
 }
 
-// removeBridgedMessages deletes a chat's messages from one room, up to a date if
-// there is one. Messages of other chats in the same room stay.
-func (ic *InlineClient) removeBridgedMessages(ctx context.Context, room networkid.PortalKey, clearedChatID int64, beforeDate *int64) error {
-	// The database compares nanoseconds in an int64, which ends in 2262. A later
-	// date wraps to a negative number and matches nothing.
-	end := time.Unix(0, math.MaxInt64)
-	if beforeDate != nil {
-		end = time.Unix(*beforeDate, 0).Add(-time.Nanosecond)
+// The source chat is part of the message ID even when its replies span rooms.
+const chatMessageFilter = `FROM message WHERE bridge_id=$1 AND room_receiver=$2 AND id LIKE $3 AND id >= $4 AND id <= $5`
+
+func (ic *InlineClient) chatMessageArgs(chatID int64) []any {
+	prefix := strconv.FormatInt(chatID, 10) + "/"
+	return []any{ic.UserLogin.Bridge.ID, ic.UserLogin.ID, prefix + "%", prefix + "0", prefix + "999999999999999999999"}
+}
+
+// Other chats in the same rooms stay. A room being deleted needs no redactions.
+func (ic *InlineClient) removeBridgedMessages(ctx context.Context, chatID int64, beforeDate *int64, deletingRoom networkid.PortalID) error {
+	if !ic.bridgeReady() {
+		return nil
 	}
-	messages, err := ic.UserLogin.Bridge.DB.Message.GetMessagesBetweenTimeQuery(ctx, room, time.Unix(0, 0).Add(-time.Nanosecond), end)
+	// Database timestamps are int64 nanoseconds, which wrap after 2262.
+	end := int64(math.MaxInt64)
+	if beforeDate != nil {
+		end = time.Unix(*beforeDate, 0).UnixNano() - 1
+	}
+	rows, err := ic.UserLogin.Bridge.DB.Query(ctx,
+		`SELECT id `+chatMessageFilter+` AND timestamp <= $6 AND room_id <> $7 GROUP BY id ORDER BY MIN(timestamp), id`,
+		append(ic.chatMessageArgs(chatID), end, deletingRoom)...)
+	ids, err := dbutil.NewRowIterWithError(rows, dbutil.ScanSingleColumn[networkid.MessageID], err).AsList()
 	if err != nil {
 		return fmt.Errorf("query cleared Inline history from bridge database: %w", err)
 	}
-	seen := make(map[networkid.MessageID]struct{}, len(messages))
-	for _, message := range messages {
-		if message == nil {
+	for _, id := range ids {
+		_, messageID, err := parseMessageID(id)
+		if err != nil {
 			continue
 		}
-		chatID, messageID, err := parseMessageID(message.ID)
-		if err != nil || chatID != clearedChatID {
-			continue
-		}
-		if _, duplicate := seen[message.ID]; duplicate {
-			continue
-		}
-		seen[message.ID] = struct{}{}
 		if err := eventHandlingResultError("cleared message delete", ic.queueInlineMessageDelete(ctx, chatID, messageID)); err != nil {
 			return err
 		}
@@ -3711,7 +3951,7 @@ func matrixSentTextDigest(text string) string {
 }
 
 func convertInlineMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data sidecar.MessageRecord) (*bridgev2.ConvertedMessage, error) {
-	converted, err := convertedContentFromInline(ctx, portal, intent, data.Content)
+	converted, err := convertedContentFromInline(ctx, portal, intent, data)
 	if err != nil {
 		return nil, err
 	}
@@ -3721,7 +3961,7 @@ func convertInlineMessage(ctx context.Context, portal *bridgev2.Portal, intent b
 	applyInlineMediaPresentation(converted, data, true)
 	applyInlineRecordEntities(ctx, portal, converted, data)
 	applyInlineForwardNotice(ctx, portal, converted, data.Metadata.Forward)
-	appendInlineActionsNotice(converted, data.Metadata.Actions)
+	appendInlineActionsNotice(converted, portal, data.ChatID, data.MessageID, data.Metadata.Revision, data.Metadata.Actions)
 	applyInlineLinkPreviews(ctx, portal, intent, converted, data.Metadata.Attachments)
 	fitInlineTextForMatrix(converted)
 	setInlineMessageFingerprint(converted, data)
@@ -3741,7 +3981,7 @@ func convertInlineMessageEdit(ctx context.Context, portal *bridgev2.Portal, inte
 	converted := reuseInlineMedia(existing[0], data)
 	if converted == nil {
 		var err error
-		converted, err = convertedContentFromInline(ctx, portal, intent, data.Content)
+		converted, err = convertedContentFromInline(ctx, portal, intent, data)
 		if err != nil {
 			return nil, err
 		}
@@ -3752,7 +3992,7 @@ func convertInlineMessageEdit(ctx context.Context, portal *bridgev2.Portal, inte
 	}
 	applyInlineRecordEntities(ctx, portal, converted, data)
 	applyInlineForwardNotice(ctx, portal, converted, data.Metadata.Forward)
-	appendInlineActionsNotice(converted, data.Metadata.Actions)
+	appendInlineActionsNotice(converted, portal, data.ChatID, data.MessageID, data.Metadata.Revision, data.Metadata.Actions)
 	applyInlineLinkPreviews(ctx, portal, intent, converted, data.Metadata.Attachments)
 	fitInlineTextForMatrix(converted)
 	setInlineMessageFingerprint(converted, data)
@@ -3800,7 +4040,8 @@ func legacyInlineMessageFingerprint(data sidecar.MessageRecord) string {
 	return fmt.Sprintf("%x", digest[:])
 }
 
-func convertedContentFromInline(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, content sidecar.MessageContent) (*bridgev2.ConvertedMessage, error) {
+func convertedContentFromInline(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, record sidecar.MessageRecord) (*bridgev2.ConvertedMessage, error) {
+	content := record.Content
 	msgType := event.MsgText
 	body := content.Text
 
@@ -3810,7 +4051,7 @@ func convertedContentFromInline(ctx context.Context, portal *bridgev2.Portal, in
 			body = " "
 		}
 	case "media":
-		return convertedInlineMedia(ctx, portal, intent, content)
+		return convertedInlineMedia(ctx, portal, intent, record)
 	default:
 		msgType = event.MsgNotice
 		body = unsupportedInlineContentNotice(content)
@@ -3827,7 +4068,8 @@ func convertedContentFromInline(ctx context.Context, portal *bridgev2.Portal, in
 	}, nil
 }
 
-func convertedInlineMedia(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, content sidecar.MessageContent) (*bridgev2.ConvertedMessage, error) {
+func convertedInlineMedia(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, record sidecar.MessageRecord) (*bridgev2.ConvertedMessage, error) {
+	content := record.Content
 	if content.SizeBytes != nil && *content.SizeBytes > maxInlineMediaDownload {
 		return convertedInlineMediaUnavailable(content), nil
 	}
@@ -3835,24 +4077,33 @@ func convertedInlineMedia(ctx context.Context, portal *bridgev2.Portal, intent b
 		return convertedInlineMediaUnavailable(content), nil
 	}
 
-	data, err := downloadInlineMedia(ctx, content.URL)
-	if err != nil {
-		if isPermanentMediaFailure(err) {
-			return convertedInlineMediaUnavailable(content), nil
-		}
-		return nil, fmt.Errorf("failed to download Inline media: %w", err)
-	}
-
 	fileName := inlineMediaFileName(content)
 	mimeType := inlineMediaMimeType(content)
-	mxc, file, err := intent.UploadMedia(ctx, portal.MXID, data, fileName, mimeType)
-	if err != nil {
-		return nil, fmt.Errorf("failed to upload Inline media to Matrix: %w", err)
-	}
+	info := &event.FileInfo{MimeType: mimeType}
+	var mxc id.ContentURIString
+	var file *event.EncryptedFileInfo
+	var err error
+	if mediaID := directMediaID(ctx, portal, record); mediaID != nil {
+		mxc, file, err = portal.Bridge.GenerateContentURI(ctx, portal.MXID, mediaID)
+		if err != nil {
+			return nil, err
+		}
+		info.Size = uint64PtrToInt(content.SizeBytes)
+	} else {
+		data, err := downloadInlineMedia(ctx, content.URL)
+		if err != nil {
+			if isPermanentMediaFailure(err) {
+				return convertedInlineMediaUnavailable(content), nil
+			}
+			return nil, fmt.Errorf("failed to download Inline media: %w", err)
+		}
 
-	info := &event.FileInfo{
-		MimeType: mimeType,
-		Size:     len(data),
+		mxc, file, err = intent.UploadMedia(ctx, portal.MXID, data, fileName, mimeType)
+		if err != nil {
+			return nil, fmt.Errorf("failed to upload Inline media to Matrix: %w", err)
+		}
+
+		info.Size = len(data)
 	}
 	if width := uint32PtrToInt(content.Width); width > 0 {
 		info.Width = width
@@ -3889,21 +4140,34 @@ func downloadInlineAvatar(ctx context.Context, rawURL string) ([]byte, error) {
 }
 
 func downloadInlineURL(ctx context.Context, rawURL string, maxBytes int64, label string) ([]byte, error) {
+	var data []byte
+	err := readInlineURL(ctx, rawURL, maxBytes, label, func(r io.Reader) (int64, error) {
+		var err error
+		data, err = io.ReadAll(r)
+		return int64(len(data)), err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func readInlineURL(ctx context.Context, rawURL string, maxBytes int64, label string, read func(io.Reader) (int64, error)) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, permanentMediaFailure(fmt.Errorf("parse %s URL: %w", label, err))
+		return permanentMediaFailure(fmt.Errorf("parse %s URL: %w", label, err))
 	}
 	if parsed.Scheme != "https" && parsed.Scheme != "http" {
-		return nil, permanentMediaFailure(fmt.Errorf("unsupported %s URL scheme", label))
+		return permanentMediaFailure(fmt.Errorf("unsupported %s URL scheme", label))
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("build %s request: %w", label, err)
+		return fmt.Errorf("build %s request: %w", label, err)
 	}
 	resp, err := inlineMediaHTTPClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("download %s: %w", label, err)
+		return fmt.Errorf("download %s: %w", label, err)
 	}
 	defer resp.Body.Close()
 
@@ -3913,22 +4177,22 @@ func downloadInlineURL(ctx context.Context, rawURL string, maxBytes int64, label
 			resp.StatusCode != http.StatusRequestTimeout &&
 			resp.StatusCode != http.StatusTooEarly &&
 			resp.StatusCode != http.StatusTooManyRequests {
-			return nil, permanentMediaFailure(err)
+			return permanentMediaFailure(err)
 		}
-		return nil, err
+		return err
 	}
 
 	if resp.ContentLength > maxBytes {
-		return nil, permanentMediaFailure(fmt.Errorf("%s Content-Length exceeds %d byte bridge download limit", label, maxBytes))
+		return permanentMediaFailure(fmt.Errorf("%s Content-Length exceeds %d byte bridge download limit", label, maxBytes))
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	n, err := read(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read %s response: %w", label, err)
+		return fmt.Errorf("read %s response: %w", label, err)
 	}
-	if int64(len(data)) > maxBytes {
-		return nil, permanentMediaFailure(fmt.Errorf("%s exceeds %d byte bridge download limit", label, maxBytes))
+	if n > maxBytes {
+		return permanentMediaFailure(fmt.Errorf("%s exceeds %d byte bridge download limit", label, maxBytes))
 	}
-	return data, nil
+	return nil
 }
 
 func convertedInlineMediaUnavailable(content sidecar.MessageContent) *bridgev2.ConvertedMessage {
@@ -4345,6 +4609,9 @@ func (ic *InlineClient) setLoggedIn(loggedIn bool) {
 	ic.mu.Lock()
 	defer ic.mu.Unlock()
 	ic.loggedIn = loggedIn
+	if !loggedIn {
+		ic.pendingClear = nil
+	}
 }
 
 func (ic *InlineClient) markBadCredentials(code status.BridgeStateErrorCode, message string) {

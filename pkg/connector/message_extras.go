@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -108,43 +109,70 @@ func vCardCaption(data []byte) string {
 	return caption
 }
 
-// appendInlineActionsNotice lists a bot message's buttons, which Matrix can't
-// show or press, so the message doesn't read as a dead end. Buttons that open
-// a web page become links.
-func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, actions []sidecar.MessageActionRecord) {
+// appendInlineActionsNotice lists a bot message's buttons and explains how
+// to press callbacks. Buttons that open a web page become links.
+func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, portal *bridgev2.Portal, chatID, messageID int64, revision *int64, actions []sidecar.MessageActionRecord) {
 	if converted == nil || len(converted.Parts) == 0 || converted.Parts[0].Content == nil {
 		return
 	}
 	plain := make([]string, 0, len(actions))
 	rich := make([]string, 0, len(actions))
+	callback := slices.ContainsFunc(actions, func(a sidecar.MessageActionRecord) bool {
+		return a.Kind == "callback" && a.ActionID != "" && strings.TrimSpace(a.Label) != ""
+	})
+	linkPrefix := ""
+	if callback {
+		linkPrefix = "Link: "
+	}
 	pressable, linked := false, false
 	for _, action := range actions {
-		label := strings.TrimSpace(action.Label)
+		label := strings.Join(strings.Fields(action.Label), " ")
 		if label == "" {
 			continue
 		}
 		href := ""
-		if action.URL != nil {
+		if action.Kind == "callback" && action.ActionID != "" {
+			label = fmt.Sprintf("[%s] %s", buttonCode(chatID, messageID, revision, action), label)
+		} else if action.URL != nil {
 			if href = safeEntityURL(*action.URL); !strings.HasPrefix(href, "http") {
 				href = ""
 			}
 		}
 		if href == "" {
+			if callback && (action.Kind != "callback" || action.ActionID == "") {
+				label = "Only in Inline: " + label
+			}
 			pressable = true
 			plain = append(plain, label)
 			rich = append(rich, html.EscapeString(label))
 			continue
 		}
 		linked = true
-		plain = append(plain, label+" ("+href+")")
-		rich = append(rich, `<a href="`+html.EscapeString(href)+`">`+html.EscapeString(label)+`</a>`)
+		plain = append(plain, linkPrefix+label+" ("+href+")")
+		rich = append(rich, linkPrefix+`<a href="`+html.EscapeString(href)+`">`+html.EscapeString(label)+`</a>`)
 	}
 	content := converted.Parts[0].Content
-	if len(plain) == 0 || (content.MsgType != event.MsgText && content.MsgType != event.MsgNotice) {
+	if len(plain) == 0 {
 		return
 	}
+	switch content.MsgType {
+	case event.MsgText, event.MsgNotice, event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile:
+	default:
+		return
+	}
+	if (content.URL != "" || content.File != nil) && content.Body == content.FileName {
+		content.Body, content.Format, content.FormattedBody = "", "", ""
+	}
 	prefix, suffix := "Links: ", ""
-	if pressable {
+	sep := ", "
+	if callback {
+		cmd := defaultCommandPrefix
+		if portal != nil && portal.Bridge != nil && portal.Bridge.Config != nil && portal.Bridge.Config.CommandPrefix != "" {
+			cmd = portal.Bridge.Config.CommandPrefix
+		}
+		prefix = "Buttons (reply with " + cmd + " inline-press <code>):\n"
+		sep = "\n"
+	} else if pressable {
 		prefix, suffix = "Buttons: ", ". Open Inline to use them."
 	}
 	if content.Format != event.FormatHTML && linked {
@@ -152,7 +180,14 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, actions []s
 		content.FormattedBody = strings.ReplaceAll(html.EscapeString(content.Body), "\n", "<br>")
 	}
 	if content.Format == event.FormatHTML {
-		content.FormattedBody += "<br><br><em>" + prefix + strings.Join(rich, ", ") + html.EscapeString(suffix) + "</em>"
+		notice := html.EscapeString(prefix) + strings.Join(rich, sep) + html.EscapeString(suffix)
+		if content.FormattedBody != "" {
+			content.FormattedBody += "<br><br>"
+		}
+		content.FormattedBody += "<em>" + strings.ReplaceAll(notice, "\n", "<br>") + "</em>"
 	}
-	content.Body += "\n\n" + prefix + strings.Join(plain, ", ") + suffix
+	if content.Body != "" {
+		content.Body += "\n\n"
+	}
+	content.Body += prefix + strings.Join(plain, sep) + suffix
 }

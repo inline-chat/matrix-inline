@@ -336,6 +336,24 @@ func TestClientParticipantsAndChatCreation(t *testing.T) {
 				ParentChatID:    int64Ptr(7),
 				ParentMessageID: int64Ptr(11),
 			})
+		case "/rpc/chats/summaries":
+			var request ChatSummariesRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.AfterChatID != 7 || r.Method != http.MethodPost {
+				t.Errorf("auto-delete request: %s %+v, %v", r.Method, request, err)
+			}
+			writeRPCResult(t, w, "chat_summaries", map[string]any{"chats": []map[string]int{{"chat_id": 8, "period": 604800}}, "next_after_chat_id": 8})
+		case "/rpc/pin":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["chat_id"] != float64(7) || body["message_id"] != float64(11) || body["unpin"] != true {
+				t.Errorf("pin request = %+v, error = %v", body, err)
+			}
+			writeRPCResult(t, w, "empty", struct{}{})
+		case "/rpc/chat/pins":
+			var request ChatStateRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.ChatID != 7 {
+				t.Errorf("pins request = %+v, error = %v", request, err)
+			}
+			writeRPCResult(t, w, "chat_pins", []int64{12, 11})
 		case "/rpc/chat/reply-thread-anchor":
 			var request ReplyThreadAnchorRequest
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -407,6 +425,18 @@ func TestClientParticipantsAndChatCreation(t *testing.T) {
 	}
 	if reply.ChatID != 101 || reply.ParentMessageID == nil || *reply.ParentMessageID != 11 {
 		t.Fatalf("reply thread = %#v, want chat 101 parent message 11", reply)
+	}
+
+	setting, err := client.ChatSummaries(context.Background(), ChatSummariesRequest{AfterChatID: 7})
+	if err != nil || setting.NextAfterChatID != 8 || len(setting.Chats) != 1 || setting.Chats[0] != (AutoDeletePeriod{ChatID: 8, Period: 604800}) {
+		t.Fatalf("ChatSummaries() = %+v, %v", setting, err)
+	}
+	if err := client.PinMessage(t.Context(), PinMessageRequest{ChatID: 7, MessageID: 11, Unpin: true}); err != nil {
+		t.Fatalf("PinMessage: %v", err)
+	}
+	pins, err := client.ChatPins(context.Background(), ChatStateRequest{ChatID: 7})
+	if err != nil || len(pins) != 2 || pins[0] != 12 || pins[1] != 11 {
+		t.Fatalf("ChatPins() = %v, %v", pins, err)
 	}
 
 	anchor, err := client.ReplyThreadAnchor(context.Background(), ReplyThreadAnchorRequest{ChatID: 101})

@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -183,7 +185,7 @@ func TestBackfillMessagesFromHistorySortsAndBuildsCursor(t *testing.T) {
 		},
 	}}
 
-	messages, cursor, err := (&InlineClient{}).backfillMessagesFromHistory(context.Background(), nil, records)
+	messages, cursor, err := (&InlineClient{}).backfillMessagesFromHistory(context.Background(), testPortal("7"), records)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +215,7 @@ func TestBackfillCursorUsesMinimumIDNotFirstChronologicalMessage(t *testing.T) {
 		{ChatID: 7, MessageID: 10, SenderID: 1, Timestamp: 200, Content: sidecar.MessageContent{Type: "text", Text: "lower id"}},
 	}
 
-	messages, cursor, err := (&InlineClient{}).backfillMessagesFromHistory(context.Background(), nil, records)
+	messages, cursor, err := (&InlineClient{}).backfillMessagesFromHistory(context.Background(), testPortal("7"), records)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,12 +268,11 @@ func TestFetchMessagesUsesSidecarHistory(t *testing.T) {
 	}))
 	defer server.Close()
 
-	ic := &InlineClient{
-		Sidecar: sidecar.NewClient(server.URL),
-		users:   make(map[int64]sidecar.UserRecord),
-	}
+	b := newThreadBridge(t)
+	ic := b.InlineClient
+	ic.Sidecar = sidecar.NewClient(server.URL)
 	resp, err := ic.FetchMessages(context.Background(), bridgev2.FetchMessagesParams{
-		Portal: testPortal("7"),
+		Portal: b.room,
 		Cursor: networkid.PaginationCursor("7/21"),
 		Count:  2,
 	})
@@ -621,6 +622,10 @@ func TestRateLimitRetryDelayUsesTypedHint(t *testing.T) {
 }
 
 func TestMatrixChatManagementCallsSidecar(t *testing.T) {
+	dialog := sidecar.DialogRecord{ChatID: 7, Emoji: stringPtr("🚀")}
+	inline := &fakeInline{t: t, dialogs: map[int64]sidecar.DialogRecord{7: dialog}}
+	var failLookup bool
+	var updated sidecar.UpdateChatInfoRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/rpc/marked-unread":
@@ -639,13 +644,16 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 			if request.ChatID != 7 || request.Mode == nil || *request.Mode != sidecar.DialogNotificationNone {
 				t.Fatalf("notification request = %#v, want chat 7 none", request)
 			}
-		case "/rpc/chat/info":
-			var request sidecar.UpdateChatInfoRequest
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				t.Fatalf("decode update chat request: %v", err)
+		case "/rpc/state/chat":
+			if failLookup {
+				http.Error(w, "unknown chat", http.StatusNotFound)
+				return
 			}
-			if request.ChatID != 7 || request.Title == nil || *request.Title != "Renamed" {
-				t.Fatalf("update chat request = %#v, want chat 7 Renamed", request)
+			inline.ServeHTTP(w, r)
+			return
+		case "/rpc/chat/info":
+			if err := json.NewDecoder(r.Body).Decode(&updated); err != nil {
+				t.Errorf("decode update chat request: %v", err)
 			}
 		case "/rpc/chat/participants/add":
 			var request sidecar.AddChatParticipantRequest
@@ -696,17 +704,52 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("HandleMute() error = %v", err)
 	}
-	changed, err := ic.HandleMatrixRoomName(context.Background(), &bridgev2.MatrixRoomName{
-		MatrixEventBase: bridgev2.MatrixEventBase[*event.RoomNameEventContent]{
-			Portal:  portal,
-			Content: &event.RoomNameEventContent{Name: " Renamed "},
-		},
-	})
-	if err != nil || !changed {
-		t.Fatalf("HandleMatrixRoomName() = %v, %v; want true, nil", changed, err)
-	}
-	if portal.Name != "Renamed" || !portal.NameSet {
-		t.Fatalf("portal name state = %q/%v, want Renamed/true", portal.Name, portal.NameSet)
+	for _, test := range []struct {
+		name, cachedEmoji, input, wantName, wantTitle, wantErr string
+		failLookup                                             bool
+	}{
+		{"uncached", "", "🚀 Renamed", "🚀 Renamed", "Renamed", "", false},
+		{"lookup failure", "", "🚀 Renamed", "", "", "fetch Inline chat 7 state", true},
+		{"whitespace with lookup failure", "", " \t ", "", "", "cannot be empty", true},
+		{"cached", "🚀", " 🚀 Renamed ", "🚀 Renamed", "Renamed", "", false},
+		{"no prefix", "🚀", " Renamed ", "Renamed", "Renamed", "", false},
+		{"no space", "🚀", "🚀Renamed", "🚀Renamed", "Renamed", "", false},
+		{"caret after emoji", "🚀", "🚀^Renamed", "🚀^Renamed", "^Renamed", "", false},
+		{"skin tone", "👍", "👍🏽 Renamed", "👍🏽 Renamed", "👍🏽 Renamed", "", false},
+		{"joined emoji", "👨", "👨‍💻 Renamed", "👨‍💻 Renamed", "👨‍💻 Renamed", "", false},
+		{"emoji only", "🚀", "🚀", "", "", "cannot be empty", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			failLookup = test.failLookup
+			client := &InlineClient{Sidecar: ic.Sidecar}
+			synced := dialog
+			if test.cachedEmoji != "" {
+				synced.Emoji = stringPtr(test.cachedEmoji)
+				client.rememberDialog(synced)
+			}
+			updated = sidecar.UpdateChatInfoRequest{}
+			room := testPortal("7")
+			changed, err := client.HandleMatrixRoomName(context.Background(), &bridgev2.MatrixRoomName{
+				MatrixEventBase: bridgev2.MatrixEventBase[*event.RoomNameEventContent]{
+					Portal:  room,
+					Content: &event.RoomNameEventContent{Name: test.input},
+				},
+			})
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) || changed || updated.Title != nil || room.NameSet {
+					t.Fatalf("rename = %v, %v, title %v; want %q without update", changed, err, updated.Title, test.wantErr)
+				}
+				return
+			}
+			if err != nil || !changed || room.Name != test.wantName || !room.NameSet {
+				t.Fatalf("rename = %v, %v, name %q/%v; want %q set", changed, err, room.Name, room.NameSet, test.wantName)
+			}
+			synced.Title = updated.Title
+			wantSync := optionalStringValue(synced.Emoji) + " " + test.wantTitle
+			if updated.ChatID != 7 || optionalStringValue(updated.Title) != test.wantTitle || client.names.chatName(synced) != wantSync {
+				t.Errorf("updated chat %d title %q, want chat 7 title %q syncing as %q", updated.ChatID, optionalStringValue(updated.Title), test.wantTitle, wantSync)
+			}
+		})
 	}
 
 	ghost := &bridgev2.Ghost{Ghost: &database.Ghost{ID: makeUserID("42")}}
@@ -730,7 +773,7 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 }
 
 func TestConvertInlineTextMessage(t *testing.T) {
-	converted, err := convertInlineMessage(context.Background(), nil, nil, sidecar.MessageRecord{
+	converted, err := convertInlineMessage(context.Background(), testPortal("7"), nil, sidecar.MessageRecord{
 		ChatID:    7,
 		MessageID: 11,
 		Content: sidecar.MessageContent{
@@ -752,7 +795,7 @@ func TestConvertInlineTextMessage(t *testing.T) {
 
 func TestConvertInlineReply(t *testing.T) {
 	replyTo := int64(10)
-	converted, err := convertInlineMessage(context.Background(), nil, nil, sidecar.MessageRecord{
+	converted, err := convertInlineMessage(context.Background(), testPortal("7"), nil, sidecar.MessageRecord{
 		ChatID:           7,
 		MessageID:        11,
 		ReplyToMessageID: &replyTo,
@@ -774,10 +817,10 @@ func TestConvertInlineReply(t *testing.T) {
 
 func TestConvertUnsupportedInlineContentToNotice(t *testing.T) {
 	fileName := "clip.mov"
-	converted, err := convertedContentFromInline(context.Background(), nil, nil, sidecar.MessageContent{
+	converted, err := convertedContentFromInline(context.Background(), nil, nil, sidecar.MessageRecord{Content: sidecar.MessageContent{
 		Type:     "video",
 		FileName: &fileName,
-	})
+	}})
 	if err != nil {
 		t.Fatalf("convertedContentFromInline() error = %v", err)
 	}
@@ -796,13 +839,13 @@ func TestConvertUnsupportedInlineContentToNotice(t *testing.T) {
 func TestConvertInlineMediaWithoutURLToNotice(t *testing.T) {
 	fileName := "clip.mov"
 	caption := "watch this"
-	converted, err := convertedContentFromInline(context.Background(), nil, nil, sidecar.MessageContent{
+	converted, err := convertedContentFromInline(context.Background(), nil, nil, sidecar.MessageRecord{Content: sidecar.MessageContent{
 		Type:     "media",
 		Kind:     "video",
 		FileID:   "44",
 		FileName: &fileName,
 		Caption:  &caption,
-	})
+	}})
 	if err != nil {
 		t.Fatalf("convertedContentFromInline() error = %v", err)
 	}
@@ -949,12 +992,20 @@ func TestHiddenDialogsAreExcludedByDefault(t *testing.T) {
 	hidden := true
 	dialog := sidecar.DialogRecord{ChatID: 7, ChatListHidden: &hidden}
 	client := &InlineClient{}
-	if client.shouldProjectDialog(dialog) {
+	if client.shouldProjectDialog(t.Context(), dialog) {
 		t.Fatal("default policy projected a hidden dialog")
 	}
 	client.hiddenDialogsOverride = hiddenDialogsInclude
-	if !client.shouldProjectDialog(dialog) {
+	if !client.shouldProjectDialog(t.Context(), dialog) {
 		t.Fatal("include override did not project a hidden dialog")
+	}
+}
+
+func TestDialogEmojiChangeTriggersResyncComparison(t *testing.T) {
+	left := sidecar.DialogRecord{ChatID: 7, Emoji: stringPtr("🚀")}
+	right := sidecar.DialogRecord{ChatID: 7, Emoji: stringPtr("🎯")}
+	if sameDialogRecord(left, right) {
+		t.Fatal("dialog emoji change was treated as unchanged")
 	}
 }
 
@@ -1207,6 +1258,7 @@ func TestSyncDeferredDialogWorkStopsOnRateLimitedHistory(t *testing.T) {
 
 	last := int64(20)
 	ic := &InlineClient{Sidecar: sidecar.NewClient(server.URL)}
+	ic.pins = map[int64][]int64{7: nil}
 	err := ic.syncDeferredDialogWork(context.Background(), []sidecar.DialogRecord{{
 		ChatID:        7,
 		LastMessageID: &last,
@@ -1295,9 +1347,18 @@ func TestDownloadInlineMediaRejectsUnsupportedScheme(t *testing.T) {
 }
 
 func TestDownloadInlineMediaClassifiesPermanentAndRetryableHTTPFailures(t *testing.T) {
-	status := http.StatusNotFound
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(status)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/missing":
+			w.WriteHeader(http.StatusNotFound)
+		case "/retry":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/known":
+			w.Header().Set("Content-Length", "5")
+		case "/chunked":
+			w.(http.Flusher).Flush()
+			_, _ = w.Write([]byte("photo"))
+		}
 	}))
 	defer server.Close()
 
@@ -1306,10 +1367,15 @@ func TestDownloadInlineMediaClassifiesPermanentAndRetryableHTTPFailures(t *testi
 		t.Fatalf("404 error = %v, want permanent classification", err)
 	}
 
-	status = http.StatusServiceUnavailable
 	_, err = downloadInlineMedia(context.Background(), server.URL+"/retry")
 	if err == nil || isPermanentMediaFailure(err) {
 		t.Fatalf("503 error = %v, want retryable classification", err)
+	}
+
+	for _, path := range []string{"/chunked", "/known"} {
+		if _, err := downloadInlineURL(t.Context(), server.URL+path, 4, "media"); !isPermanentMediaFailure(err) {
+			t.Errorf("%s: %v", path, err)
+		}
 	}
 }
 
@@ -1353,6 +1419,28 @@ func TestMatrixSendResponseRejectsTerminalOrUnknownTransactionState(t *testing.T
 	}
 }
 
+func TestDeleteChatForEveryoneRefused(t *testing.T) {
+	// Inline sends this refusal whether the child is hidden, visible, or has children of its own.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"protocol_version":%d,"id":"test-1","outcome":{"status":"error","data":{
+			"category":"InvalidInput","message":"Bad request","reason":"ChildThreads","retry_after_seconds":null
+		}}}`, sidecar.ProtocolVersion)
+	}))
+	defer server.Close()
+	ic := &InlineClient{Sidecar: sidecar.NewClient(server.URL)}
+	err := ic.HandleMatrixDeleteChat(context.Background(), &bridgev2.MatrixDeleteChat{
+		Portal: testPortal("7"), Content: &event.BeeperChatDeleteEventContent{DeleteForEveryone: true},
+	})
+	var status bridgev2.MessageStatus
+	if !errors.As(err, &status) || status.Status != event.MessageStatusFail || !strings.Contains(status.Message, "child threads") {
+		t.Fatalf("unexpected delete status: %+v", err)
+	}
+	if !strings.Contains(err.Error(), status.Message) {
+		t.Errorf("delete-chat command error %q should contain %q", err, status.Message)
+	}
+}
+
 func TestInlineMutationErrorsAreClassifiedWithFixedMessages(t *testing.T) {
 	retryAfter := uint64(7)
 	for name, tc := range map[string]struct {
@@ -1365,12 +1453,19 @@ func TestInlineMutationErrorsAreClassifiedWithFixedMessages(t *testing.T) {
 	}{
 		"permission":     {actionSend, &sidecar.Error{Category: "PermissionDenied", Message: "raw"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You don't have permission to do that in this Inline chat."},
 		"admin delete":   {actionDelete, &sidecar.Error{Category: "PermissionDenied", Message: "SpaceAdminRequired"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "You can't delete this message in Inline. In workspaces, only admins can delete other people's messages."},
+		"child threads":  {actionChat, &sidecar.Error{Category: "InvalidInput", Reason: "ChildThreads", Message: "raw"}, event.MessageStatusFail, event.MessageStatusUnsupported, true, "This chat still has child threads. Nothing was deleted. Review them in Inline before deleting this chat."},
 		"invalid":        {actionReact, &sidecar.Error{Category: "InvalidInput", Message: "raw"}, event.MessageStatusFail, event.MessageStatusUnsupported, true, "Inline doesn't accept this reaction."},
 		"gone":           {actionEdit, &sidecar.Error{Category: "NotFound", Message: "raw"}, event.MessageStatusFail, event.MessageStatusGenericError, true, "That message no longer exists in Inline."},
 		"session":        {actionSend, &sidecar.Error{Category: "AuthExpired", Message: "raw"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "Your Inline session expired. Log in to the bridge again."},
 		"rate limited":   {actionSend, &sidecar.Error{Category: "RateLimited", Message: "raw", RetryAfterSeconds: &retryAfter}, event.MessageStatusRetriable, event.MessageStatusNetworkError, true, "Inline is limiting requests. Try again in 7 seconds."},
 		"timeout":        {actionSend, &sidecar.Error{Category: "Timeout", Message: "raw"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Couldn't reach Inline. Try again."},
 		"transport":      {actionDelete, errors.New("connection reset"), event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Couldn't reach Inline. Try again."},
+		"invalid ack":    {actionAck, &sidecar.Error{Category: "InvalidInput"}, event.MessageStatusFail, event.MessageStatusUnsupported, true, "Inline can't ack this message, or it isn't available to you."},
+		"old server ack": {actionAck, &sidecar.Error{Category: "Unsupported"}, event.MessageStatusFail, event.MessageStatusUnsupported, true, "Inline can't ack this message, or it isn't available to you."},
+		"unknown ack":    {actionAck, &sidecar.Error{Category: "CommitOutcomeUnknown"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Inline didn't confirm this. Run the command without set or clear to check."},
+		"invalid pin":    {actionPin, &sidecar.Error{Category: "InvalidInput", Message: "raw"}, event.MessageStatusFail, event.MessageStatusUnsupported, true, "Inline can't pin or unpin this message."},
+		"pin gone":       {actionPin, &sidecar.Error{Category: "NotFound", Message: "raw"}, event.MessageStatusFail, event.MessageStatusGenericError, true, "This message or chat is no longer available to you in Inline."},
+		"pin uncertain":  {actionPin, &sidecar.Error{Category: "CommitOutcomeUnknown", Message: "raw"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Inline didn't confirm the change. Check the message's pin in Inline before trying again."},
 		"maybe received": {actionSend, &sidecar.Error{Category: "CommitOutcomeUnknown", Message: "raw"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, unconfirmedSendMessage},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1503,4 +1598,127 @@ func mustConnectorJSON(t *testing.T, value any) json.RawMessage {
 
 func stringPtr(value string) *string {
 	return &value
+}
+
+func (b *threadBridge) wantBackfill(want ...sidecar.MessageRecord) {
+	b.t.Helper()
+	sent := b.matrix.out.take()
+	if len(sent) != len(want) {
+		b.t.Fatalf("posted %d events, want %d", len(sent), len(want))
+	}
+	ctx := b.t.Context()
+	for i, msg := range want {
+		mustNoError(b.t)(b.verifyMessageDelivery(ctx, msg.ChatID, msg.MessageID))
+		row, err := b.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, "42", makeMessageID(msg.ChatID, msg.MessageID))
+		mustNoError(b.t)(err)
+		if sent[i].message.Body != msg.Content.Text || row.MXID != sent[i].id || row.Timestamp.Unix() != msg.Timestamp {
+			b.t.Fatalf("posted %s as %s, want %s mapped to %s at %d, got %v", sent[i].message.Body, sent[i].id, msg.Content.Text, row.MXID, msg.Timestamp, row.Timestamp)
+		}
+		if msg.ChatID == 70 && sent[i].message.RelatesTo.GetThreadParent() != sent[0].id {
+			b.t.Fatalf("%s was not posted under %s", msg.Content.Text, sent[0].id)
+		}
+	}
+}
+
+func TestBackfillOlderByID(t *testing.T) {
+	b := newThreadBridge(t)
+	b.setLoggedIn(true)
+	page := []sidecar.MessageRecord{textMessage(7, 8, 95), textMessage(7, 9, 90), textMessage(7, 10, 200)}
+	b.inline.messages[7] = page
+	b.UserLogin.Bridge.Config.Backfill.Queue.BatchSize = 2
+	task := &database.BackfillTask{PortalKey: b.room.PortalKey, UserLoginID: "42"}
+	_, err := b.room.Internal().DoBackwardsBackfill(t.Context(), b.UserLogin, task, nil)
+	mustNoError(t)(err)
+	b.wantBackfill(page[1:]...)
+	if task.Cursor != "7/9" || task.IsDone {
+		t.Fatalf("expected more history before 7/9, got %+v", task)
+	}
+	_, err = b.room.Internal().DoBackwardsBackfill(t.Context(), b.UserLogin, task, nil)
+	mustNoError(t)(err)
+	b.wantBackfill(page[0])
+}
+
+func TestBackfillNewerByID(t *testing.T) {
+	b := newThreadBridge(t)
+	b.setLoggedIn(true)
+	b.UserLogin.Bridge.Config.Backfill.MaxCatchupMessages = 2
+	page := []sidecar.MessageRecord{textMessage(7, 21, 50), textMessage(7, 22, 150)}
+	b.inline.messages[7] = page
+	anchor, err := b.UserLogin.Bridge.DB.Message.GetFirstPartByID(t.Context(), "42", "7/11")
+	mustNoError(t)(err)
+	b.room.Internal().DoForwardBackfill(t.Context(), b.UserLogin, anchor, nil)
+	b.wantBackfill(page...)
+}
+
+func TestBackfillReplyBeforeOriginal(t *testing.T) {
+	b := newThreadBridge(t)
+	b.matrix.caps.BatchSending = true
+	b.setLoggedIn(true)
+	cfg := &b.UserLogin.Bridge.Config.Backfill
+	cfg.Queue.BatchSize = 1
+	cfg.Threads.MaxInitialMessages = 50
+	b.inline.anchors[70] = sidecar.ReplyThreadAnchor{ChatID: 70, ParentChatID: 7, ParentMessageID: 10}
+	original := textMessage(7, 10, 90)
+	original.Metadata.ReplyThread = &sidecar.MessageReplyThreadRecord{ChatID: 70, ReplyCount: 1}
+	older := textMessage(7, 8, 80)
+	b.inline.messages[7] = []sidecar.MessageRecord{older, original}
+	reply := b.reply(1, 85)
+	backfill := func() {
+		t.Helper()
+		task := &database.BackfillTask{PortalKey: b.room.PortalKey, UserLoginID: "42"}
+		_, err := b.room.Internal().DoBackwardsBackfill(t.Context(), b.UserLogin, task, nil)
+		mustNoError(t)(err)
+	}
+	backfill()
+	b.wantBackfill(original, reply)
+	b.stored(original)
+	b.wantBackfill()
+	backfill()
+	b.wantBackfill(older)
+}
+
+func TestBackfillDuplicatesAcrossRestart(t *testing.T) {
+	ctx := t.Context()
+	must := mustNoError(t)
+	path := filepath.Join(t.TempDir(), "bridge.db")
+	page := []sidecar.MessageRecord{textMessage(7, 9, 90), textMessage(7, 10, 95)}
+	b := openThreadBridge(t, openTestBridgeDatabase(t, path), true)
+	b.setLoggedIn(true)
+	for _, msg := range page {
+		b.stored(msg)
+	}
+	b.wantBackfill(page...)
+	must(b.UserLogin.Bridge.DB.RawDB.Close())
+
+	b = openThreadBridge(t, openTestBridgeDatabase(t, path), false)
+	b.setLoggedIn(true)
+	b.inline.messages[7] = page
+	b.UserLogin.Bridge.Config.Backfill.Queue.BatchSize = 2
+	// Replay the page after restart. Only 7/9 matches the anchor ID.
+	task := &database.BackfillTask{PortalKey: b.room.PortalKey, UserLoginID: "42", Cursor: "7/11"}
+	_, err := b.room.Internal().DoBackwardsBackfill(ctx, b.UserLogin, task, nil)
+	must(err)
+	if task.Cursor != "7/9" {
+		t.Fatalf("duplicate page cursor = %q, want 7/9", task.Cursor)
+	}
+	b.wantBackfill()
+}
+
+func TestBackfillMappedMediaOverlap(t *testing.T) {
+	b := newThreadBridge(t)
+	b.setLoggedIn(true)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	unseen := textMessage(7, 10, 90)
+	photo := textMessage(7, 11, 100) // Already mapped to $root by newThreadBridge.
+	photo.Content = sidecar.MessageContent{Type: "media", Kind: "photo", URL: server.URL + "/photo.jpg"}
+	b.inline.messages[7] = []sidecar.MessageRecord{unseen, photo}
+	b.UserLogin.Bridge.Config.Backfill.Queue.BatchSize = 2
+	task := &database.BackfillTask{PortalKey: b.room.PortalKey, UserLoginID: "42", Cursor: "7/12"}
+	_, err := b.room.Internal().DoBackwardsBackfill(t.Context(), b.UserLogin, task, nil)
+	mustNoError(t)(err)
+	b.wantBackfill(unseen)
 }

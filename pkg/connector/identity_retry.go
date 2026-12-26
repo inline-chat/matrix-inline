@@ -20,11 +20,10 @@ func (ic *InlineClient) retryIdentityProjection(ctx context.Context) {
 		return
 	}
 	ic.retryWorkspaceLinks(ctx)
-	policy := ic.effectiveHiddenDialogsPolicy()
 	ic.mu.Lock()
 	dialogs := make([]sidecar.DialogRecord, 0, len(ic.dialogs))
 	for _, dialog := range ic.dialogs {
-		if dialog.StructureKnown && (!ic.dmOnly || isDMDialog(dialog)) && (policy == hiddenDialogsInclude || dialog.ChatListHidden == nil || !*dialog.ChatListHidden) {
+		if dialog.StructureKnown {
 			dialogs = append(dialogs, dialog)
 		}
 	}
@@ -44,7 +43,11 @@ func (ic *InlineClient) retryIdentityProjection(ctx context.Context) {
 			return
 		}
 		dialog := dialogs[(start+offset)%len(dialogs)]
-		if dialog.ParentMessageID != nil {
+		project := ic.shouldProjectDialog(ctx, dialog)
+		if !project && dialog.ParentChatID == nil {
+			continue
+		}
+		if dialog.ParentMessageID != nil || !project {
 			// A reply thread usually has no room of its own to update.
 			if hasRoom, err := ic.hasMatrixRoom(ctx, dialog.ChatID); err != nil || !hasRoom {
 				continue
@@ -54,13 +57,37 @@ func (ic *InlineClient) retryIdentityProjection(ctx context.Context) {
 		ic.mu.Lock()
 		ic.identityRetryCursor = dialog.ChatID
 		ic.mu.Unlock()
+		if !project {
+			ic.cleanRevokedParent(ctx, dialog)
+			continue
+		}
 		// This event cannot create a room or change its audience/classification.
 		info := ic.chatInfoForDialog(ctx, dialog, nil)
-		ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, &simplevent.ChatResync{
-			EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventChatResync, PortalKey: ic.portalKeyForChat(dialog.ChatID), Timestamp: time.Now()},
-			ChatInfo:  &bridgev2.ChatInfo{ExtraUpdates: info.ExtraUpdates, ExcludeChangesFromTimeline: true},
-		})
+		ic.queueTopicUpdate(dialog.ChatID, info.ExtraUpdates)
 	}
+}
+
+// A hidden room may still have a bot-owned parent link from a previous
+// selection. Only take that link down on positive evidence of revocation.
+func (ic *InlineClient) cleanRevokedParent(ctx context.Context, dialog sidecar.DialogRecord) {
+	// QueueRemoteEvent would call MarkInPortal, which can re-invite a
+	// departed user or add this hidden room to their personal space.
+	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(dialog.ChatID))
+	if err != nil || portal == nil || portal.MXID == "" {
+		return
+	}
+	if ic.refreshTopic(ctx, portal, dialog, portalIdentityMetadata(portal).AutoDeletePeriod, true) {
+		if err := portal.Save(ctx); err != nil {
+			ic.loginLog().Warn().Err(err).Msg("Failed to save parent link cleanup")
+		}
+	}
+}
+
+func (ic *InlineClient) queueTopicUpdate(chatID int64, update bridgev2.ExtraUpdater[*bridgev2.Portal]) {
+	ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, &simplevent.ChatResync{
+		EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventChatResync, PortalKey: ic.portalKeyForChat(chatID), Timestamp: time.Now()},
+		ChatInfo:  &bridgev2.ChatInfo{ExtraUpdates: update, ExcludeChangesFromTimeline: true},
+	})
 }
 
 func (ic *InlineClient) retryWorkspaceLinks(ctx context.Context) {
@@ -85,7 +112,7 @@ func (ic *InlineClient) retryWorkspaceLinks(ctx context.Context) {
 			remove := !space.Active
 			if parsed, err := strconv.ParseInt(chatID, 10, 64); err == nil {
 				if dialog, known := ic.cachedDialog(parsed); known {
-					remove = remove || !ic.shouldProjectDialog(dialog) || (dialog.StructureKnown && (dialog.SpaceID == nil || *dialog.SpaceID != space.SpaceID))
+					remove = remove || !ic.shouldProjectDialog(ctx, dialog) || (dialog.StructureKnown && (dialog.SpaceID == nil || *dialog.SpaceID != space.SpaceID))
 				}
 			}
 			if !remove && link.Attached {

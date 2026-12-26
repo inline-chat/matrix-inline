@@ -32,16 +32,20 @@ chats into Matrix rooms, and send messages between Matrix/Beeper and Inline.
 - [x] Management commands for status and reconnect
 - [ ] New Inline account signup or invite-code onboarding
 - [x] Inline reply threads as Matrix threads, both ways
+- [x] Auto-delete warnings in room topics or notices
+- [x] Per-message acknowledgments and confirmed history clears
 - [x] Bounded source-account people search for DM creation
 - [x] Supported rich text, verified user mentions, and attachment caption edits
+- [x] Press Inline bot buttons by command
 - [x] Inline link previews, forwards, stickers, GIFs and voice waveforms
 - [x] Pinned and archived chats as Favourite and Low priority tags
 - [x] Workspace Space avatars and the account's own name and photo
-- [ ] Pinned messages
-- [ ] Thread and channel room avatars
+- [x] Inline's pinned messages in Matrix rooms
+- [x] Pinning and unpinning messages from Matrix by command
+- [x] Optional emoji and workspace photo avatars for rooms
 - [ ] Room topic/description editing
 - [x] Account-scoped workspace Spaces and separate child-chat context
-- [ ] Presence
+- [x] Optional online and offline status on Inline ghosts
 - [ ] Timed mute expiration (permanent mute is supported)
 - [ ] Calls
 
@@ -56,7 +60,9 @@ formatting, read-state limits, workspace access and repairing existing channel r
 - A published container image from `ghcr.io/inline-chat/matrix-inline`
 
 Source builds require a local checkout of `inline-chat/inline` named `inline-public` next to this repo
-because the bridge builds against the Rust Inline client crates:
+because the bridge builds against the Rust Inline client crates. Use the revision in
+[CI](.github/workflows/ci.yml) and keep the Go bridge and Rust adapter together
+on protocol **8**.
 
 ```text
 inline-chat/
@@ -170,25 +176,36 @@ Use Beeper Desktop settings or the Matrix bridge bot to add an Inline account.
 The login flow asks for your Inline email address or phone number, then asks for
 the verification code sent by Inline.
 
-Bridge bot commands:
+## Commands
 
-```text
-login
-inline-status
-inline-reconnect
-inline-settings
-inline-hidden-chats <exclude|include|default>
-logout <login ID>
-```
+In the private management room with the bridge bot, send `login` to connect.
+Use `inline-status`, `inline-settings`, `inline-reconnect` and
+`inline-hidden-chats <exclude|include|default>` to manage the account.
+To disconnect, send `logout <login ID>`.
 
-Aliases:
+For message commands, copy the Matrix message link into the management room
+or use **Reply** on the exact message in a private bridged room. Include the
+configured prefix (default `!inline`) in a bridged room. Without it, your text
+can be sent to Inline as an ordinary message.
 
-```text
-istatus
-ireconnect
-isettings
-ihidden
-```
+| Action | Management room | Reply in a private room |
+| --- | --- | --- |
+| [Open replies](docs/bridge-semantics.md#opening-replies) | `inline-open-replies <link>` | `!inline inline-open-replies` |
+| [See or change an ack](docs/bridge-semantics.md#message-acks) | `inline-ack <link> [set\|clear]` | `!inline inline-ack [set\|clear]` |
+| [Pin for everyone](docs/bridge-semantics.md#pinned-messages) | `inline-pin <link>` | `!inline inline-pin` |
+| Unpin for everyone | `inline-unpin <link>` | `!inline inline-unpin` |
+| [Press a bot button](docs/bridge-semantics.md#bot-buttons) | `inline-press <link> <code>` | `!inline inline-press <code>` |
+
+The bridge checks membership and declines ambiguous thread replies. Use the
+management room if the room is shared or the bridge cannot decrypt a command
+again. The command aliases are `istatus`, `isettings`, `ireconnect`, `ihidden`,
+`ireplies`, `iack` and `ipress`.
+
+**[Clear history](docs/bridge-semantics.md#clearing-a-chats-history) deletes
+messages for everyone.** Send `!inline inline-clear-history 30` in the room's
+main timeline to preview keeping 30 days. Review the scope before confirming.
+A request alone deletes nothing. You can also send
+`inline-clear-history <link> 30` to the bridge bot using a main timeline link.
 
 Hidden Inline dialogs are excluded from Matrix by default. These are dialogs
 whose Inline state has `showInChatList: false`; excluding them prevents new
@@ -203,8 +220,8 @@ network:
 
 Changing the policy does not delete Matrix rooms that were already created.
 
-`dm_only`, `mute_channels_by_default`, `archive_to_low_priority` and name templates are described in
-[operations](docs/operations.md#dms-only-muted-channels-archive-tags-and-names).
+See [network options](docs/operations.md#dms-only-muted-channels-archive-tags-and-names)
+for DM-only mode, mutes, tags, names, presence and optional local emoji artwork.
 
 ## Configuration
 

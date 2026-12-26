@@ -504,13 +504,13 @@ function wait_for_room_message_body {
 function sidecar_post_json {
 	local path=$1 body=${2:-}
 	if [[ -n "${body}" ]]; then
-		curl -fsS -H "X-Inline-Protocol-Version: 7" \
+		curl -fsS -H "X-Inline-Protocol-Version: 8" \
 			-X POST \
 			-H "Content-Type: application/json" \
 			-d "${body}" \
 			"${SIDECAR_URL}${path}"
 	else
-		curl -fsS -H "X-Inline-Protocol-Version: 7" -X POST "${SIDECAR_URL}${path}"
+		curl -fsS -H "X-Inline-Protocol-Version: 8" -X POST "${SIDECAR_URL}${path}"
 	fi
 }
 
@@ -746,7 +746,7 @@ function smoke {
 	echo "==> Adapter status"
 	curl -fsS "${SIDECAR_URL}/status" | jq .
 	echo "==> Adapter resume"
-	curl -fsS -H "X-Inline-Protocol-Version: 7" -X POST "${SIDECAR_URL}/rpc/resume" | jq .
+	curl -fsS -H "X-Inline-Protocol-Version: 8" -X POST "${SIDECAR_URL}/rpc/resume" | jq .
 
 	local token bot_localpart bot_mxid room_id
 	token=$(matrix_login_token)
@@ -793,11 +793,11 @@ function live_assert_logged_in_adapter {
 
 	login_count=$(bridge_db_scalar "SELECT COUNT(*) FROM user_login;")
 	named_login_count=$(bridge_db_scalar "SELECT COUNT(*) FROM user_login WHERE remote_name = 'Inline';")
-	profile_name_count=$(bridge_db_scalar "SELECT COUNT(*) FROM user_login WHERE remote_profile LIKE '%Inline%';")
-	avatar_count=$(bridge_db_scalar "SELECT COUNT(*) FROM user_login WHERE remote_profile LIKE '%mxc://%';")
+	profile_name_count=$(bridge_db_scalar "SELECT COUNT(*) FROM user_login WHERE length(trim(json_extract(remote_profile, '$.name'))) > 0;")
+	avatar_count=$(bridge_db_scalar "SELECT COUNT(*) FROM user_login WHERE json_extract(remote_profile, '$.avatar') LIKE 'mxc://%';")
 	echo "Bridge logins: ${login_count}; names pinned: ${named_login_count}; profiles named: ${profile_name_count}; profiles with avatar: ${avatar_count}"
 	if (( login_count == 0 || named_login_count != login_count || profile_name_count != login_count || avatar_count == 0 )); then
-		echo "Bridge user_login metadata is missing or not pinned to Inline." >&2
+		echo "Bridge login, network name or account profile is missing." >&2
 		return 1
 	fi
 
@@ -1024,6 +1024,22 @@ function assert_fixture_sent {
 	echo "In Inline chat ${chat_id}: ${text}"
 }
 
+function wait_for_fixture_pin {
+	local token=$1 room_id=$2 event_id=$3 expected=$4
+	local endpoint="/_matrix/client/v3/rooms/$(uri_encode "${room_id}")/state/m.room.pinned_events"
+	local pins=""
+	for _ in $(seq 1 75); do
+		if pins=$(matrix_auth_json "${token}" GET "${endpoint}" 2>/dev/null) &&
+			jq -e --arg event "${event_id}" --argjson expected "${expected}" \
+				'(.pinned | type) == "array" and ((.pinned | index($event) != null) == $expected)' >/dev/null <<<"${pins}"; then
+			return 0
+		fi
+		sleep 1
+	done
+	echo "Expected pin ${event_id} present=${expected}, got ${pins}" >&2
+	return 1
+}
+
 function fixture_thread_check {
 	SIDECAR_MODE=fixture
 	require_live_commands
@@ -1054,17 +1070,6 @@ function fixture_thread_check {
 	assert_in_thread "${token}" "${group_room}" "first reply ${run}" "${group_root}"
 	first_reply=$(wait_for_matrix_event "${token}" "${group_room}" "first reply ${run}" | jq -r .event_id)
 	first_reply_id=$(curl -fsS -X POST -H "Content-Type: application/json" -d "{\"chat_id\":${group_thread}}" "${SIDECAR_URL}/rpc/history" | jq '.outcome.data.data.messages[0].message_id')
-
-	echo "==> A thread that was quiet before this version waits for a new reply"
-	fixture_push_thread_reply 202 "${quiet_message}" "old reply ${run}" "{\"timestamp\":$(($(date +%s) - 86400))}" >/dev/null
-	settle_room "${token}" "${group_room}" 202
-	if [[ "$(matrix_event_by_body "${token}" "${group_room}" "old reply ${run}")" != "[]" ]]; then
-		echo "A thread that was already quiet was posted to Matrix" >&2
-		return 1
-	fi
-	fixture_push_thread_reply 202 "${quiet_message}" "new reply ${run}" >/dev/null
-	assert_in_thread "${token}" "${group_room}" "new reply ${run}" "${quiet_root}"
-	assert_in_thread "${token}" "${group_room}" "old reply ${run}" "${quiet_root}"
 
 	echo "==> Matrix replies reach the thread's own Inline chat"
 	send_matrix_content "${token}" "${group_room}" "$(matrix_thread_content "from matrix ${run}" "${group_root}" "${first_reply}" true)"
@@ -1118,6 +1123,7 @@ function fixture_thread_check {
 
 	echo "==> Replies missed while the bridge is down arrive once, in the thread"
 	stop_pid "bridge" "${RUN_DIR}/bridge.pid"
+	fixture_push_thread_reply 202 "${quiet_message}" "quiet reply ${run}" "$(jq -nc --argjson timestamp "$(($(date +%s) - 86400))" '{quiet:true, timestamp:$timestamp}')" >/dev/null
 	fixture_push_thread_reply 202 "${group_message}" "missed one ${run}" '{"missed":true}' >/dev/null
 	fixture_push_thread_reply 202 "${group_message}" "missed two ${run}" '{"missed":true}' >/dev/null
 	start_bridge
@@ -1128,6 +1134,9 @@ function fixture_thread_check {
 	settle_room "${token}" "${group_room}" 202
 	wait_for_matrix_event "${token}" "${group_room}" "missed two ${run}" >/dev/null
 	wait_for_matrix_event "${token}" "${group_room}" "after restart ${run}" >/dev/null
+
+	echo "==> A quiet thread is discovered without any live update"
+	assert_in_thread "${token}" "${group_room}" "quiet reply ${run}" "${quiet_root}"
 
 	echo "==> Synapse lists the threads, and no thread got a room"
 	local threads
@@ -1141,6 +1150,30 @@ function fixture_thread_check {
 		return 1
 	fi
 
+	echo "==> Commands require explicit targets and do not clear a parent from a thread"
+	local prefix
+	prefix=$(bridge_config_value bridge.command_prefix)
+	send_matrix_content "${token}" "${group_room}" "$(matrix_thread_content "${prefix} inline-open-replies" "${group_root}" "${group_root}" true)"
+	wait_for_bot_message "${token}" "${group_room}" "${bot_mxid}" "For privacy, send this command"
+	send_matrix_content "${token}" "${group_room}" "$(jq -nc --arg body "${prefix} inline-open-replies" --arg reply "${group_root}" \
+		'{msgtype:"m.text", body:$body, "m.relates_to":{"m.in_reply_to":{event_id:$reply}}}')"
+	wait_for_bot_message "${token}" "${group_room}" "${bot_mxid}" "Replies to that message belong in its thread"
+	send_matrix_content "${token}" "${group_room}" "$(matrix_thread_content "${prefix} inline-clear-history all" "${group_root}" "${group_root}" true)"
+	wait_for_bot_message "${token}" "${group_room}" "${bot_mxid}" "History can only be cleared from the room"
+	send_matrix_text "${token}" "${group_room}" "${prefix} inline-clear-history 30 --threads"
+	wait_for_bot_message "${token}" "${group_room}" "${bot_mxid}" "recent and nested replies.*--confirm"
+
+	echo "==> Pin commands round-trip via Inline and update actual Matrix state"
+	local verb
+	for verb in pin unpin; do
+		send_matrix_content "${token}" "${group_room}" "$(jq -nc --arg body "${prefix} inline-${verb}" --arg reply "${group_root}" \
+			'{msgtype:"m.text", body:$body, "m.relates_to":{"m.in_reply_to":{event_id:$reply}}}')"
+		if [[ "${verb}" == "pin" ]]; then
+			wait_for_fixture_pin "${token}" "${group_room}" "${group_root}" true
+		else
+			wait_for_fixture_pin "${token}" "${group_room}" "${group_root}" false
+		fi
+	done
 	echo "Fixture reply thread check passed."
 }
 

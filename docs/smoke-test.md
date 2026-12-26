@@ -24,7 +24,7 @@ For an installed bridge:
 ```sh
 curl -fsS http://127.0.0.1:29342/health | jq .
 curl -fsS http://127.0.0.1:29342/status | jq .
-curl -fsS -H "X-Inline-Protocol-Version: 7" -X POST http://127.0.0.1:29342/rpc/resume | jq .
+curl -fsS -H "X-Inline-Protocol-Version: 8" -X POST http://127.0.0.1:29342/rpc/resume | jq .
 ```
 
 Expected adapter states:
@@ -63,10 +63,34 @@ Verify both directions:
 10. Opening a Matrix room alone does not mark Inline messages read. A public
     receipt for a delivered message advances Inline only after history and
     Matrix timeline order are verified.
-11. Read in Inline and confirm a private Matrix marker stops before any unread
-    or unmapped event. A manually marked-unread Matrix room stays marked unread.
+11. Read in Inline and confirm a private Matrix marker stops before an unread
+    message or an unknown unbridged message. A manually marked-unread Matrix
+    room stays marked unread.
 12. Send nested formatting with emoji, then make a formatting-only edit. Confirm
     formatting and verified user mentions survive in both directions.
+13. In a bridged room, reply to a message with `!inline inline-pin`, then with
+    `!inline inline-unpin`. Each time, the command message is deleted, the bot
+    replies `Pinned in Inline.` or `Unpinned in Inline.`, and the pin changes in
+    Inline, then in the room.
+
+## Private commands
+
+1. In a private bridged room, choose **Reply** on an Inline reply and send
+   `!inline inline-ack`. Check the acknowledgment list or use
+   `inline-ack <message link>` in the management room if the command cannot
+   be decrypted again. A thread fallback alone must not select a message.
+2. Repeat with `set` and `clear`. Check that the selected message changes
+   and that a second message's ack is unaffected.
+3. Invite another Matrix user in a test room. Verify that a command returns
+   only the private-room hint, without names or a thread link.
+4. Read past a redacted command and its bot answer. Confirm the parent
+   room and thread read positions still advance independently.
+5. Have a test bot post a harmless callback. Send
+   `inline-press <message link> <code>` to the bridge bot and verify one
+   interaction. Edit the message and verify the old code no longer works.
+6. In a disposable chat, preview `!inline inline-clear-history 30`. Check
+   that no message disappears. Test a mismatched confirmation code and an
+   attempt in a thread. Both must leave the chat intact.
 
 ## Media
 
@@ -119,8 +143,7 @@ has not been invited to or joined to those rooms.
 - Invite-code signup is not handled inside the bridge.
 - DM lookup supports source IDs and canonical usernames, not phone/email search.
 - A reply thread that already had its own Matrix room keeps that room.
-- Room avatars and Matrix-to-Inline topic/description editing are not yet
-  supported.
+- Emoji avatars require local artwork. Set source descriptions and workspace photos in Inline.
 - Permanent room mute/unmute is supported; timed mute expiration is not.
 - Calls are not bridged.
 

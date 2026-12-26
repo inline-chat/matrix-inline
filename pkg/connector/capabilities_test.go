@@ -110,7 +110,7 @@ func TestThreadReplyWithoutItsOriginalIsNotPostedToTheParentChat(t *testing.T) {
 		},
 	})
 	var status bridgev2.MessageStatus
-	if !errors.As(err, &status) || status.Status != event.MessageStatusFail || !strings.Contains(status.Message, "can't find the message this thread is about") {
+	if !errors.As(err, &status) || status.Status != event.MessageStatusFail || !strings.Contains(status.Message, "Nothing was sent") {
 		t.Fatalf("thread reply without its original = %v (%+v), want a clear refusal", err, status)
 	}
 }
@@ -136,31 +136,49 @@ func TestCustomEmojiReactionIsRejectedBeforeInline(t *testing.T) {
 
 func TestMatrixTextUpToInlineLimitIsAccepted(t *testing.T) {
 	long := strings.Repeat("a", 60_000)
-	text, _, err := matrixTextToInline(&event.MessageEventContent{MsgType: event.MsgText, Body: long}, false, nil)
+	text, _, err := matrixTextToInline(&event.MessageEventContent{MsgType: event.MsgText, Body: long}, false, nil, nil)
 	if err != nil || text != long {
 		t.Fatalf("60,000 unit plain text error = %v, length %d", err, len(text))
 	}
 	formatted := &event.MessageEventContent{MsgType: event.MsgText, Body: long, Format: event.FormatHTML, FormattedBody: "<b>" + long + "</b>"}
-	if text, entities, err := matrixTextToInline(formatted, false, nil); err != nil || text != long || len(entities) != 1 {
+	if text, entities, err := matrixTextToInline(formatted, false, nil, nil); err != nil || text != long || len(entities) != 1 {
 		t.Fatalf("60,000 unit formatted text = %d units, %d entities, %v", len(text), len(entities), err)
 	}
 
 	tooLong := strings.Repeat("a", maxInlineTextUTF16Units+1)
-	if _, _, err := matrixTextToInline(&event.MessageEventContent{MsgType: event.MsgText, Body: tooLong}, false, nil); !errors.Is(err, errInlineTextTooLong) {
+	if _, _, err := matrixTextToInline(&event.MessageEventContent{MsgType: event.MsgText, Body: tooLong}, false, nil, nil); !errors.Is(err, errInlineTextTooLong) {
 		t.Fatalf("over-limit plain text error = %v, want errInlineTextTooLong", err)
 	}
-	if _, _, err := matrixTextToInline(&event.MessageEventContent{MsgType: event.MsgText, Body: tooLong, Format: event.FormatHTML, FormattedBody: "<i>" + tooLong + "</i>"}, false, nil); !errors.Is(err, errInlineTextTooLong) {
+	if _, _, err := matrixTextToInline(&event.MessageEventContent{MsgType: event.MsgText, Body: tooLong, Format: event.FormatHTML, FormattedBody: "<i>" + tooLong + "</i>"}, false, nil, nil); !errors.Is(err, errInlineTextTooLong) {
 		t.Fatalf("over-limit formatted text error = %v, want errInlineTextTooLong", err)
 	}
 }
 
 func TestLongInlineTextIsCutToFitAMatrixEvent(t *testing.T) {
-	short, err := convertInlineMessage(context.Background(), nil, nil, sidecar.MessageRecord{
+	short, err := convertInlineMessage(context.Background(), testPortal("7"), nil, sidecar.MessageRecord{
 		ChatID: 7, MessageID: 11, Content: sidecar.MessageContent{Type: "text", Text: "hello"},
 	})
 	if err != nil || short.Parts[0].Content.Body != "hello" {
 		t.Fatalf("short message = %#v, %v", short, err)
 	}
+
+	t.Run("partial press line", func(t *testing.T) {
+		b := newThreadBridge(t)
+		data := b.original()
+		const whole = "\n\nButtons (reply with !inline inline-press <code>):\n[abc8cba0] Deny"
+		const partial = "\n[00000000] Approve"
+		data.Content.Text = strings.Repeat("x", maxMatrixTextBytes-jsonStringLen(whole+partial+matrixTextCutOffNotice))
+		data.Metadata.Actions = []sidecar.MessageActionRecord{
+			{Kind: "callback", ActionID: "no", Label: "Deny"},
+			{Kind: "callback", ActionID: "yes", Label: "Approve all"},
+			{Kind: "callback", ActionID: "approve", Label: "Approve all pending requests in this conversation"},
+		}
+		converted, err := convertInlineMessage(t.Context(), b.room, &b.matrix.out, data)
+		mustNoError(t)(err)
+		if got := converted.Parts[0].Content.Body; got != data.Content.Text+whole+matrixTextCutOffNotice {
+			t.Fatalf("button lines after cut = %q", strings.TrimPrefix(got, data.Content.Text))
+		}
+	})
 
 	for name, text := range map[string]string{
 		"ascii":       strings.Repeat("log line\n", 11_000),
@@ -168,7 +186,7 @@ func TestLongInlineTextIsCutToFitAMatrixEvent(t *testing.T) {
 		"html-escape": strings.Repeat("<a&b> ", 16_000),
 	} {
 		t.Run(name, func(t *testing.T) {
-			converted, err := convertInlineMessage(context.Background(), nil, nil, sidecar.MessageRecord{
+			converted, err := convertInlineMessage(context.Background(), testPortal("7"), nil, sidecar.MessageRecord{
 				ChatID: 7, MessageID: 12, Content: sidecar.MessageContent{Type: "text", Text: text},
 			})
 			if err != nil {

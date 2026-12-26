@@ -28,10 +28,11 @@ use inline_client::{
     AuthStartRequest, AuthVerifyRequest, ChatParticipantsRequest, ClientCommandError,
     ClientErrorCategory, ClientRequestError, ClientStatus, ConnectRequest, CreateDmRequest,
     CreateReplyThreadRequest, CreateThreadRequest, DeleteMessageRequest, DialogsRequest,
-    EditMessageRequest, HistoryRequest, InlineClient, ReactRequest, ReadRequest,
+    EditMessageRequest, HistoryRequest, InlineClient, PinMessageRequest, ReactRequest, ReadRequest,
     ReplyThreadAnchorRequest, SearchUsersRequest, SendTextRequest, SpaceMembersRequest,
     TypingRequest, UploadRequest, UsersRequest,
 };
+use inline_protocol::proto;
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpListener,
@@ -41,7 +42,9 @@ use tokio::{
 
 use crate::event_store::{AdapterEventStore, AdapterEventStoreError};
 use crate::protocol::{
-    ChatStateRequest, PROTOCOL_VERSION, ProtocolInfo, SidecarCommand, SidecarError,
+    AcknowledgeMessageRequest, AutoDeletePeriod, ChatStateRequest, ChatSummariesRequest,
+    ClearHistoryRequest, MessageAck, MessageAcksRequest, MessageAcksResult, PROTOCOL_VERSION,
+    PressButtonRequest, PressButtonResult, ProtocolInfo, ReplyThread, SidecarCommand, SidecarError,
     SidecarEventEnvelope, SidecarHealth, SidecarRequest, SidecarRequestId, SidecarResponse,
     SidecarResult, SidecarStatus,
 };
@@ -427,6 +430,7 @@ pub fn sidecar_router_with_state(state: AdapterHttpState) -> Router {
         .route("/rpc/users", post(rpc_users))
         .route("/rpc/users/search", post(rpc_search_users))
         .route("/rpc/spaces/members", post(rpc_space_members))
+        .route("/rpc/chat/pins", post(rpc_chat_pins))
         .route("/rpc/state/chat", post(rpc_chat_state))
         .route("/rpc/state/chat/history", post(rpc_cached_history))
         .route("/rpc/history", post(rpc_history))
@@ -437,6 +441,7 @@ pub fn sidecar_router_with_state(state: AdapterHttpState) -> Router {
             post(rpc_remove_chat_participant),
         )
         .route("/rpc/chat/info", post(rpc_update_chat_info))
+        .route("/rpc/chat/clear-history", post(rpc_clear_history))
         .route("/rpc/chat/delete", post(rpc_delete_chat))
         .route("/rpc/chat/create-dm", post(rpc_create_dm))
         .route("/rpc/chat/create-thread", post(rpc_create_thread))
@@ -444,6 +449,9 @@ pub fn sidecar_router_with_state(state: AdapterHttpState) -> Router {
             "/rpc/chat/create-reply-thread",
             post(rpc_create_reply_thread),
         )
+        .route("/rpc/chats/summaries", post(rpc_chat_summaries))
+        .route("/rpc/message/acks", post(rpc_message_acks))
+        .route("/rpc/message/acknowledge", post(rpc_acknowledge_message))
         .route(
             "/rpc/chat/reply-thread-anchor",
             post(rpc_reply_thread_anchor),
@@ -451,7 +459,9 @@ pub fn sidecar_router_with_state(state: AdapterHttpState) -> Router {
         .route("/rpc/send", post(rpc_send_text))
         .route("/rpc/send_text", post(rpc_send_text))
         .route("/rpc/edit", post(rpc_edit_message))
+        .route("/rpc/message/press", post(rpc_press_button))
         .route("/rpc/delete", post(rpc_delete_message))
+        .route("/rpc/pin", post(rpc_pin))
         .route("/rpc/react", post(rpc_react))
         .route("/rpc/read", post(rpc_read))
         .route("/rpc/marked-unread", post(rpc_set_marked_unread))
@@ -711,6 +721,14 @@ async fn rpc_chat_state(
     dispatch_command(state, client, SidecarCommand::ChatState(request)).await
 }
 
+async fn rpc_chat_pins(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<ChatStateRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::ChatPins(request)).await
+}
+
 async fn rpc_history(
     AdapterRequestClient(client): AdapterRequestClient,
     State(state): State<AdapterHttpState>,
@@ -764,6 +782,14 @@ async fn rpc_update_chat_info(
     dispatch_command(state, client, SidecarCommand::UpdateChatInfo(request)).await
 }
 
+async fn rpc_clear_history(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<ClearHistoryRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::ClearHistory(request)).await
+}
+
 async fn rpc_delete_chat(
     AdapterRequestClient(client): AdapterRequestClient,
     State(state): State<AdapterHttpState>,
@@ -796,6 +822,30 @@ async fn rpc_create_reply_thread(
     dispatch_command(state, client, SidecarCommand::CreateReplyThread(request)).await
 }
 
+async fn rpc_chat_summaries(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<ChatSummariesRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::ChatSummaries(request)).await
+}
+
+async fn rpc_message_acks(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<MessageAcksRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::MessageAcks(request)).await
+}
+
+async fn rpc_acknowledge_message(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<AcknowledgeMessageRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::AcknowledgeMessage(request)).await
+}
+
 async fn rpc_reply_thread_anchor(
     AdapterRequestClient(client): AdapterRequestClient,
     State(state): State<AdapterHttpState>,
@@ -820,12 +870,28 @@ async fn rpc_edit_message(
     dispatch_command(state, client, SidecarCommand::EditMessage(request)).await
 }
 
+async fn rpc_press_button(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<PressButtonRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::PressButton(request)).await
+}
+
 async fn rpc_delete_message(
     AdapterRequestClient(client): AdapterRequestClient,
     State(state): State<AdapterHttpState>,
     Json(request): Json<DeleteMessageRequest>,
 ) -> Response {
     dispatch_command(state, client, SidecarCommand::DeleteMessage(request)).await
+}
+
+async fn rpc_pin(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<PinMessageRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::PinMessage(request)).await
 }
 
 async fn rpc_react(
@@ -1010,6 +1076,253 @@ fn protocol_mismatch_response(request_id: SidecarRequestId, version: u16) -> Res
     .into_response()
 }
 
+fn chat_summaries(page: proto::GetChatsResult) -> SidecarResult {
+    let chats = page
+        .chats
+        .iter()
+        .map(|chat| AutoDeletePeriod {
+            chat_id: chat.id,
+            period: chat.auto_delete_period.unwrap_or_default(),
+        })
+        .collect();
+    let threads = page
+        .chats
+        .into_iter()
+        .filter_map(|chat| {
+            Some(ReplyThread {
+                anchor: inline_client::ReplyThreadAnchor {
+                    chat_id: chat.id.into(),
+                    parent_chat_id: chat.parent_chat_id?.into(),
+                    parent_message_id: chat.parent_message_id?.into(),
+                },
+                last_message_id: chat.last_msg_id?,
+            })
+        })
+        .collect();
+    SidecarResult::ChatSummaries {
+        chats,
+        threads,
+        next_after_chat_id: page.next_offset.map_or(0, |offset| offset.chat_id),
+    }
+}
+
+fn ack_peer(chat_id: inline_client::InlineId) -> proto::InputPeer {
+    proto::InputPeer {
+        r#type: Some(proto::input_peer::Type::Chat(proto::InputPeerChat {
+            chat_id: chat_id.get(),
+        })),
+    }
+}
+
+fn request_error(category: ClientErrorCategory, message: &str) -> ClientRequestError {
+    ClientRequestError::Backend(inline_client::BackendError::new(category, message))
+}
+
+// Ack profiles are minimal and omit bot avatars. Prefer the full name, then the username.
+fn display_name(user: &proto::User) -> Option<String> {
+    let trimmed = |value: &Option<String>| value.as_deref().unwrap_or_default().trim().to_owned();
+    let full = [trimmed(&user.first_name), trimmed(&user.last_name)].join(" ");
+    [full.trim(), &trimmed(&user.username)]
+        .into_iter()
+        .find(|name| !name.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+async fn message_acks(
+    client: &InlineClient,
+    request: MessageAcksRequest,
+) -> Result<MessageAcksResult, ClientRequestError> {
+    let id = request.message_id.get();
+    let result = client
+        .invoke_rpc(
+            proto::Method::GetMessages,
+            proto::rpc_call::Input::GetMessages(proto::GetMessagesInput {
+                peer_id: Some(ack_peer(request.chat_id)),
+                message_ids: vec![id],
+            }),
+        )
+        .await?;
+    let proto::rpc_result::Result::GetMessages(result) = result else {
+        return Err(request_error(
+            ClientErrorCategory::Unsupported,
+            "unexpected getMessages result",
+        ));
+    };
+    if !matches!(&result.messages[..], [message] if message.id == id && message.chat_id == request.chat_id.get())
+    {
+        return Err(request_error(
+            ClientErrorCategory::NotFound,
+            "message unavailable",
+        ));
+    }
+    let snapshot = result.message_acks.ok_or_else(|| {
+        request_error(ClientErrorCategory::Unsupported, "message acks unavailable")
+    })?;
+    if snapshot
+        .acks
+        .iter()
+        .any(|ack| ack.message_id != id || ack.user_id <= 0 || ack.revision <= 0)
+    {
+        return Err(request_error(
+            ClientErrorCategory::Conflict,
+            "inconsistent message acks",
+        ));
+    }
+    let acks = snapshot
+        .acks
+        .into_iter()
+        .map(|ack| MessageAck {
+            user_id: inline_client::InlineId::new(ack.user_id),
+            revision: ack.revision,
+            cleared: ack.cleared,
+        })
+        .collect();
+    let users = snapshot
+        .users
+        .into_iter()
+        .map(|user| inline_client::UserRecord {
+            user_id: inline_client::InlineId::new(user.id),
+            display_name: display_name(&user),
+            username: user.username,
+            first_name: user.first_name,
+            last_name: user.last_name,
+            avatar_url: None,
+            is_bot: user.bot,
+        })
+        .collect();
+    Ok(MessageAcksResult { acks, users })
+}
+
+// Keep in sync with buttonCode in pkg/connector/press.go. This short
+// selector disambiguates labels and changes with edits. It conveys no rights.
+fn button_code(chat: i64, message: i64, rev: i64, id: &str, text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{chat}/{message}/{rev}/{id}/{text}"));
+    format!(
+        "{:08x}",
+        u32::from_be_bytes(digest[..4].try_into().unwrap())
+    )
+}
+
+async fn press_button(
+    client: &InlineClient,
+    request: PressButtonRequest,
+) -> Result<PressButtonResult, ClientRequestError> {
+    use inline_client::{BackendError, ClientErrorCategory as Category};
+    use proto::{rpc_call::Input, rpc_result::Result as Output};
+    let peer_id = Some(proto::InputPeer {
+        r#type: Some(proto::input_peer::Type::Chat(proto::InputPeerChat {
+            chat_id: request.chat_id.get(),
+        })),
+    });
+    let message_id = request.message_id.get();
+    let Output::GetMessages(page) = client
+        .invoke_rpc(
+            proto::Method::GetMessages,
+            Input::GetMessages(proto::GetMessagesInput {
+                peer_id: peer_id.clone(),
+                message_ids: vec![message_id],
+            }),
+        )
+        .await?
+    else {
+        return Err(BackendError::new(Category::Internal, "unexpected get messages result").into());
+    };
+    let [message] = page.messages.as_slice() else {
+        return Err(request_error(Category::NotFound, "message not found"));
+    };
+    if message.chat_id != request.chat_id.get() || message.id != message_id {
+        return Err(request_error(Category::NotFound, "unexpected message"));
+    }
+    let buttons = message
+        .actions
+        .iter()
+        .flat_map(|a| &a.rows)
+        .flat_map(|r| &r.actions);
+    let mut matched = buttons.clone().filter(|b| {
+        button_code(
+            message.chat_id,
+            message.id,
+            message.rev.unwrap_or_default(),
+            &b.action_id,
+            &b.text,
+        ) == request.code
+    });
+    let button = match (matched.next(), matched.next()) {
+        (Some(b), None)
+            if !b.action_id.trim().is_empty()
+                && !b.text.trim().is_empty()
+                && matches!(b.action, Some(proto::message_action::Action::Callback(_)))
+                && buttons
+                    .filter(|other| other.action_id == b.action_id)
+                    .count()
+                    == 1 =>
+        {
+            b
+        }
+        _ => {
+            return Err(request_error(
+                Category::InvalidInput,
+                "expected one current callback",
+            ));
+        }
+    };
+    use proto::message_action::Style;
+    let result = PressButtonResult {
+        label: button.text.clone(),
+        requires_confirmation: button.confirm.is_some()
+            || !matches!(
+                Style::try_from(button.style),
+                Ok(Style::Default | Style::Primary)
+            ),
+    };
+    if result.requires_confirmation {
+        return Ok(result);
+    }
+    let response = client
+        .invoke_rpc(
+            proto::Method::InvokeMessageAction,
+            Input::InvokeMessageAction(proto::InvokeMessageActionInput {
+                peer_id,
+                message_id,
+                action_id: button.action_id.clone(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    match response {
+        Ok(Output::InvokeMessageAction(reply)) if reply.interaction_id > 0 => Ok(result),
+        // The server returns zero if the bot no longer has access.
+        Ok(Output::InvokeMessageAction(_)) => {
+            Err(request_error(Category::NotFound, "bot unavailable"))
+        }
+        Ok(_) => Err(
+            BackendError::new(Category::CommitOutcomeUnknown, "unexpected invoke result").into(),
+        ),
+        Err(ClientRequestError::Command(ClientCommandError::ResponseDropped)) => {
+            Err(BackendError::new(Category::CommitOutcomeUnknown, "invoke response dropped").into())
+        }
+        Err(ClientRequestError::Backend(mut err))
+            if err.category == Category::Internal
+                && err.server_message.as_deref()
+                    == Some("You don't have access to this agent action") =>
+        {
+            err.category = Category::PermissionDenied;
+            Err(err.into())
+        }
+        Err(ClientRequestError::Backend(mut err))
+            if matches!(
+                err.category,
+                Category::Network | Category::Timeout | Category::Internal
+            ) =>
+        {
+            err.category = Category::CommitOutcomeUnknown;
+            Err(err.into())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 async fn handle_command(
     client: &InlineClient,
     command: SidecarCommand,
@@ -1071,6 +1384,39 @@ async fn handle_command(
             .space_members(request)
             .await
             .map(SidecarResult::SpaceMembers),
+        SidecarCommand::ChatPins(request) => {
+            let input = proto::GetChatInput {
+                peer_id: Some(proto::InputPeer {
+                    r#type: Some(proto::input_peer::Type::Chat(proto::InputPeerChat {
+                        chat_id: request.chat_id.get(),
+                    })),
+                }),
+                include_recent_messages: false,
+            };
+            match client
+                .invoke_rpc(
+                    proto::Method::GetChat,
+                    proto::rpc_call::Input::GetChat(input),
+                )
+                .await?
+            {
+                proto::rpc_result::Result::GetChat(chat)
+                    if chat
+                        .chat
+                        .as_ref()
+                        .is_some_and(|c| c.id == request.chat_id.get())
+                        && chat.pinned_message_ids.iter().all(|id| *id > 0) =>
+                {
+                    Ok(SidecarResult::ChatPins(chat.pinned_message_ids))
+                }
+                _ => Err(ClientRequestError::Backend(
+                    inline_client::BackendError::new(
+                        ClientErrorCategory::ProtocolMismatch,
+                        "unexpected GetChat result",
+                    ),
+                )),
+            }
+        }
         SidecarCommand::ChatState(request) => client
             .chat_state(request.chat_id)
             .await
@@ -1099,6 +1445,63 @@ async fn handle_command(
             client.update_chat_info(request).await?;
             Ok(SidecarResult::Empty)
         }
+        SidecarCommand::ClearHistory(request) => {
+            if request.chat_id.get() <= 0 || !(0..=36500).contains(&request.keep_last_days) {
+                return Err(request_error(
+                    ClientErrorCategory::InvalidInput,
+                    "invalid history clear",
+                ));
+            }
+            // Inline echoes this peer to all the caller's sessions. A DM
+            // must use the user peer for their per-peer sync checkpoints.
+            let state = client.chat_state(request.chat_id).await?;
+            let dialog = state
+                .dialog
+                .filter(|d| {
+                    !state.deleted
+                        && state.chat_id == request.chat_id
+                        && d.chat_id == request.chat_id
+                })
+                .ok_or_else(|| request_error(ClientErrorCategory::NotFound, "unknown chat"))?;
+            let peer = match (dialog.kind, dialog.peer_user_id) {
+                (inline_client::ConversationKind::DirectMessage, Some(user)) if user.get() > 0 => {
+                    proto::input_peer::Type::User(proto::InputPeerUser {
+                        user_id: user.get(),
+                    })
+                }
+                (inline_client::ConversationKind::Chat, None) => {
+                    proto::input_peer::Type::Chat(proto::InputPeerChat {
+                        chat_id: request.chat_id.get(),
+                    })
+                }
+                _ => {
+                    return Err(request_error(
+                        ClientErrorCategory::InvalidInput,
+                        "unknown chat identity",
+                    ));
+                }
+            };
+            let input = proto::ClearChatHistoryInput {
+                target: Some(proto::clear_chat_history_input::Target::PeerId(
+                    proto::InputPeer { r#type: Some(peer) },
+                )),
+                keep_last_days: request.keep_last_days,
+                delete_reply_threads: request.delete_reply_threads,
+            };
+            match client
+                .invoke_rpc(
+                    proto::Method::ClearChatHistory,
+                    proto::rpc_call::Input::ClearChatHistory(input),
+                )
+                .await?
+            {
+                proto::rpc_result::Result::ClearChatHistory(_) => Ok(SidecarResult::Empty),
+                _ => Err(request_error(
+                    ClientErrorCategory::CommitOutcomeUnknown,
+                    "unexpected clear history result",
+                )),
+            }
+        }
         SidecarCommand::DeleteChat(request) => {
             client.delete_chat(request).await?;
             Ok(SidecarResult::Empty)
@@ -1115,17 +1518,94 @@ async fn handle_command(
             .create_reply_thread(request)
             .await
             .map(SidecarResult::CreatedChat),
+        SidecarCommand::ChatSummaries(request) => {
+            let input = proto::GetChatsInput {
+                limit: Some(100),
+                order: proto::ChatListOrder::Id.into(),
+                scope: proto::ChatListScope::Accessible.into(),
+                offset: (request.after_chat_id > 0).then_some(proto::ChatListOffset {
+                    chat_id: request.after_chat_id,
+                    date: None,
+                }),
+                ..Default::default()
+            };
+            match client
+                .invoke_rpc(
+                    proto::Method::GetChats,
+                    proto::rpc_call::Input::GetChats(input),
+                )
+                .await?
+            {
+                proto::rpc_result::Result::GetChats(page) => Ok(chat_summaries(page)),
+                _ => Err(inline_client::BackendError::new(
+                    ClientErrorCategory::Internal,
+                    "Unexpected GetChats result",
+                )
+                .into()),
+            }
+        }
         SidecarCommand::ReplyThreadAnchor(request) => client
             .reply_thread_anchor(request)
             .await
             .map(SidecarResult::ReplyThreadAnchor),
+        SidecarCommand::MessageAcks(request) => message_acks(client, request)
+            .await
+            .map(SidecarResult::MessageAcks),
+        SidecarCommand::AcknowledgeMessage(request) => {
+            let result = client
+                .invoke_rpc(
+                    proto::Method::AcknowledgeMessages,
+                    proto::rpc_call::Input::AcknowledgeMessages(proto::AcknowledgeMessagesInput {
+                        peer_id: Some(ack_peer(request.chat_id)),
+                        max_id: 0,
+                        message_id: Some(request.message_id.get()),
+                        clear: request.clear,
+                        expected_revision: request.expected_revision,
+                    }),
+                )
+                .await?;
+            let proto::rpc_result::Result::AcknowledgeMessages(result) = result else {
+                return Err(request_error(
+                    ClientErrorCategory::Unsupported,
+                    "unexpected acknowledgeMessages result",
+                ));
+            };
+            // Inline can ignore a stale revision and return the current state.
+            let confirmed = result.updates.iter().any(|update| {
+                let Some(proto::update::Update::Acknowledgement(cursor)) = &update.update else {
+                    return false;
+                };
+                cursor.chat_id == request.chat_id.get()
+                    && cursor.user_id == request.actor_id.get()
+                    && cursor.message_ack.as_ref().is_some_and(|ack| {
+                        ack.message_id == request.message_id.get()
+                            && ack.user_id == request.actor_id.get()
+                            && ack.revision > request.expected_revision
+                            && ack.cleared == request.clear
+                    })
+            });
+            if !confirmed {
+                return Err(request_error(
+                    ClientErrorCategory::Conflict,
+                    "ack not confirmed",
+                ));
+            }
+            Ok(SidecarResult::Empty)
+        }
         SidecarCommand::SendText(send) => client.send_text(send).await.map(SidecarResult::Message),
         SidecarCommand::EditMessage(edit) => {
             client.edit_message(edit).await?;
             Ok(SidecarResult::Empty)
         }
+        SidecarCommand::PressButton(request) => press_button(client, request)
+            .await
+            .map(SidecarResult::PressButton),
         SidecarCommand::DeleteMessage(delete) => {
             client.delete_message(delete).await?;
+            Ok(SidecarResult::Empty)
+        }
+        SidecarCommand::PinMessage(pin) => {
+            client.pin_message(pin).await?;
             Ok(SidecarResult::Empty)
         }
         SidecarCommand::React(react) => {
@@ -1491,11 +1971,385 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn reply_threads_preserve_chat_page_offset() {
+        let chat = proto::Chat {
+            id: 70,
+            parent_chat_id: Some(7),
+            parent_message_id: Some(11),
+            last_msg_id: Some(3),
+            ..Default::default()
+        };
+        let page = proto::GetChatsResult {
+            chats: vec![
+                chat.clone(),
+                proto::Chat {
+                    last_msg_id: None,
+                    ..chat.clone()
+                },
+                proto::Chat {
+                    parent_message_id: None,
+                    ..chat
+                },
+            ],
+            next_offset: Some(proto::ChatListOffset {
+                chat_id: 99,
+                date: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            chat_summaries(page),
+            SidecarResult::ChatSummaries {
+                chats: vec![
+                    AutoDeletePeriod {
+                        chat_id: 70,
+                        period: 0
+                    };
+                    3
+                ],
+                threads: vec![ReplyThread {
+                    anchor: inline_client::ReplyThreadAnchor {
+                        chat_id: 70.into(),
+                        parent_chat_id: 7.into(),
+                        parent_message_id: 11.into()
+                    },
+                    last_message_id: 3
+                }],
+                next_after_chat_id: 99
+            }
+        );
+    }
+
     async fn json_response<T: serde::de::DeserializeOwned>(response: Response) -> T {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn message_acks_use_exact_message_and_revision() {
+        use proto::{Method, rpc_call::Input, rpc_result::Result as Output};
+        let backend = InMemoryBackend::new();
+        let expected_clear = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mock_clear = expected_clear.clone();
+        backend.handle_rpc(move |method, input| {
+            let clear = mock_clear.load(AtomicOrdering::SeqCst);
+            Box::pin(async move {
+                let peer_id = Some(proto::InputPeer {
+                    r#type: Some(proto::input_peer::Type::Chat(proto::InputPeerChat {
+                        chat_id: 70,
+                    })),
+                });
+                match method {
+                    Method::GetMessages => {
+                        let Input::GetMessages(req) = input else {
+                            panic!()
+                        };
+                        assert_eq!(req.peer_id, peer_id);
+                        let [id] = req.message_ids[..] else { panic!() };
+                        if id == 13 {
+                            return Ok(Output::GetMessages(proto::GetMessagesResult {
+                                messages: vec![],
+                                message_acks: Some(proto::MessageAcks::default()),
+                                seq: None,
+                            }));
+                        }
+                        Ok(Output::GetMessages(proto::GetMessagesResult {
+                            messages: vec![proto::Message {
+                                id,
+                                chat_id: if id == 14 { 71 } else { 70 },
+                                ..Default::default()
+                            }],
+                            message_acks: (id != 12).then(|| proto::MessageAcks {
+                                acks: vec![proto::MessageAck {
+                                    message_id: 11,
+                                    user_id: 42,
+                                    revision: 3,
+                                    cleared: true,
+                                }],
+                                users: vec![
+                                    proto::User {
+                                        id: 42,
+                                        first_name: Some("Ana".into()),
+                                        last_name: Some("Diaz".into()),
+                                        bot: Some(true),
+                                        ..Default::default()
+                                    },
+                                    proto::User {
+                                        id: 43,
+                                        first_name: Some(" Sam ".into()),
+                                        last_name: Some(" Lee ".into()),
+                                        username: Some("samlee".into()),
+                                        ..Default::default()
+                                    },
+                                    proto::User {
+                                        id: 44,
+                                        first_name: Some("  ".into()),
+                                        username: Some("river".into()),
+                                        ..Default::default()
+                                    },
+                                ],
+                            }),
+                            seq: None,
+                        }))
+                    }
+                    Method::AcknowledgeMessages => {
+                        let Input::AcknowledgeMessages(ref req) = input else {
+                            panic!()
+                        };
+                        let id = req.message_id.unwrap();
+                        assert_eq!(
+                            input,
+                            Input::AcknowledgeMessages(proto::AcknowledgeMessagesInput {
+                                peer_id,
+                                message_id: Some(id),
+                                max_id: 0,
+                                expected_revision: 3,
+                                clear
+                            })
+                        );
+                        let mut result = proto::AcknowledgeMessagesResult::default();
+                        if id != 14 {
+                            let cursor = proto::ChatAcknowledgement {
+                                chat_id: if id == 15 { 71 } else { 70 },
+                                user_id: 42,
+                                message_ack: Some(proto::MessageAck {
+                                    // An unrelated update must never confirm this write.
+                                    message_id: if id == 13 { 11 } else { id },
+                                    cleared: if id == 12 { !clear } else { clear },
+                                    user_id: if id == 16 { 43 } else { 42 },
+                                    revision: if id == 17 { 3 } else { 4 },
+                                }),
+                                ..Default::default()
+                            };
+                            result.updates.push(proto::Update {
+                                update: Some(proto::update::Update::Acknowledgement(cursor)),
+                                ..Default::default()
+                            });
+                        }
+                        Ok(Output::AcknowledgeMessages(result))
+                    }
+                    _ => panic!(),
+                }
+            })
+        });
+        let client = InlineClient::builder().backend(backend).build().spawn();
+        let chat_id = InlineId::new(70);
+        let read = |id| {
+            SidecarCommand::MessageAcks(MessageAcksRequest {
+                chat_id,
+                message_id: InlineId::new(id),
+            })
+        };
+        let SidecarResult::MessageAcks(snapshot) = handle_command(&client, read(11)).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            snapshot.acks,
+            vec![MessageAck {
+                user_id: InlineId::new(42),
+                revision: 3,
+                cleared: true
+            }]
+        );
+        assert_eq!(snapshot.users[0].first_name.as_deref(), Some("Ana"));
+        assert_eq!(snapshot.users[0].last_name.as_deref(), Some("Diaz"));
+        assert_eq!(
+            snapshot
+                .users
+                .iter()
+                .map(|user| user.display_name.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("Ana Diaz"), Some("Sam Lee"), Some("river")]
+        );
+        for (id, category) in [
+            (12, ClientErrorCategory::Unsupported),
+            (13, ClientErrorCategory::NotFound),
+            (14, ClientErrorCategory::NotFound),
+            (15, ClientErrorCategory::Conflict),
+        ] {
+            assert!(
+                matches!(handle_command(&client,read(id)).await,Err(ClientRequestError::Backend(err)) if err.category==category)
+            );
+        }
+        let write = |id, clear| {
+            SidecarCommand::AcknowledgeMessage(AcknowledgeMessageRequest {
+                actor_id: InlineId::new(42),
+                chat_id,
+                message_id: InlineId::new(id),
+                clear,
+                expected_revision: 3,
+            })
+        };
+        for clear in [false, true] {
+            expected_clear.store(clear, AtomicOrdering::SeqCst);
+            assert!(matches!(
+                handle_command(&client, write(11, clear)).await,
+                Ok(SidecarResult::Empty)
+            ));
+            for id in [12, 13, 14, 15, 16, 17] {
+                assert!(matches!(
+                    handle_command(&client, write(id, clear)).await,
+                    Err(ClientRequestError::Backend(err)) if err.category == ClientErrorCategory::Conflict
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn press_button_checks_current_callbacks_before_invoking_once() {
+        use inline_client::{BackendError, ClientErrorCategory as Category};
+        use proto::{message_action::Action, rpc_call::Input, rpc_result::Result as Output};
+
+        let backend = InMemoryBackend::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let invokes = calls.clone();
+        backend.handle_rpc(move |method, input| {
+            let invokes = invokes.clone();
+            Box::pin(async move {
+                let peer_id = Some(proto::InputPeer {
+                    r#type: Some(proto::input_peer::Type::Chat(proto::InputPeerChat {
+                        chat_id: 7,
+                    })),
+                });
+                match input {
+                    Input::GetMessages(get) => {
+                        assert_eq!(method, proto::Method::GetMessages);
+                        assert_eq!(get.peer_id, peer_id);
+                        if get.message_ids == [12] {
+                            return Err(BackendError::new(Category::Network, "lookup failed"));
+                        }
+                        assert!(get.message_ids == [11] || get.message_ids == [13]);
+                        let callback = |id: &str, name: &str| proto::MessageAction {
+                            action_id: id.into(),
+                            text: name.into(),
+                            action: Some(Action::Callback(Default::default())),
+                            ..Default::default()
+                        };
+                        let rows = vec![
+                            proto::MessageActionRow {
+                                actions: vec![
+                                    proto::MessageAction {
+                                        confirm: Some(Default::default()),
+                                        ..callback("delete", "Delete")
+                                    },
+                                    proto::MessageAction {
+                                        action: Some(Action::CopyText(Default::default())),
+                                        ..callback("copy", "Mixed")
+                                    },
+                                    proto::MessageAction {
+                                        action: Some(Action::CopyText(Default::default())),
+                                        ..callback("copy-only", "Copy")
+                                    },
+                                    callback("first", "Repeat now"),
+                                    proto::MessageAction {
+                                        style: proto::message_action::Style::Destructive as i32,
+                                        ..callback("destroy", "Destroy")
+                                    },
+                                ],
+                            },
+                            proto::MessageActionRow {
+                                actions: vec![
+                                    callback("second", "Repeat now"),
+                                    callback("mixed", "Mixed"),
+                                    callback("preview", "  Approve\npreview only  "),
+                                    callback("approve", "Approve"),
+                                ],
+                            },
+                        ];
+                        Ok(Output::GetMessages(proto::GetMessagesResult {
+                            messages: vec![proto::Message {
+                                id: get.message_ids[0],
+                                chat_id: if get.message_ids == [13] { 8 } else { 7 },
+                                rev: Some(4),
+                                actions: Some(proto::MessageActions { rows }),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }))
+                    }
+                    Input::InvokeMessageAction(press) => {
+                        assert_eq!(method, proto::Method::InvokeMessageAction);
+                        let index = invokes.fetch_add(1, AtomicOrdering::SeqCst);
+                        assert_eq!(
+                            press,
+                            proto::InvokeMessageActionInput {
+                                peer_id,
+                                message_id: 11,
+                                action_id: if index == 1 { "approve" } else { "second" }.into(),
+                                ..Default::default()
+                            }
+                        );
+                        match index {
+                            0 | 1 => Ok(Output::InvokeMessageAction(
+                                proto::InvokeMessageActionResult { interaction_id: 17 },
+                            )),
+                            4 => Ok(Output::InvokeMessageAction(Default::default())),
+                            2 => Err(BackendError::new(Category::Internal, "denied")
+                                .with_server_message("You don't have access to this agent action")),
+                            _ => Err(BackendError::new(Category::Internal, "server failed")),
+                        }
+                    }
+                    _ => panic!("unexpected RPC"),
+                }
+            })
+        });
+        let client = InlineClient::builder().backend(backend).build().spawn();
+        let request = |message_id, code: String| {
+            press_button(
+                &client,
+                PressButtonRequest {
+                    chat_id: InlineId::new(7),
+                    message_id: InlineId::new(message_id),
+                    code,
+                },
+            )
+        };
+        let code = |id, label| button_code(7, 11, 4, id, label);
+        let approve = code("approve", "Approve");
+        assert_eq!(approve, "badbf27b"); // Go/Rust shared fixture
+        for (msg, category) in [(12, Category::Network), (13, Category::NotFound)] {
+            assert!(
+                matches!(request(msg,approve.clone()).await, Err(ClientRequestError::Backend(e)) if e.category==category)
+            );
+        }
+        let press = |code| request(11, code);
+        for stale in [
+            code("copy-only", "Copy"),
+            code("old", "Approve"),
+            code("approve", "Deny"),
+            button_code(7, 11, 3, "approve", "Approve"),
+            button_code(8, 11, 4, "approve", "Approve"),
+        ] {
+            assert!(
+                matches!(press(stale).await, Err(ClientRequestError::Backend(e)) if e.category==Category::InvalidInput)
+            );
+        }
+        for (id, label) in [("delete", "Delete"), ("destroy", "Destroy")] {
+            let result = press(code(id, label)).await.unwrap();
+            assert!(result.requires_confirmation);
+            assert_eq!(result.label, label);
+        }
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+        // Same label, different action IDs. Only the selected button is sent.
+        let second = code("second", "Repeat now");
+        assert!(!press(second.clone()).await.unwrap().requires_confirmation);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        assert!(!press(approve).await.unwrap().requires_confirmation);
+        for category in [
+            Category::PermissionDenied,
+            Category::CommitOutcomeUnknown,
+            Category::NotFound,
+        ] {
+            assert!(
+                matches!(press(second.clone()).await,Err(ClientRequestError::Backend(e)) if e.category==category)
+            );
+        }
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 5);
+        client.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -1534,10 +2388,14 @@ mod tests {
             "/rpc/chat/create-dm",
             "/rpc/chat/create-thread",
             "/rpc/chat/create-reply-thread",
+            "/rpc/chats/summaries",
+            "/rpc/message/acks",
+            "/rpc/message/acknowledge",
             "/rpc/chat/reply-thread-anchor",
             "/rpc/send",
             "/rpc/send_text",
             "/rpc/edit",
+            "/rpc/message/press",
             "/rpc/delete",
             "/rpc/react",
             "/rpc/read",
@@ -2333,6 +3191,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_summaries_page_accessible_chats() {
+        for after_chat_id in [0, 6] {
+            let backend = InMemoryBackend::new();
+            backend.handle_rpc(move |method, input| {
+                assert_eq!(method, proto::Method::GetChats);
+                let proto::rpc_call::Input::GetChats(input) = input else {
+                    panic!("expected GetChats");
+                };
+                assert_eq!(input.limit, Some(100));
+                assert_eq!(input.order(), proto::ChatListOrder::Id);
+                assert_eq!(input.scope(), proto::ChatListScope::Accessible);
+                assert_eq!(
+                    input.offset.map(|o| o.chat_id),
+                    (after_chat_id > 0).then_some(6)
+                );
+                Box::pin(async move {
+                    Ok(proto::rpc_result::Result::GetChats(proto::GetChatsResult {
+                        chats: vec![
+                            proto::Chat {
+                                id: 7,
+                                auto_delete_period: Some(604800),
+                                ..Default::default()
+                            },
+                            proto::Chat {
+                                id: 8,
+                                ..Default::default()
+                            },
+                        ],
+                        next_offset: (after_chat_id == 0).then_some(proto::ChatListOffset {
+                            chat_id: 8,
+                            date: None,
+                        }),
+                        ..Default::default()
+                    }))
+                })
+            });
+            let client = InlineClient::builder().backend(backend).build().spawn();
+            let command = SidecarCommand::ChatSummaries(ChatSummariesRequest { after_chat_id });
+            assert_eq!(
+                handle_command(&client, command).await.unwrap(),
+                SidecarResult::ChatSummaries {
+                    threads: Vec::new(),
+                    chats: vec![
+                        AutoDeletePeriod {
+                            chat_id: 7,
+                            period: 604800
+                        },
+                        AutoDeletePeriod {
+                            chat_id: 8,
+                            period: 0
+                        }
+                    ],
+                    next_after_chat_id: if after_chat_id == 0 { 8 } else { 0 }
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_pins_preserves_order_and_rejects_wrong_result() {
+        let backend = InMemoryBackend::new();
+        backend.handle_rpc(|method, input| {
+            Box::pin(async move {
+                assert_eq!(method, proto::Method::GetChat);
+                let proto::rpc_call::Input::GetChat(input) = input else {
+                    panic!("expected GetChat")
+                };
+                assert!(!input.include_recent_messages);
+                let Some(proto::input_peer::Type::Chat(peer)) = input.peer_id.unwrap().r#type
+                else {
+                    panic!("expected chat peer")
+                };
+                match peer.chat_id {
+                    7 => Ok(proto::rpc_result::Result::GetChat(proto::GetChatResult {
+                        chat: Some(proto::Chat {
+                            id: 7,
+                            ..Default::default()
+                        }),
+                        pinned_message_ids: vec![12, 11],
+                        ..Default::default()
+                    })),
+                    8 => Ok(proto::rpc_result::Result::SendMessage(Default::default())),
+                    9 => Ok(proto::rpc_result::Result::GetChat(proto::GetChatResult {
+                        chat: Some(proto::Chat {
+                            id: 7,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })),
+                    _ => panic!("unexpected chat"),
+                }
+            })
+        });
+        let client = InlineClient::builder().backend(backend).build().spawn();
+        client
+            .connect(ConnectRequest::new(AuthCredential::AccessToken {
+                token: AuthToken::try_new("token").unwrap(),
+            }))
+            .await
+            .unwrap();
+        let pins = |id| {
+            handle_command(
+                &client,
+                SidecarCommand::ChatPins(ChatStateRequest {
+                    chat_id: InlineId::new(id),
+                }),
+            )
+        };
+        assert!(matches!(pins(7).await.unwrap(), SidecarResult::ChatPins(ids) if ids == [12, 11]));
+        assert!(matches!(pins(8).await, Err(ClientRequestError::Backend(_))));
+        assert!(matches!(pins(9).await, Err(ClientRequestError::Backend(_))));
+    }
+
+    #[tokio::test]
     async fn chat_participants_route_dispatches_to_native_client() {
         let backend = InMemoryBackend::new();
         backend.set_chat_participants(
@@ -2391,6 +3363,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clear_history_uses_the_dialog_peer_and_propagates_refusals() {
+        use proto::input_peer::Type;
+        let backend = InMemoryBackend::new();
+        let mut dm = inline_client::DialogRecord::new(InlineId::new(7));
+        dm.kind = inline_client::ConversationKind::DirectMessage;
+        dm.peer_user_id = Some(InlineId::new(42));
+        backend.upsert_dialog(dm);
+        let mut chat = inline_client::DialogRecord::new(InlineId::new(8));
+        chat.kind = inline_client::ConversationKind::Chat;
+        backend.upsert_dialog(chat);
+        backend.upsert_dialog(inline_client::DialogRecord::new(InlineId::new(9)));
+        backend.handle_rpc(|method, input| {
+            Box::pin(async move {
+                assert_eq!(method, proto::Method::ClearChatHistory);
+                let proto::rpc_call::Input::ClearChatHistory(input) = input else {
+                    panic!("unexpected RPC")
+                };
+                let Some(proto::clear_chat_history_input::Target::PeerId(peer)) = input.target
+                else {
+                    panic!("missing peer")
+                };
+                if input.keep_last_days == 7 {
+                    assert!(input.delete_reply_threads);
+                    assert_eq!(
+                        peer.r#type,
+                        Some(Type::User(proto::InputPeerUser { user_id: 42 }))
+                    );
+                    Ok(proto::rpc_result::Result::ClearChatHistory(
+                        Default::default(),
+                    ))
+                } else {
+                    assert_eq!(input.keep_last_days, 0);
+                    assert!(!input.delete_reply_threads);
+                    assert_eq!(
+                        peer.r#type,
+                        Some(Type::Chat(proto::InputPeerChat { chat_id: 8 }))
+                    );
+                    Err(inline_client::BackendError::new(
+                        ClientErrorCategory::PermissionDenied,
+                        "denied",
+                    ))
+                }
+            })
+        });
+        let client = InlineClient::builder().backend(backend).build().spawn();
+        client
+            .connect(ConnectRequest::new(AuthCredential::AccessToken {
+                token: AuthToken::try_new("token").unwrap(),
+            }))
+            .await
+            .unwrap();
+        let clear = |id, days, threads| {
+            SidecarCommand::ClearHistory(ClearHistoryRequest {
+                chat_id: InlineId::new(id),
+                keep_last_days: days,
+                delete_reply_threads: threads,
+            })
+        };
+        assert!(matches!(
+            handle_command(&client, clear(7, 7, true)).await,
+            Ok(SidecarResult::Empty)
+        ));
+        for (id, days) in [(7, -1), (7, 36501), (9, 0), (10, 0)] {
+            assert!(
+                handle_command(&client, clear(id, days, false))
+                    .await
+                    .is_err()
+            );
+        }
+        let err = handle_command(&client, clear(8, 0, false))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientRequestError::Backend(e) if e.category == ClientErrorCategory::PermissionDenied)
+        );
+    }
+
+    #[tokio::test]
     async fn chat_management_routes_dispatch_to_native_client() {
         let client = InlineClient::builder()
             .backend(InMemoryBackend::new())
@@ -2415,6 +3465,15 @@ mod tests {
             .unwrap();
 
         let requests = [
+            (
+                "/rpc/pin",
+                serde_json::to_vec(&PinMessageRequest {
+                    chat_id: InlineId::new(7),
+                    message_id: InlineId::new(11),
+                    unpin: false,
+                })
+                .unwrap(),
+            ),
             (
                 "/rpc/chat/participants/add",
                 serde_json::to_vec(&inline_client::AddChatParticipantRequest {

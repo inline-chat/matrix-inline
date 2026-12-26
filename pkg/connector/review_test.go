@@ -119,7 +119,10 @@ func TestMatrixReceiptRequiresExplicitMappedTarget(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/rpc/read" {
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"chunk":[{"event_id":"$read","type":"m.room.message","content":{"msgtype":"m.text","body":"x"}}]}`)
+			fmt.Fprint(w, `{"chunk":[
+				{"event_id":"$read","type":"m.room.message","content":{"msgtype":"m.text","body":"x"}},
+				{"event_id":"$notice","type":"m.room.message","sender":"@bridge:example.org","content":{"msgtype":"m.notice","body":"Pinned in Inline."}}
+			]}`)
 			return
 		}
 		calls.Add(1)
@@ -139,7 +142,7 @@ func TestMatrixReceiptRequiresExplicitMappedTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bridge.Bot = &fakeAppserviceIntent{api: &appservice.IntentAPI{Client: matrixClient}}
+	bridge.Bot = &fakeAppserviceIntent{MatrixAPI: bridge.Bot, api: &appservice.IntentAPI{Client: matrixClient}}
 	client := &InlineClient{UserLogin: &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: "42"}, Bridge: bridge}, Sidecar: sidecar.NewClient(server.URL), history: map[int64]int64{7: 10}, historyLoaded: map[int64]struct{}{7: {}}}
 	portal := testPortal("7")
 	portal.Receiver = "42"
@@ -363,7 +366,7 @@ func TestMatrixCaptionCanBeClearedWithoutReplacingAttachment(t *testing.T) {
 
 func TestBackfillRejectsIncompleteOrDuplicatePages(t *testing.T) {
 	message := sidecar.MessageRecord{ChatID: 7, MessageID: 11, SenderID: 1, Content: sidecar.MessageContent{Type: "text", Text: "message"}}
-	if _, _, err := (&InlineClient{}).backfillMessagesFromHistory(t.Context(), nil, []sidecar.MessageRecord{message, message}); err == nil {
+	if _, _, err := (&InlineClient{}).backfillMessagesFromHistory(t.Context(), testPortal("7"), []sidecar.MessageRecord{message, message}); err == nil {
 		t.Fatal("duplicate backfill identities accepted")
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -398,3 +401,52 @@ type fakeAppserviceIntent struct {
 }
 
 func (f *fakeAppserviceIntent) Matrix() *appservice.IntentAPI { return f.api }
+
+func TestThreadReceiptRequiresMatchingRootAndCoveredHistory(t *testing.T) {
+	b := newThreadBridge(t)
+	ctx := t.Context()
+	must := mustNoError(t)
+	b.rememberDialog(sidecar.DialogRecord{ChatID: 70, StructureKnown: true, ParentChatID: int64Ptr(7), ParentMessageID: int64Ptr(11)})
+	target := &database.Message{ID: "70/3", Room: b.room.PortalKey, ThreadRoot: "7/11", MXID: "$reply", SenderID: "7", Metadata: &MessageMetadata{}}
+	must(b.room.Bridge.DB.Message.Insert(ctx, target))
+	var reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc/read":
+			var req sidecar.ReadRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ChatID != 70 || req.MaxMessageID == nil || *req.MaxMessageID != 3 {
+				t.Errorf("wrong read %+v, %v", req, err)
+			}
+			reads.Add(1)
+			writeConnectorSidecarResult(t, w, "empty", struct{}{})
+		case "/rpc/history":
+			writeConnectorSidecarResult(t, w, "history", sidecar.HistoryPage{Messages: []sidecar.MessageRecord{textMessage(70, 2, 1000), textMessage(70, 3, 2000)}})
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"chunk":[{"event_id":"$reply","type":"m.room.message","content":{"msgtype":"m.text","body":"reply"}},{"event_id":"$root","type":"m.room.message","content":{"msgtype":"m.text","body":"main"}}]}`)
+		}
+	}))
+	t.Cleanup(server.Close)
+	mx, err := mautrix.NewClient(server.URL, "@bridge:example.org", "test-token")
+	must(err)
+	b.room.Bridge.Bot = &fakeAppserviceIntent{MatrixAPI: b.room.Bridge.Bot, api: &appservice.IntentAPI{Client: mx}}
+	b.Sidecar = sidecar.NewClient(server.URL)
+	receipt := func(root event.ThreadID) error {
+		return b.HandleMatrixReadReceipt(ctx, &bridgev2.MatrixReadReceipt{Portal: b.room, EventID: target.MXID, ExactMessage: target, Receipt: event.ReadReceipt{ThreadID: root}})
+	}
+	_ = receipt("$root")
+	if reads.Load() != 0 {
+		t.Error("a read crossed the missing reply")
+	}
+	b.rememberHistoryDelivered(70, 3)
+	for _, root := range []event.ThreadID{"main", "$other-root"} {
+		must(receipt(root))
+	}
+	if reads.Load() != 0 {
+		t.Error("an unrelated receipt marked a thread read")
+	}
+	must(receipt("$root"))
+	if reads.Load() != 1 {
+		t.Fatalf("got %d writes, want the exact child only", reads.Load())
+	}
+}

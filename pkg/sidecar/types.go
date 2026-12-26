@@ -8,7 +8,7 @@ import (
 const (
 	// ProtocolVersion is the sidecar command/event protocol version expected by
 	// this bridge.
-	ProtocolVersion = 7
+	ProtocolVersion = 8
 
 	// DefaultBaseURL is the loopback sidecar endpoint.
 	DefaultBaseURL = "http://127.0.0.1:29342"
@@ -99,10 +99,15 @@ type Failure struct {
 	Message  string `json:"message"`
 }
 
+type ErrorReason string
+
+const ReasonChildThreads ErrorReason = "ChildThreads"
+
 type Error struct {
-	Category          string  `json:"category"`
-	Message           string  `json:"message"`
-	RetryAfterSeconds *uint64 `json:"retry_after_seconds,omitempty"`
+	Reason            ErrorReason `json:"reason,omitempty"`
+	Category          string      `json:"category"`
+	Message           string      `json:"message"`
+	RetryAfterSeconds *uint64     `json:"retry_after_seconds,omitempty"`
 }
 
 func (err *Error) Error() string {
@@ -239,6 +244,21 @@ type UsersPage struct {
 	Complete bool         `json:"complete"`
 }
 
+type ChatSummariesRequest struct {
+	AfterChatID int64 `json:"after_chat_id"`
+}
+
+type ChatSummariesPage struct {
+	Threads         []ReplyThread      `json:"threads"`
+	Chats           []AutoDeletePeriod `json:"chats"`
+	NextAfterChatID int64              `json:"next_after_chat_id"`
+}
+
+type AutoDeletePeriod struct {
+	ChatID int64 `json:"chat_id"`
+	Period int32 `json:"period"` // Seconds, or zero when disabled.
+}
+
 type ChatStateRequest struct {
 	ChatID int64 `json:"chat_id"`
 }
@@ -313,6 +333,12 @@ type UpdateChatInfoRequest struct {
 	Emoji  *string `json:"emoji,omitempty"`
 }
 
+type ClearHistoryRequest struct {
+	ChatID             int64 `json:"chat_id"`
+	KeepLastDays       int32 `json:"keep_last_days"`
+	DeleteReplyThreads bool  `json:"delete_reply_threads"`
+}
+
 type DeleteChatRequest struct {
 	ChatID int64 `json:"chat_id"`
 }
@@ -370,6 +396,11 @@ type ReplyThreadAnchor struct {
 	ChatID          int64 `json:"chat_id"`
 	ParentChatID    int64 `json:"parent_chat_id"`
 	ParentMessageID int64 `json:"parent_message_id"`
+}
+
+type ReplyThread struct {
+	ReplyThreadAnchor
+	LastMessageID int64 `json:"last_message_id"`
 }
 
 // ReplyThreadAnchorResult has no anchor when the chat isn't a reply thread, or
@@ -572,10 +603,27 @@ type EditMessageRequest struct {
 	ExternalID *ExternalID           `json:"external_id,omitempty"`
 }
 
+type PressButtonRequest struct {
+	ChatID    int64  `json:"chat_id"`
+	MessageID int64  `json:"message_id"`
+	Code      string `json:"code"`
+}
+
+type PressButtonResult struct {
+	Label                string `json:"label"`
+	RequiresConfirmation bool   `json:"requires_confirmation"`
+}
+
 type DeleteMessageRequest struct {
 	ChatID     int64       `json:"chat_id"`
 	MessageID  int64       `json:"message_id"`
 	ExternalID *ExternalID `json:"external_id,omitempty"`
+}
+
+type PinMessageRequest struct {
+	ChatID    int64 `json:"chat_id"`
+	MessageID int64 `json:"message_id"`
+	Unpin     bool  `json:"unpin"`
 }
 
 type ReactRequest struct {
@@ -684,6 +732,8 @@ type ClientEvent struct {
 	TransactionChanged      *TransactionEvent
 	ChatUpserted            *ChatIDEvent
 	ChatDeleted             *ChatIDEvent
+	UserRemovedFromChat     *ChatIDEvent
+	UserAddedToChat         *ChatIDEvent
 	ChatParticipantsChanged *ChatIDEvent
 	UserUpserted            *UserIDEvent
 	SpaceUpserted           *SpaceIDEvent
@@ -738,6 +788,16 @@ func (evt *ClientEvent) UnmarshalJSON(data []byte) error {
 				return err
 			}
 			evt.ChatDeleted = &value
+		case "UserAddedToChat", "UserRemovedFromChat":
+			var value ChatIDEvent
+			if err := json.Unmarshal(payload, &value); err != nil {
+				return err
+			}
+			if typ == "UserAddedToChat" {
+				evt.UserAddedToChat = &value
+			} else {
+				evt.UserRemovedFromChat = &value
+			}
 		case "ChatParticipantsChanged":
 			var value ChatIDEvent
 			if err := json.Unmarshal(payload, &value); err != nil {
@@ -933,4 +993,28 @@ type BotPresenceChangedEvent struct {
 type NewMessageNotificationEvent struct {
 	Message MessageRecord `json:"message"`
 	Reason  string        `json:"reason"`
+}
+
+// MessageAcksRequest identifies one message in its source chat.
+type MessageAcksRequest struct {
+	ChatID    int64 `json:"chat_id"`
+	MessageID int64 `json:"message_id"`
+}
+
+type AcknowledgeMessageRequest struct {
+	ActorID int64 `json:"actor_id"`
+	MessageAcksRequest
+	Clear            bool  `json:"clear"`
+	ExpectedRevision int64 `json:"expected_revision"`
+}
+
+type MessageAck struct {
+	UserID   int64 `json:"user_id"`
+	Revision int64 `json:"revision"`
+	Cleared  bool  `json:"cleared"`
+}
+
+type MessageAcksResult struct {
+	Acks  []MessageAck `json:"acks"`
+	Users []UserRecord `json:"users"`
 }

@@ -21,7 +21,6 @@ var commandInlineRepairRoom = &commands.FullHandler{
 func fnInlineRepairRoom(ce *commands.Event) {
 	_, client := inlineCommandLogin(ce)
 	if client == nil {
-		ce.Reply("Your default login is not an Inline login.")
 		return
 	}
 	if len(ce.Args) < 1 || len(ce.Args) > 2 || (len(ce.Args) == 2 && ce.Args[1] != "apply") {
@@ -52,7 +51,7 @@ func (ic *InlineClient) repairRoomClassification(ctx context.Context, chatID int
 	if state.Deleted || state.Dialog == nil || state.Dialog.ChatID != chatID || !state.Dialog.StructureKnown || state.Dialog.Kind != sidecar.ConversationChat {
 		return "", fmt.Errorf("source has not confirmed an ordinary Inline conversation for this chat")
 	}
-	if !ic.shouldProjectDialog(*state.Dialog) {
+	if !ic.shouldProjectDialog(ctx, *state.Dialog) {
 		return "", fmt.Errorf("this Inline chat is excluded by the hidden chat setting")
 	}
 	if _, err := ic.Sidecar.ChatParticipants(ctx, sidecar.ChatParticipantsRequest{ChatID: chatID}); err != nil {

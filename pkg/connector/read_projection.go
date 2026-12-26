@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"time"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
@@ -142,10 +141,15 @@ func (ic *InlineClient) projectReadState(ctx context.Context, state *sidecar.Rea
 // readScope is one Inline chat in a Matrix room: the room's own chat, or a
 // thread in it. Inline tracks reads per chat; Matrix has one timeline for both.
 type readScope struct {
+	bot    id.UserID
 	key    networkid.PortalKey
 	chatID int64
 	// threadRoot is the event a thread hangs off. It's empty for the room's own chat.
 	threadRoot id.EventID
+}
+
+func (ic *InlineClient) newReadScope(key networkid.PortalKey, chatID int64, threadRoot id.EventID) readScope {
+	return readScope{bot: ic.UserLogin.Bridge.Bot.GetMXID(), key: key, chatID: chatID, threadRoot: threadRoot}
 }
 
 func (ic *InlineClient) readScopeForChat(ctx context.Context, chatID int64) (readScope, id.RoomID, error) {
@@ -155,7 +159,7 @@ func (ic *InlineClient) readScopeForChat(ctx context.Context, chatID int64) (rea
 		return readScope{}, "", err
 	}
 	if portal != nil && portal.MXID != "" {
-		return readScope{key: key, chatID: chatID}, portal.MXID, nil
+		return ic.newReadScope(key, chatID, ""), portal.MXID, nil
 	}
 	place, threaded, err := ic.savedThreadPlace(ctx, chatID)
 	if err != nil {
@@ -176,14 +180,22 @@ func (ic *InlineClient) readScopeForChat(ctx context.Context, chatID int64) (rea
 }
 
 func (ic *InlineClient) threadReadScope(ctx context.Context, key networkid.PortalKey, chatID int64, rootID networkid.MessageID) (readScope, error) {
-	root, err := ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, key.Receiver, rootID)
+	root, err := ic.matrixEventForMessage(ctx, key, rootID)
 	if err != nil {
 		return readScope{}, err
 	}
-	if root == nil || root.Room != key || root.MXID == "" || root.HasFakeMXID() {
+	if root == "" {
 		return readScope{}, errors.New("the thread's original message isn't in Matrix")
 	}
-	return readScope{key: key, chatID: chatID, threadRoot: root.MXID}, nil
+	return ic.newReadScope(key, chatID, root), nil
+}
+
+func (ic *InlineClient) matrixEventForMessage(ctx context.Context, key networkid.PortalKey, messageID networkid.MessageID) (id.EventID, error) {
+	msg, err := ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, key.Receiver, messageID)
+	if err != nil || msg == nil || msg.Room != key || msg.MXID == "" || msg.HasFakeMXID() {
+		return "", err
+	}
+	return msg.MXID, nil
 }
 
 type timelineSpot int
@@ -248,13 +260,16 @@ func writePrivateThreadRead(ctx context.Context, puppet *appservice.IntentAPI, r
 }
 
 func writePrivateReadMarkers(ctx context.Context, puppet *appservice.IntentAPI, room id.RoomID, target id.EventID) error {
+	// A receipt in /read_markers would also mark replies in every thread read.
+	if err := writePrivateThreadRead(ctx, puppet, room, id.EventID(event.ReadReceiptThreadMain), target); err != nil {
+		return err
+	}
 	extra := map[string]any{}
 	puppet.AddDoublePuppetValue(extra)
 	// Bypass ASIntent.MarkRead: it sends a public receipt and can also clear
 	// marked-unread. These private markers leave the user's unread flag alone.
 	return puppet.SetReadMarkers(ctx, room, &mautrix.ReqSetReadMarkers{
-		ReadPrivate: target, FullyRead: target,
-		BeeperReadPrivateExtra: extra, BeeperFullyReadExtra: extra,
+		FullyRead: target, BeeperFullyReadExtra: extra,
 	})
 }
 
@@ -268,15 +283,17 @@ func (ic *InlineClient) verifySourceReadReceipt(ctx context.Context, msg *bridge
 	if ic.UserLogin.Bridge == nil || ic.UserLogin.Bridge.DB == nil {
 		return 0, errors.New("source read coverage is unavailable")
 	}
-	// A thread has no history walk of its own. It's caught up from its original
-	// message before anything newer is delivered.
-	covered := int64(math.MaxInt64)
-	if scope.threadRoot == "" {
-		checkpoint, err := ic.loadHistoryCheckpoint(ctx, scope.chatID)
-		if err != nil {
+	covered, err := ic.loadHistoryCheckpoint(ctx, scope.chatID)
+	if err != nil {
+		return 0, err
+	}
+	if covered < messageID && scope.threadRoot != "" {
+		// A live reply can beat the next catch-up pass. Prove a short gap
+		// against Inline without delivering anything on the reader's behalf.
+		if err := ic.verifyThreadReadGap(ctx, scope, msg.ExactMessage.ThreadRoot, covered, messageID); err != nil {
 			return 0, err
 		}
-		covered = checkpoint
+		covered = messageID
 	}
 	if covered < messageID {
 		return 0, errors.New("source read awaits completed history delivery")
@@ -308,6 +325,42 @@ func (ic *InlineClient) verifySourceReadReceipt(ctx context.Context, msg *bridge
 	return readTo, nil
 }
 
+// A receipt is safe only when every surviving reply between the delivery
+// checkpoint and the target has a real event in this exact thread. One page is
+// the limit. A larger gap must wait for the background history walk.
+func (ic *InlineClient) verifyThreadReadGap(ctx context.Context, scope readScope, root networkid.MessageID, after, target int64) error {
+	req := sidecar.HistoryRequest{ChatID: scope.chatID, Limit: new(uint32(threadHistoryPage))}
+	if target < 1<<31-1 {
+		req.BeforeMessageID = new(target + 1)
+	}
+	page, err := ic.Sidecar.History(ctx, req)
+	if err != nil {
+		return fmt.Errorf("check thread read history: %w", err)
+	}
+	seenTarget, oldest := false, target
+	for _, msg := range page.Messages {
+		if msg.ChatID != scope.chatID || msg.MessageID <= 0 || msg.MessageID > target {
+			return errors.New("invalid thread read history")
+		}
+		oldest = min(oldest, msg.MessageID)
+		if msg.MessageID <= after {
+			continue
+		}
+		mapped, err := ic.bridgedMessage(ctx, makeMessageID(scope.chatID, msg.MessageID))
+		if err != nil {
+			return err
+		}
+		if mapped == nil || mapped.Room != scope.key || mapped.ThreadRoot != root || mapped.MXID == "" || mapped.HasFakeMXID() {
+			return errors.New("thread read awaits completed history delivery")
+		}
+		seenTarget = seenTarget || msg.MessageID == target
+	}
+	if !seenTarget || (page.HasMore && oldest > after+1) {
+		return errors.New("thread read awaits completed history delivery")
+	}
+	return nil
+}
+
 // A source receipt reads every source ID up to its target. All of those messages
 // must therefore already be delivered, and none may occur after the explicitly
 // read Matrix event. Timestamp and source-ID order cannot prove Matrix order.
@@ -328,6 +381,9 @@ func verifiedSourceReadReceipt(ctx context.Context, timeline []*event.Event, sco
 			return 0, false, err
 		}
 		if mapped == nil {
+			if scope.skipUnmapped(evt) {
+				continue
+			}
 			transparent, err := verifiedTimelineEdit(ctx, evt, scope.key, seenSenders, lookup)
 			if err != nil {
 				return 0, false, err
@@ -362,6 +418,12 @@ func verifiedSourceReadReceipt(ctx context.Context, timeline []*event.Event, sco
 		}
 	}
 	return readTo, found, nil
+}
+
+// Bridge commands are redacted and their replies come from the bot. Both
+// markers survive encryption, where the command text isn't available.
+func (scope readScope) skipUnmapped(evt *event.Event) bool {
+	return evt.Unsigned.RedactedBecause != nil || (scope.bot != "" && evt.Sender == scope.bot)
 }
 
 // An authenticated plaintext replacement from the original Matrix sender does
@@ -439,6 +501,9 @@ func verifiedReadPrefix(ctx context.Context, timeline []*event.Event, scope read
 			return "", err
 		}
 		if mapped == nil {
+			if scope.skipUnmapped(evt) {
+				continue
+			}
 			transparent, err := verifiedTimelineEdit(ctx, evt, scope.key, seenSenders, lookup)
 			if err != nil {
 				return "", err
