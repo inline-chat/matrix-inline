@@ -6,7 +6,6 @@ import (
 	"sort"
 
 	"maunium.net/go/mautrix/bridgev2/commands"
-	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
@@ -23,7 +22,7 @@ func fnInlineOpenReplies(ce *commands.Event) {
 	if target == nil {
 		return
 	}
-	answer, err := target.client.openReplies(ce.Ctx, target.portal.MXID, target.row, target.chatID, target.messageID)
+	answer, err := target.client.openReplies(ce.Ctx, target, ce.Portal == nil)
 	if isFinalInlineError(err) {
 		answer = noReplies
 	} else if err != nil {
@@ -33,7 +32,8 @@ func fnInlineOpenReplies(ce *commands.Event) {
 	target.reply(ce, answer)
 }
 
-func (ic *InlineClient) openReplies(ctx context.Context, room id.RoomID, row *database.Message, parent, messageID int64) (string, error) {
+func (ic *InlineClient) openReplies(ctx context.Context, target *commandTarget, management bool) (string, error) {
+	parent, messageID, row := target.chatID, target.messageID, target.row
 	if !ic.IsLoggedIn() {
 		return "Your Inline account isn't connected. If it doesn't reconnect, log in again through the bridge bot.", nil
 	}
@@ -44,6 +44,13 @@ func (ic *InlineClient) openReplies(ctx context.Context, room id.RoomID, row *da
 	child := msg.Metadata.ReplyThread.ChatID
 	if child <= 0 || child == parent || ic.removedFromChat(parent) || ic.removedFromChat(child) {
 		return noReplies, nil
+	}
+	// The original and the child must still point at one another. A
+	// detached or reassigned child cannot be opened through a stale link.
+	matched, err := ic.Sidecar.ReplyThreadAnchor(ctx, sidecar.ReplyThreadAnchorRequest{ChatID: child})
+	anchor := sidecar.ReplyThreadAnchor{ChatID: child, ParentChatID: parent, ParentMessageID: messageID}
+	if err != nil || matched == nil || matched.Anchor == nil || *matched.Anchor != anchor {
+		return noReplies, err
 	}
 	exists, err := ic.hasMatrixRoom(ctx, child)
 	if err != nil {
@@ -56,7 +63,6 @@ func (ic *InlineClient) openReplies(ctx context.Context, room id.RoomID, row *da
 			return "", err
 		}
 		if len(bridged) == 0 {
-			anchor := sidecar.ReplyThreadAnchor{ChatID: child, ParentChatID: parent, ParentMessageID: messageID}
 			place, err = ic.placeReplyThread(ctx, chatPlace{key: ic.portalKeyForChat(child)}, anchor)
 			if err != nil {
 				return "", err
@@ -64,13 +70,21 @@ func (ic *InlineClient) openReplies(ctx context.Context, room id.RoomID, row *da
 		}
 		if place.threaded() {
 			_, err := ic.Sidecar.ChatParticipants(ctx, sidecar.ChatParticipantsRequest{ChatID: child})
-			return "Replies to that message belong in its thread: " + room.EventURI(row.MXID).MatrixToURL(), err
+			return "Replies to that message belong in its thread: " + target.portal.MXID.EventURI(row.MXID).MatrixToURL(), err
 		}
 	}
 	if ic.dmOnly {
 		return noReplies, nil
 	}
-	return ic.openReplyRoom(ctx, child, exists)
+	room, err := ic.openReplyRoom(ctx, child, exists)
+	if err != nil || room == "" {
+		return noReplies, err
+	}
+	// A child's audience can differ from its parent's, now or later.
+	if management {
+		return "Replies to that message are in their own room: " + room.URI().MatrixToURL(), nil
+	}
+	return "Opened the replies. Look for a separate room or invitation in Matrix.", nil
 }
 
 func markReplyRoomOpened(meta *PortalMetadata) bool {
@@ -89,13 +103,13 @@ func (ic *InlineClient) isReplyRoomMember(ctx context.Context, room id.RoomID) (
 	return member != nil && (member.Membership == event.MembershipJoin || member.Membership == event.MembershipInvite), err
 }
 
-func (ic *InlineClient) openReplyRoom(ctx context.Context, child int64, exists bool) (string, error) {
+func (ic *InlineClient) openReplyRoom(ctx context.Context, child int64, exists bool) (id.RoomID, error) {
 	replies, more, err := ic.recentReplyHistory(ctx, child)
 	if err != nil {
 		return "", err
 	}
 	if !exists && len(replies) == 0 {
-		return noReplies, nil
+		return "", nil
 	}
 	if !exists {
 		dialog, _, err := ic.dialogState(ctx, child)
@@ -123,7 +137,7 @@ func (ic *InlineClient) openReplyRoom(ctx context.Context, child int64, exists b
 			return "", err
 		}
 		if !joined {
-			return noReplies, nil
+			return "", nil
 		}
 	}
 	if err = ic.updateThreadMetadata(ctx, child, markReplyRoomOpened); err != nil {
@@ -143,7 +157,7 @@ func (ic *InlineClient) openReplyRoom(ctx context.Context, child int64, exists b
 	if err := ic.deliverReplyHistory(ctx, child, replies, more); err != nil {
 		return "", err
 	}
-	return "Replies to that message are in their own room: " + room.MXID.URI().MatrixToURL(), nil
+	return room.MXID, nil
 }
 
 func (ic *InlineClient) deliverReplyHistory(ctx context.Context, child int64, replies []sidecar.MessageRecord, more bool) error {

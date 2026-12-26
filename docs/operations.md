@@ -147,7 +147,9 @@ The bridge checks membership and Inline access. It refuses thread fallbacks,
 redirected commands and shared rooms. If the bridge cannot decrypt an event
 again, use a link in the management room.
 
-An existing Matrix thread gets a link. A separate reply room can open with
+An existing Matrix thread gets a link to its root. Only the private management
+room gets a link to a separate room. Commands in the parent just confirm
+that the room opened. A separate reply room can open with
 up to 20 recent replies. A partial fetch leaves earlier history eligible for
 recovery. Only the selected room is included under `exclude` while you remain
 joined or invited. Leaving the room ends the exception. Under `dm_only` the

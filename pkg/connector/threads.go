@@ -207,9 +207,10 @@ func (ic *InlineClient) findReplyThread(ctx context.Context, chatID int64, dialo
 		return nil, true, fmt.Errorf("find what Inline chat %d replies to: %w", chatID, err)
 	}
 	if err == nil && result.Anchor != nil && result.Anchor.ParentChatID > 0 && result.Anchor.ParentMessageID > 0 && result.Anchor.ParentChatID != chatID {
-		found := *result.Anchor
-		found.ChatID = chatID
-		return &found, true, ic.rememberReplyThread(ctx, found)
+		if result.Anchor.ChatID != chatID {
+			return nil, true, errors.New("Inline thread lookup returned a different child")
+		}
+		return result.Anchor, true, ic.rememberReplyThread(ctx, *result.Anchor)
 	}
 	ic.rememberThreadLookupFailed(chatID)
 	return nil, true, nil

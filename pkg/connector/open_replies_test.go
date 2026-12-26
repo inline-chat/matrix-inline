@@ -143,7 +143,7 @@ func TestOpenRepliesDuringRoomCreation(t *testing.T) {
 		b.inline.messages[80] = append(b.inline.messages[80], textMessage(80, 2, 2200))
 	}
 	const room id.RoomID = "!80:example.org"
-	sent := b.openByReply("$sent1", "$root", "Replies to that message are in their own room: "+room.URI().MatrixToURL())
+	sent := b.openByReply("$sent1", "$root", "Opened the replies. Look for a separate room or invitation in Matrix.")
 	if len(sent) != 2 || sent[0].room != room || sent[0].message.Body != "80/1" || sent[1].room != room || sent[1].message.Body != "80/2" {
 		t.Fatalf("expected both replies in the new room, got %+v", sent)
 	}
@@ -169,7 +169,7 @@ func TestOpenRepliesOnlySelectedChat(t *testing.T) {
 			b.inline.takeCalls()
 			var sent []sentEvent
 			if name == "by reply" {
-				sent = b.openByReply("$sent1", "$root", "Replies to that message are in their own room: "+id.RoomID("!80:example.org").URI().MatrixToURL())
+				sent = b.openByReply("$sent1", "$root", "Opened the replies. Look for a separate room or invitation in Matrix.")
 			} else {
 				sent = b.openReplies(managementRoom, "$sent1")
 				if len(sent) != 2 || sent[1].room != managementRoom || !strings.Contains(sent[1].message.Body, sent[0].room.URI().MatrixToURL()) {
@@ -514,5 +514,25 @@ func TestHiddenRepliesStopAfterLeavingOpenedRoom(t *testing.T) {
 	b.stored(textMessage(80, 2, 2200))
 	if sent := b.matrix.out.take(); len(sent) != 0 || b.matrix.out.invitedRoom != "" || b.shouldProjectDialog(t.Context(), b.inline.dialogs[80]) {
 		t.Fatalf("continued opened-room sync after leaving: %d messages, invite %s", len(sent), b.matrix.out.invitedRoom)
+	}
+}
+
+func TestOpenRepliesNeedsMatchingChildAndParent(t *testing.T) {
+	for _, anchor := range []sidecar.ReplyThreadAnchor{
+		{ChatID: 81, ParentChatID: 70, ParentMessageID: 1},
+		{ChatID: 80, ParentChatID: 71, ParentMessageID: 1},
+		{ChatID: 80, ParentChatID: 70, ParentMessageID: 2},
+		{},
+	} {
+		b := nestedReplies(t)
+		if anchor.ChatID == 0 {
+			delete(b.inline.anchors, 80)
+		} else {
+			b.inline.anchors[80] = anchor
+		}
+		b.wantNotice(b.openReplies(managementRoom, "$sent1"), managementRoom, noReplies)
+		if exists, err := b.hasMatrixRoom(t.Context(), 80); err != nil || exists {
+			t.Fatalf("opened a room for mismatched anchor %+v", anchor)
+		}
 	}
 }

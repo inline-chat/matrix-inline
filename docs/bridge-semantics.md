@@ -119,7 +119,9 @@ client decides which threads notify.
 Choose **Reply** on the original message and send `!inline inline-open-replies`
 or send `inline-open-replies <message link>` to the bridge bot. For a Matrix
 thread the bot returns the original message link. Otherwise it can open a
-separate room for just that reply chat after checking access. It never follows
+separate room for just that reply chat after checking access and verifying
+both directions of the reply link. A separate room's link appears only in
+the private management room. The bridge never follows
 a thread on your behalf. An inaccessible or missing chat gets the same answer.
 
 Opening a separate room starts with up to 20 recent replies. A partial page
