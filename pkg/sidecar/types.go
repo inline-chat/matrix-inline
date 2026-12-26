@@ -728,6 +728,7 @@ type EventAckResponse struct {
 type ClientEvent struct {
 	Type string
 
+	ReconcileRequired       *ReconcileRequiredEvent
 	StatusChanged           *StatusChangedEvent
 	TransactionChanged      *TransactionEvent
 	ChatUpserted            *ChatIDEvent
@@ -764,6 +765,15 @@ func (evt *ClientEvent) UnmarshalJSON(data []byte) error {
 	for typ, payload := range raw {
 		evt.Type = typ
 		switch typ {
+		case "ReconcileRequired":
+			var value ReconcileRequiredEvent
+			if err := json.Unmarshal(payload, &value); err != nil {
+				return err
+			}
+			if value.EventBytes <= maxEventBytes {
+				return fmt.Errorf("invalid oversized event length %d", value.EventBytes)
+			}
+			evt.ReconcileRequired = &value
 		case "StatusChanged":
 			var value StatusChangedEvent
 			if err := json.Unmarshal(payload, &value); err != nil {
@@ -903,6 +913,10 @@ func (evt *ClientEvent) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	return fmt.Errorf("Inline sidecar event did not contain a variant")
+}
+
+type ReconcileRequiredEvent struct {
+	EventBytes uint64 `json:"event_bytes"`
 }
 
 type StatusChangedEvent struct {

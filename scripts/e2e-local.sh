@@ -820,6 +820,12 @@ function fixture_check {
 	echo "==> Pushing fixture realtime inbound message"
 	inbound_text="fixture realtime inbound $(date +%s)"
 	wait_for_fixture_event_clients 1
+	# Exercise delivery through Synapse on both sides of the WebSocket
+	# library's 32 KiB default. Check the prefix and Matrix's size notice.
+	local large_prefix="large inline $(date +%s) "
+	fixture_push_message 101 "${large_prefix}$(printf '%034000d' 0)"
+	wait_for_room_message_body "${token}" "${dm_room}" "${large_prefix}"
+	wait_for_room_message_body "${token}" "${dm_room}" "message cut off, open Inline to read the rest"
 	fixture_push_message 101 "${inbound_text}"
 	wait_for_room_message_body "${token}" "${dm_room}" "${inbound_text}"
 

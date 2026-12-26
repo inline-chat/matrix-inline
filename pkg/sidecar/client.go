@@ -18,6 +18,10 @@ import (
 	"github.com/coder/websocket"
 )
 
+// Keep this in sync with EVENT_MESSAGE_LIMIT in the Rust adapter. One
+// event includes JSON escaping, formatting and metadata, not just text.
+const maxEventBytes = 8 << 20
+
 type Client struct {
 	BaseURL          string
 	HTTP             *http.Client
@@ -439,6 +443,7 @@ func (c *Client) EventsAfterGeneration(ctx context.Context, namespace, generatio
 		}
 		return nil, err
 	}
+	conn.SetReadLimit(maxEventBytes)
 	return &EventStream{conn: conn}, nil
 }
 

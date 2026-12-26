@@ -809,3 +809,40 @@ func TestHTTPErrorKeepsTheAdapterErrorCategory(t *testing.T) {
 		t.Fatalf("error = %v, want status and body excerpt", err)
 	}
 }
+
+func TestLiveEventReaderDeliversLargeMessageAndNextSequence(t *testing.T) {
+	// All 100,000 UTF-16 units are legal. JSON escaping, non-ASCII text and
+	// entities all contribute to the WebSocket size.
+	texts := []string{strings.Repeat("x", 34000), strings.Repeat("🟢", 50000), strings.Repeat("\u0001", 100000), "next"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		for i, body := range texts {
+			text, _ := json.Marshal(body)
+			payload := fmt.Sprintf(`{"protocol_version":%d,"session_namespace":"test","generation":"g","sequence":%d,"reliability":"Lossless","event":{"MessageStored":{"message":{"chat_id":7,"message_id":%d,"sender_id":2,"content":{"type":"text","text":%s}}}}}`, ProtocolVersion, i+1, i+1, text)
+			if err := conn.Write(r.Context(), websocket.MessageText, []byte(payload)); err != nil {
+				return
+			}
+		}
+		conn.Close(websocket.StatusNormalClosure, "done")
+	}))
+	defer server.Close()
+	stream, err := NewClient(server.URL).WithSessionNamespace("test").EventsAfterGeneration(t.Context(), "test", "g", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close(websocket.StatusNormalClosure, "done")
+	for i, want := range texts {
+		got, err := stream.Recv(t.Context())
+		if err != nil {
+			t.Fatalf("sequence %d: %v", i+1, err)
+		}
+		if got.Sequence == nil || *got.Sequence != uint64(i+1) || got.Event.MessageStored == nil || got.Event.MessageStored.Message.Content.Text != want {
+			t.Fatalf("wrong sequence or truncated content at %d", i+1)
+		}
+	}
+}

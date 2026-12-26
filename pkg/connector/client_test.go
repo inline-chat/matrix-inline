@@ -1722,3 +1722,65 @@ func TestBackfillMappedMediaOverlap(t *testing.T) {
 	mustNoError(t)(err)
 	b.wantBackfill(unseen)
 }
+
+func TestOversizedEventRecoveryDoesNotAcknowledgeBeforeDelivery(t *testing.T) {
+	b := newThreadBridge(t)
+	ctx := t.Context()
+	b.storeNamespace, b.sidecarEventGeneration = "fixture", "test-generation"
+	acked := make(chan uint64, 5)
+	failOnce := true
+	msg := textMessage(7, 12, 2000)
+	msg.Content.Text = strings.Repeat("🟢", 50_000)
+	b.inline.messages[7] = []sidecar.MessageRecord{msg}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc/events/ack":
+			var ack sidecar.EventAckRequest
+			if err := json.NewDecoder(r.Body).Decode(&ack); err != nil || ack.SessionNamespace != "fixture" || ack.Generation != "test-generation" {
+				t.Errorf("ack %+v, %v", ack, err)
+			}
+			acked <- ack.Sequence
+			_ = json.NewEncoder(w).Encode(sidecar.EventAckResponse{Generation: ack.Generation, AcknowledgedSequence: ack.Sequence})
+		case "/rpc/dialogs":
+			if failOnce {
+				failOnce = false
+				http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			writeConnectorSidecarResult(t, w, "dialogs", sidecar.DialogsPage{})
+		case "/rpc/state/account":
+			writeConnectorSidecarResult(t, w, "account_state", sidecar.AccountStateSnapshot{})
+		default:
+			b.inline.ServeHTTP(w, r)
+		}
+	}))
+	defer server.Close()
+	b.Sidecar = sidecar.NewClient(server.URL).WithSessionNamespace("fixture")
+	receive := func(sequence uint64, body string) error {
+		var evt sidecar.ClientEvent
+		if err := json.Unmarshal([]byte(body), &evt); err != nil {
+			t.Fatal(err)
+		}
+		return b.handleSequencedSidecarEvent(ctx, &sidecar.EventEnvelope{SessionNamespace: "fixture", Generation: "test-generation", Reliability: sidecar.EventLossless, Sequence: &sequence, Event: evt})
+	}
+	const reconcile = `{"ReconcileRequired":{"event_bytes":8388609}}`
+	if err := receive(1, reconcile); err == nil || b.lastSidecarSequence != 0 || len(acked) > 0 {
+		t.Fatalf("reconciliation failure advanced the cursor: %d / %v", b.lastSidecarSequence, err)
+	}
+	mustNoError(t)(receive(1, reconcile))
+	const upsert = `{"MessageUpserted":{"chat_id":7,"message_id":12}}`
+	b.inline.historyError = func(sidecar.HistoryRequest) string { return "Unavailable" }
+	if err := receive(2, upsert); err == nil || b.lastSidecarSequence != 1 || len(acked) != 1 {
+		t.Fatalf("failed lookup advanced the cursor: %d / %v", b.lastSidecarSequence, err)
+	}
+	b.inline.historyError = nil
+	mustNoError(t)(receive(2, upsert))
+	mustNoError(t)(receive(3, `{"MessageStored":{"message":{"chat_id":7,"message_id":13,"sender_id":7,"timestamp":2001,"content":{"type":"text","text":"next"}}}}`))
+	sent := b.matrix.out.take()
+	if len(sent) != 2 || !strings.HasPrefix(sent[0].message.Body, "🟢") || !strings.HasSuffix(sent[0].message.Body, matrixTextCutOffNotice) || sent[1].message.Body != "next" {
+		t.Fatalf("expected a long Matrix message with notice, then the short message, got %d events", len(sent))
+	}
+	if b.lastSidecarSequence != 3 || len(acked) != 3 || <-acked != 1 || <-acked != 2 || <-acked != 3 {
+		t.Fatalf("expected one acknowledgement per delivered sequence through 3, at %d", b.lastSidecarSequence)
+	}
+}

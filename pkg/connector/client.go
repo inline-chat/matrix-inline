@@ -2835,6 +2835,14 @@ func (ic *InlineClient) handleSidecarEvent(ctx context.Context, envelope *sideca
 		return nil
 	}
 	switch envelope.Event.Type {
+	case "ReconcileRequired":
+		if envelope.Event.ReconcileRequired == nil || envelope.Sequence == nil || envelope.Reliability != sidecar.EventLossless {
+			return errors.New("malformed Inline reconciliation request")
+		}
+		// The caller persists and acknowledges this sequence only after
+		// reconciliation succeeds. Events after it still arrive normally.
+		ic.loginLog().Warn().Uint64("event_bytes", envelope.Event.ReconcileRequired.EventBytes).Uint64("sequence", *envelope.Sequence).Msg("Reconciling oversized Inline event")
+		return ic.reconcileSidecarState(ctx)
 	case "StatusChanged":
 		if envelope.Event.StatusChanged == nil {
 			return errors.New("malformed StatusChanged sidecar event")
