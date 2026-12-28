@@ -622,7 +622,9 @@ func TestRateLimitRetryDelayUsesTypedHint(t *testing.T) {
 }
 
 func TestMatrixChatManagementCallsSidecar(t *testing.T) {
-	dialog := sidecar.DialogRecord{ChatID: 7, Title: stringPtr("Launch"), Emoji: stringPtr("🚀")}
+	dialog := sidecar.DialogRecord{ChatID: 7, Emoji: stringPtr("🚀")}
+	inline := &fakeInline{t: t, dialogs: map[int64]sidecar.DialogRecord{7: dialog}}
+	var failLookup bool
 	var updated sidecar.UpdateChatInfoRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -642,6 +644,13 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 			if request.ChatID != 7 || request.Mode == nil || *request.Mode != sidecar.DialogNotificationNone {
 				t.Fatalf("notification request = %#v, want chat 7 none", request)
 			}
+		case "/rpc/state/chat":
+			if failLookup {
+				http.Error(w, "unknown chat", http.StatusNotFound)
+				return
+			}
+			inline.ServeHTTP(w, r)
+			return
 		case "/rpc/chat/info":
 			if err := json.NewDecoder(r.Body).Decode(&updated); err != nil {
 				t.Errorf("decode update chat request: %v", err)
@@ -696,24 +705,36 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 		t.Fatalf("HandleMute() error = %v", err)
 	}
 	for _, test := range []struct {
-		name, cachedEmoji, input, wantName, wantTitle, wantEmoji, wantErr string
+		name, cachedEmoji, oldName, input, wantTitle, wantEmoji, wantErr string
+		failLookup                                                       bool
 	}{
-		{"uncached", "", "🚀 Renamed", "🚀 Renamed", "Renamed", "🚀", ""},
-		{"whitespace", "", " \t ", "", "", "", "cannot be empty"},
-		{"cached", "🚀", " 🚀 Renamed ", "🚀 Renamed", "Renamed", "🚀", ""},
-		{"change emoji", "🚀", "🌲 Launch", "🌲 Launch", "Launch", "🌲", ""},
-		{"no prefix", "🚀", " Renamed ", "Renamed", "Renamed", "", ""},
-		{"no space", "🚀", "🚀Renamed", "🚀Renamed", "Renamed", "🚀", ""},
-		{"caret after emoji", "🚀", "🚀^Renamed", "🚀^Renamed", "^Renamed", "🚀", ""},
-		{"skin tone", "👍", "👍🏽 Renamed", "👍🏽 Renamed", "Renamed", "👍🏽", ""},
-		{"joined emoji", "👨", "👨‍💻 Renamed", "👨‍💻 Renamed", "Renamed", "👨‍💻", ""},
-		{"flag", "🚀", "🇨🇦 Launch", "🇨🇦 Launch", "Launch", "🇨🇦", ""},
-		{"keycap", "🚀", "1️⃣ Launch", "1️⃣ Launch", "Launch", "1️⃣", ""},
-		{"number", "🚀", "1 Launch", "1 Launch", "1 Launch", "", ""},
-		{"two emoji", "🚀", "🌲🚀 Launch", "🌲🚀 Launch", "🚀 Launch", "🌲", ""},
-		{"emoji only", "🚀", "🚀", "", "", "", "cannot be empty"},
+		{"uncached", "", "🚀 Launch", "🚀 Renamed", "Renamed", "", "", false},
+		{"lookup failure", "", "🚀 Launch", "🚀 Renamed", "", "", "fetch Inline chat 7 state", true},
+		{"whitespace with lookup failure", "", "🚀 Launch", " \t ", "", "", "cannot be empty", true},
+		{"cached", "🚀", "🚀 Launch", " 🚀 Renamed ", "Renamed", "", "", false},
+		{"no prefix", "🚀", "🚀 Launch", " Renamed ", "Renamed", "", "", false},
+		{"no space", "🚀", "🚀 Launch", "🚀Renamed", "Renamed", "", "", false},
+		{"caret after emoji", "🚀", "🚀 Launch", "🚀^Renamed", "^Renamed", "", "", false},
+		{"emoji only", "🚀", "🚀 Launch", "🚀", "", "", "cannot be empty", false},
+		{"unchanged prefix", "🚀", "🔥 Hotfix", "🔥 Hotfix done", "🔥 Hotfix done", "", "", false},
+		{"stored pair", "🌲🚀", "🌲🚀 Launch", "🌲🚀 Roadmap", "Roadmap", "", "", false},
+		{"change emoji", "🚀", "🚀 Launch", "🌲 Launch", "Launch", "🌲", "", false},
+		{"change back", "🚀", "🌲 Launch", "🚀 Launch", "Launch", "🚀", "", false},
+		{"skin tone", "👍", "👍 Launch", "👍🏽 Renamed", "Renamed", "👍🏽", "", false},
+		{"joined emoji", "👨", "👨 Launch", "👨‍💻 Renamed", "Renamed", "👨‍💻", "", false},
+		{"flag", "🚀", "🚀 Launch", "🇨🇦 Launch", "Launch", "🇨🇦", "", false},
+		{"keycap", "🚀", "🚀 Launch", "1️⃣ Launch", "Launch", "1️⃣", "", false},
+		{"unqualified keycap", "🚀", "🚀 Launch", "1⃣ Launch", "Launch", "1⃣", "", false},
+		{"copyright emoji", "🚀", "🚀 Launch", "©️ Launch", "Launch", "©️", "", false},
+		{"text symbol", "🚀", "🚀 Launch", "ℹ Help", "ℹ Help", "", "", false},
+		{"number", "🚀", "🚀 Launch", "1 Launch", "1 Launch", "", "", false},
+		{"joiner", "🚀", "🚀 Launch", "\u200dLaunch", "\u200dLaunch", "", "", false},
+		{"two emoji", "🚀", "🚀 Launch", "🌲🚀 Launch", "🚀 Launch", "🌲", "", false},
+		{"emoji title", "🚀", "🎉", "🔥", "🔥", "", "", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			failLookup = test.failLookup
+			wantName := strings.TrimSpace(test.input)
 			client := &InlineClient{Sidecar: ic.Sidecar}
 			synced := dialog
 			if test.cachedEmoji != "" {
@@ -722,6 +743,7 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 			}
 			updated = sidecar.UpdateChatInfoRequest{}
 			room := testPortal("7")
+			room.Name = test.oldName
 			changed, err := client.HandleMatrixRoomName(context.Background(), &bridgev2.MatrixRoomName{
 				MatrixEventBase: bridgev2.MatrixEventBase[*event.RoomNameEventContent]{
 					Portal:  room,
@@ -734,8 +756,8 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || !changed || room.Name != test.wantName || !room.NameSet {
-				t.Fatalf("rename = %v, %v, name %q/%v; want %q set", changed, err, room.Name, room.NameSet, test.wantName)
+			if err != nil || !changed || room.Name != wantName || !room.NameSet {
+				t.Fatalf("rename = %v, %v, name %q/%v; want %q set", changed, err, room.Name, room.NameSet, wantName)
 			}
 			synced.Title = updated.Title
 			wantIcon := optionalStringValue(synced.Emoji)

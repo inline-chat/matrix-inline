@@ -32,6 +32,9 @@ link even on an existing hidden room. A temporary failure preserves the link.
 This cleanup does not invite the user back. Hidden dialogs remain excluded
 by default.
 
+If you change the leading emoji in a Matrix room name and leave text after
+it, Inline uses the new emoji as the chat icon and the text as the title.
+
 User-authored Matrix topics are preserved. An [auto-delete](#auto-delete)
 change in these rooms appears in a separate notice. Pending child context and workspace
 links retry in bounded passes even when the room is idle. Workspace Spaces are
