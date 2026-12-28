@@ -384,12 +384,12 @@ func (ic *InlineClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) 
 func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
 	features := &event.RoomFeatures{
 		// Clients cache features by ID: bump the date when they change.
-		ID:            "chat.inline.capabilities.2026_12_26_1+dm",
+		ID:            "chat.inline.capabilities.2026_12_28_1+dm",
 		MaxTextLength: maxInlineTextUTF16Units,
 		Formatting: event.FormattingFeatureMap{
 			event.FmtBold: event.CapLevelFullySupported, event.FmtItalic: event.CapLevelFullySupported, event.FmtUnderline: event.CapLevelFullySupported, event.FmtStrikethrough: event.CapLevelFullySupported, event.FmtInlineCode: event.CapLevelFullySupported, event.FmtCodeBlock: event.CapLevelFullySupported, event.FmtSyntaxHighlighting: event.CapLevelFullySupported, event.FmtInlineLink: event.CapLevelFullySupported, event.FmtUserLink: event.CapLevelPartialSupport,
 			event.FmtBlockquote: event.CapLevelFullySupported,
-			event.FmtTable:      event.CapLevelPartialSupport, event.FmtCustomEmoji: event.CapLevelPartialSupport,
+			event.FmtTable:      event.CapLevelPartialSupport, event.FmtCustomEmoji: event.CapLevelPartialSupport, event.FmtSuperscript: event.CapLevelPartialSupport,
 			// Lists become written markers and headings bold lines.
 			event.FmtUnorderedList: event.CapLevelPartialSupport, event.FmtOrderedList: event.CapLevelPartialSupport, event.FmtListStart: event.CapLevelPartialSupport, event.FmtHeaders: event.CapLevelPartialSupport,
 		},
@@ -482,7 +482,7 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 		MarkAsUnread:         true,
 	}
 	if portal != nil && portal.OtherUserID == "" {
-		features.ID = "chat.inline.capabilities.2026_12_26_1+group"
+		features.ID = "chat.inline.capabilities.2026_12_28_1+group"
 		features.State = event.StateFeatureMap{
 			event.StateRoomName.Type: {Level: event.CapLevelFullySupported},
 		}

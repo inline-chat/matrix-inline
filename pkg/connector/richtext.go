@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
@@ -127,6 +128,65 @@ func rewriteLinkLabel(node *xhtml.Node, link string, messageLink func(string) st
 	}
 }
 
+var superscript = map[rune]rune{
+	'0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴',
+	'5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹',
+	'+': '⁺', '-': '⁻', '−': '⁻', '=': '⁼', '(': '⁽', ')': '⁾',
+	'™': '™', '®': '®', '℠': '℠', '©': '©',
+	'⁰': '⁰', '¹': '¹', '²': '²', '³': '³', '⁴': '⁴',
+	'⁵': '⁵', '⁶': '⁶', '⁷': '⁷', '⁸': '⁸', '⁹': '⁹',
+	'⁺': '⁺', '⁻': '⁻', '⁼': '⁼', '⁽': '⁽', '⁾': '⁾',
+	'ª': 'ª', 'º': 'º', '°': '°',
+	'ᵃ': 'ᵃ', 'ᵇ': 'ᵇ', 'ᶜ': 'ᶜ', 'ᵈ': 'ᵈ', 'ᵉ': 'ᵉ', 'ᶠ': 'ᶠ', 'ᵍ': 'ᵍ', 'ʰ': 'ʰ', 'ⁱ': 'ⁱ',
+	'ʲ': 'ʲ', 'ᵏ': 'ᵏ', 'ˡ': 'ˡ', 'ᵐ': 'ᵐ', 'ⁿ': 'ⁿ', 'ᵒ': 'ᵒ', 'ᵖ': 'ᵖ', '𐞥': '𐞥', 'ʳ': 'ʳ',
+	'ˢ': 'ˢ', 'ᵗ': 'ᵗ', 'ᵘ': 'ᵘ', 'ᵛ': 'ᵛ', 'ʷ': 'ʷ', 'ˣ': 'ˣ', 'ʸ': 'ʸ', 'ᶻ': 'ᶻ',
+	'ᴬ': 'ᴬ', 'ᴮ': 'ᴮ', 'ꟲ': 'ꟲ', 'ᴰ': 'ᴰ', 'ᴱ': 'ᴱ', 'ꟳ': 'ꟳ', 'ᴳ': 'ᴳ', 'ᴴ': 'ᴴ',
+	'ᴵ': 'ᴵ', 'ᴶ': 'ᴶ', 'ᴷ': 'ᴷ', 'ᴸ': 'ᴸ', 'ᴹ': 'ᴹ', 'ᴺ': 'ᴺ', 'ᴼ': 'ᴼ', 'ᴾ': 'ᴾ',
+	'ꟴ': 'ꟴ', 'ᴿ': 'ᴿ', '꟱': '꟱', 'ᵀ': 'ᵀ', 'ᵁ': 'ᵁ', 'ⱽ': 'ⱽ', 'ᵂ': 'ᵂ',
+}
+
+func superscriptRune(r rune) rune {
+	if unicode.IsSpace(r) {
+		return r
+	}
+	return superscript[r]
+}
+
+var bareSuperscript = regexp.MustCompile(`^(?:.|\([^()[\]{}]*\)|\[[^()[\]{}]*\]|\{[^()[\]{}]*\})$`)
+
+// Match the last rune already written followed by the suffix.
+var plainSuperscript = regexp.MustCompile(`(?is)^(?:.(?:th|tm|sm)|\p{Nd}(?:st|nd|rd|er|re|ère|ème))$`)
+
+// Choose one representation for the whole exponent, even across formatting.
+func superscriptPrefix(node *xhtml.Node, before string) (prefix string, raise bool) {
+	var text strings.Builder
+	raise = true
+	for child := range node.Descendants() {
+		// The walker renders image labels and nested powers independently.
+		if child.DataAtom == atom.Img || child.DataAtom == atom.Sup {
+			return "^(", false
+		}
+		if child.Type == xhtml.TextNode {
+			text.WriteString(child.Data)
+			if strings.ContainsFunc(child.Data, func(r rune) bool { return superscriptRune(r) == 0 }) {
+				raise = false
+			}
+		}
+	}
+	if raise {
+		return "", true
+	}
+	value := strings.TrimSpace(text.String())
+	last, _ := utf8.DecodeLastRuneInString(before)
+	if plainSuperscript.MatchString(string(last) + value) {
+		return "", false
+	}
+	if bareSuperscript.MatchString(value) {
+		return "^", false
+	}
+	return "^(", false
+}
+
 // matrixTextToInline walks the Matrix HTML tree directly. Markdown is not an
 // intermediate representation, so literal punctuation and nested entities survive.
 func matrixTextToInline(content *event.MessageEventContent, caption bool, resolve func(id.UserID) *int64, messageLink func(string) string) (string, []sidecar.MessageEntityRecord, error) {
@@ -138,6 +198,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 	if caption {
 		text = content.GetCaption()
 	}
+	raiseText := false
 	nodes := []*xhtml.Node{{Type: xhtml.TextNode, Data: text}}
 	if content.Format == event.FormatHTML && content.FormattedBody != "" && (!caption || text != "") {
 		if len(content.FormattedBody) > 1<<20 {
@@ -194,6 +255,10 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			return fmt.Errorf("Matrix formatted text nesting is too deep")
 		}
 		if node.Type == xhtml.TextNode {
+			if raiseText {
+				write(strings.Map(superscriptRune, node.Data))
+				return nil
+			}
 			if node.Parent != nil && !inPre {
 				switch node.Parent.Data {
 				case "table", "thead", "tbody", "tfoot", "tr", "colgroup":
@@ -299,6 +364,17 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		switch tag {
 		case "blockquote":
 			entity.Kind = "TYPE_BLOCKQUOTE"
+		case "sup":
+			prefix, raise := superscriptPrefix(node, body.String())
+			if raise {
+				raiseText = true
+				defer func() { raiseText = false }()
+			} else {
+				write(prefix)
+				if prefix == "^(" {
+					defer write(")")
+				}
+			}
 		case "b", "strong":
 			entity.Kind = "TYPE_BOLD"
 		case "i", "em":

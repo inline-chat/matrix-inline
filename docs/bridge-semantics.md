@@ -238,6 +238,11 @@ Blockquotes bridge both ways. Matrix lists become written markers (`•`, `1.`)
 indented by nesting, and headings become bold lines. Matrix tables become text
 with tabs between cells and line breaks between rows. Custom emoji keep their
 text label. The bridge never downloads an inline image to read its label.
+Matrix superscripts keep their whitespace and use raised digits and signs
+(`10⁻³`) or a caret (`2^n`, `2^(n+1)`, `note^[1]`).
+The bridge leaves `th`, `TM`, `SM`, ™, ®, ℠ and © as written, and does the
+same for `st`, `nd`, `rd`, `er`, `re`, `ère` and `ème` after a digit, regardless
+of letter case.
 A Matrix location is sent
 as an Apple Maps link with its description; a contact card keeps its file and
 gets a caption with the name, phone numbers and emails. Reactions use the

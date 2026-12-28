@@ -404,6 +404,44 @@ func TestMatrixEmojiCaptionAndTableSections(t *testing.T) {
 	}
 }
 
+func TestMatrixSuperscriptsReachInline(t *testing.T) {
+	for _, tc := range []struct{ html, body, want string }{
+		{`2<sup>10</sup> rows`, "2^10 rows", "2¹⁰ rows"},
+		{`10<sup>-3</sup> g`, "10^-3 g", "10⁻³ g"},
+		{`4 m<sup>2</sup>`, "4 m²", "4 m²"},
+		{`CO<sub>2</sub>`, "CO2", "CO2"},
+		{`2<sup>n</sup>`, "2^n", "2^n"},
+		{`2<sup><b>1</b>0</sup>`, "2^10", "2¹⁰"},
+		{`2<sup>2<i>n</i></sup>`, "2^2n", "2^(2n)"},
+		{`2<sup>n+1</sup>`, "2^(n+1)", "2^(n+1)"},
+		{`2<sup>(n+1)/2</sup>`, "2^((n+1)/2)", "2^((n+1)/2)"},
+		{`2<sup>(n+1)</sup>`, "2^(n+1)", "2^(n+1)"},
+		{`note<sup>[1]</sup>`, "note[1]", "note^[1]"},
+		{`m<sup>²</sup> Acme<sup>™</sup>`, "m² Acme™", "m² Acme™"},
+		{`1<sup>º</sup> 2<sup>ⁿ</sup> 1<sup>ˢᵗ</sup>`, "1º 2ⁿ 1ˢᵗ", "1º 2ⁿ 1ˢᵗ"},
+		{`1<sup>ST</sup> 2<sup>nd</sup> 3<sup>rd</sup> n<sup>th</sup>`, "1ST 2nd 3rd nth", "1ST 2nd 3rd nth"},
+		{`<b>1</b><sup>st</sup>`, "1st", "1st"},
+		{`1<sup>er</sup> 1<sup>re</sup> 1<sup>ère</sup> 2<sup>ÈME</sup>`, "1er 1re 1ère 2ÈME", "1er 1re 1ère 2ÈME"},
+		{`e<sup>st</sup>`, "e^st", "e^(st)"},
+		{`Acme<sup>TM</sup> Acme<sup>℠</sup> Acme<sup>SM</sup> Acme<sup>©</sup>`, "AcmeTM Acme℠ AcmeSM Acme©", "AcmeTM Acme℠ AcmeSM Acme©"},
+		{`2<sup>2<sup>3</sup></sup>`, "2^(2^3)", "2^(2³)"},
+		{`2<sup>1<img alt="0"></sup>`, "2^10", "2^(10)"},
+		{`2<sup>3&nbsp;</sup>rows`, "2³ rows", "2³\u00a0rows"},
+		{"10<sup>\n-3\n</sup>g", "10^-3 g", "10\n⁻³\ng"},
+		{"2<sup>\n</sup>rows", "2 rows", "2\nrows"},
+		{`2<sup> 1 0 </sup>rows`, "2 1 0 rows", "2 ¹ ⁰ rows"},
+	} {
+		content := &event.MessageEventContent{MsgType: event.MsgText, Body: tc.body, Format: event.FormatHTML, FormattedBody: tc.html}
+		text, entities, err := matrixTextToInline(content, false, nil, nil)
+		if err != nil || text != tc.want {
+			t.Errorf("%s => %q (want %q), err=%v", tc.html, text, tc.want, err)
+		}
+		if strings.Contains(tc.html, "<sup><b>") && (len(entities) != 1 || entities[0].Kind != "TYPE_BOLD" || entities[0].Offset != 1 || entities[0].Length != 1) {
+			t.Errorf("bold exponent digit: %+v", entities)
+		}
+	}
+}
+
 func TestMatrixTableAndEmojiSentToInline(t *testing.T) {
 	b := newThreadBridge(t)
 	msg := b.matrixReply("$formatted", nil)
