@@ -438,6 +438,11 @@ func newRefusalBridge(t *testing.T, cached event.Membership) *refusalBridge {
 	ghost, err := b.UserLogin.Bridge.GetGhostByID(ctx, "7")
 	must(err)
 	ghost.Intent = app.BotIntent()
+	// mautrix edits a message as whoever sent it.
+	root, err := db.Message.GetFirstPartByID(ctx, "42", makeMessageID(7, 11))
+	must(err)
+	root.SenderMXID = ghostID
+	must(db.Message.Update(ctx, root))
 
 	return b
 }
@@ -553,7 +558,7 @@ func TestIgnoredWithoutRefusal(t *testing.T) {
 		t.Fatal("reply did not resolve to the parent thread")
 	}
 	must(b.room.RemoveMXID(t.Context()))
-	result, _ := b.deliverInlineMessage(t.Context(), place, reply)
+	result, _ := b.deliverInlineMessage(t.Context(), place, b.remoteMessageEvent(reply))
 	if result.Error == nil || !strings.Contains(result.Error.Error(), "no durable Matrix mapping") || len(b.matrix.out.take()) != 0 {
 		t.Fatalf("missing parent room should require replay without a refusal notice: %+v", result)
 	}

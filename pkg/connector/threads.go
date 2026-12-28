@@ -138,7 +138,7 @@ func (ic *InlineClient) bridgeThreadRoot(ctx context.Context, parentKey networki
 	if err != nil || message == nil {
 		return nil, err
 	}
-	result, _ := ic.deliverInlineMessage(ctx, chatPlace{key: parentKey}, *message)
+	result, _ := ic.deliverInlineMessage(ctx, chatPlace{key: parentKey}, ic.remoteMessageEvent(*message))
 	if err := eventHandlingResultError("thread original", result); err != nil {
 		return nil, err
 	}
@@ -491,7 +491,7 @@ func (ic *InlineClient) catchUpThread(ctx context.Context, place chatPlace, chat
 				return errors.New("thread history returned a foreign message")
 			}
 			if _, ok := bridged[msg.MessageID]; !ok {
-				result, pending := ic.deliverInlineMessage(ctx, place, msg)
+				result, pending := ic.deliverInlineMessage(ctx, place, ic.remoteMessageEvent(msg))
 				if pending {
 					return nil
 				}

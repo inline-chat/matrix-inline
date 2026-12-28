@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -117,6 +119,7 @@ type InlineClient struct {
 	hiddenDialogsDefault   hiddenDialogsPolicy
 	hiddenDialogsOverride  hiddenDialogsPolicy
 	metadataSaveMu         sync.Mutex
+	comparingEdits         atomic.Int64 // chat dialog sync is comparing; cleared if it is hidden
 	workspaceStateMu       sync.Mutex
 	navigationMu           sync.Mutex
 	identityRetryCursor    int64
@@ -1436,7 +1439,7 @@ func (ic *InlineClient) skipHiddenChatEvent(ctx context.Context, chatID int64, r
 			Str("inline_event_type", eventType).
 			Msg("Skipped Matrix projection for hidden Inline dialog")
 	}
-	return true, nil
+	return true, ic.invalidateEdits(ctx, chatID)
 }
 
 // skipHiddenChatRemoval is skipHiddenChatEvent for events that only take
@@ -1478,6 +1481,9 @@ func (ic *InlineClient) hasMatrixRoom(ctx context.Context, chatID int64) (bool, 
 // a hidden chat that's already in Matrix. Everything else stays excluded.
 func (ic *InlineClient) reconcileHiddenRemovals(ctx context.Context, chatID int64) error {
 	if bridged, err := ic.hasMatrixCopy(ctx, chatID); err != nil || !bridged {
+		return err
+	}
+	if err := ic.invalidateEdits(ctx, chatID); err != nil {
 		return err
 	}
 	state, err := ic.Sidecar.ChatState(ctx, sidecar.ChatStateRequest{ChatID: chatID})
@@ -1603,6 +1609,11 @@ func (ic *InlineClient) syncDialogs(ctx context.Context, refreshLive bool) error
 				ic.readProjectionMu.Unlock()
 				readVisited = true
 				readRetries--
+			}
+			if project {
+				if err := ic.sendMissedEdits(ctx, dialog.ChatID); err != nil {
+					ic.UserLogin.Bridge.Log.Warn().Err(err).Int64("chat_id", dialog.ChatID).Msg("Failed to compare saved Inline edits")
+				}
 			}
 			if !project || place.threaded() {
 				// A thread has no room to sync. Its replies come with its original
@@ -2656,7 +2667,7 @@ func (ic *InlineClient) reconcileChatContents(ctx context.Context, chatID int64)
 	if err := ic.reconcileMessageDeletes(ctx, chatID, state.DeletedMessageIDs); err != nil {
 		return err
 	}
-	if err := ic.reconcileCachedHistory(ctx, chatID); err != nil {
+	if err := ic.reconcileCachedHistory(ctx, chatID, ic.queueInlineMessage); err != nil {
 		return err
 	}
 	if err := ic.reconcileReactions(ctx, state); err != nil {
@@ -2699,7 +2710,107 @@ func (ic *InlineClient) fetchAllDialogsForReconciliation(ctx context.Context, af
 	return nil, fmt.Errorf("Inline dialog reconciliation exceeded %d pages", reconciliationMaxPages)
 }
 
-func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64) error {
+func (ic *InlineClient) invalidateEdits(ctx context.Context, chatID int64) error {
+	if !ic.bridgeReady() {
+		return nil
+	}
+	ic.metadataSaveMu.Lock()
+	defer ic.metadataSaveMu.Unlock()
+	ic.comparingEdits.CompareAndSwap(chatID, 0)
+	// Skipping a hidden event must never create a portal.
+	if portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(chatID)); err != nil || portal == nil {
+		return err
+	}
+	return ic.updateThreadMetadata(ctx, chatID, func(meta *PortalMetadata) bool {
+		changed := meta.EditsCurrent
+		meta.EditsCurrent = false
+		return changed
+	})
+}
+
+func (ic *InlineClient) beginEditComparison(ctx context.Context, chatID int64) (bool, error) {
+	if !ic.bridgeReady() {
+		return false, nil
+	}
+	ic.metadataSaveMu.Lock()
+	ic.comparingEdits.Store(chatID)
+	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(chatID))
+	current := portal != nil && portalIdentityMetadata(portal).EditsCurrent
+	ic.metadataSaveMu.Unlock()
+	if err != nil || current {
+		return false, err
+	}
+	if bridged, err := ic.hasMatrixCopy(ctx, chatID); err != nil || !bridged {
+		return false, err
+	}
+	// The dialogs page may predate a hide processed while comparing another chat.
+	return ic.shouldProjectChat(ctx, chatID, true)
+}
+
+// sendMissedEdits compares a visible chat's saved messages with Matrix. A failed
+// edit doesn't stop the others, and leaves the chat to be compared again.
+func (ic *InlineClient) sendMissedEdits(ctx context.Context, chatID int64) error {
+	if visible, err := ic.beginEditComparison(ctx, chatID); err != nil || !visible {
+		return err
+	}
+	var failed error
+	convertEdit := func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data sidecar.MessageRecord) (*bridgev2.ConvertedEdit, error) {
+		edit, err := convertInlineMessageEdit(ctx, portal, intent, existing, data)
+		if err != nil {
+			// Every retry would post mautrix's error notice. Ignoring the edit
+			// posts none but counts as success, so keep the error here.
+			failed = cmp.Or(failed, err)
+			err = bridgev2.ErrIgnoringRemoteEvent
+		}
+		return edit, err
+	}
+	err := ic.reconcileCachedHistory(ctx, chatID, func(ctx context.Context, msg sidecar.MessageRecord) bridgev2.EventHandlingResult {
+		existing, err := ic.bridgedMessage(ctx, makeMessageID(chatID, msg.MessageID))
+		if err != nil {
+			return bridgev2.EventHandlingResultFailed.WithError(err)
+		}
+		if existing != nil && !savedBeforeRevisions(existing, msg) && ic.comparingEdits.Load() == chatID {
+			// A parent hide leaves the thread's comparison armed.
+			if visible, err := ic.shouldProjectChat(ctx, chatID, false); err != nil || !visible {
+				ic.comparingEdits.Store(0)
+				failed = cmp.Or(failed, err)
+				return bridgev2.EventHandlingResultIgnored
+			}
+			evt := ic.remoteMessageEvent(msg)
+			evt.HandleExistingFunc = func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data sidecar.MessageRecord) (bridgev2.UpsertResult, error) {
+				result, err := upsertExistingInlineMessage(ctx, portal, intent, existing, data)
+				for _, edit := range result.SubEvents {
+					edit.(*simplevent.Message[sidecar.MessageRecord]).ConvertEditFunc = convertEdit
+				}
+				return result, err
+			}
+			result, _ := ic.deliverInlineMessage(ctx, chatPlace{key: existing.Room, threadRoot: existing.ThreadRoot}, evt)
+			failed = cmp.Or(failed, eventHandlingResultError("missed edit", result))
+		}
+		return bridgev2.EventHandlingResultIgnored
+	})
+	ic.metadataSaveMu.Lock()
+	defer ic.metadataSaveMu.Unlock()
+	if err != nil || failed != nil || ic.comparingEdits.Load() != chatID {
+		return errors.Join(err, failed)
+	}
+	return ic.updateThreadMetadata(ctx, chatID, func(meta *PortalMetadata) bool {
+		meta.EditsCurrent = true
+		return true
+	})
+}
+
+// savedBeforeRevisions reports whether a row from before 0.3.0 has nothing to
+// show that Inline has since edited the message. Its fingerprint covers media
+// links, which Inline signs again, and leaves out formatting, so a difference
+// there would edit every old message after an upgrade.
+func savedBeforeRevisions(existing *database.Message, now sidecar.MessageRecord) bool {
+	metadata, _ := existing.Metadata.(*MessageMetadata)
+	return now.Metadata.EditTimestamp == nil && (metadata == nil ||
+		(metadata.SourceRevision == nil && metadata.MatrixSentTextDigest == "" && !strings.HasPrefix(metadata.InlineFingerprint, "v2:")))
+}
+
+func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64, deliver func(context.Context, sidecar.MessageRecord) bridgev2.EventHandlingResult) error {
 	limit := uint32(reconciliationPageLimit)
 	after := int64(0)
 	for pageIndex := 0; pageIndex < reconciliationMaxPages; pageIndex++ {
@@ -2728,7 +2839,7 @@ func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64
 			}
 		}
 		for _, message := range page.Messages {
-			if err := eventHandlingResultError("reconciled message upsert", ic.queueInlineMessage(ctx, message)); err != nil {
+			if err := eventHandlingResultError("reconciled message upsert", deliver(ctx, message)); err != nil {
 				return err
 			}
 		}
@@ -3811,7 +3922,7 @@ func (ic *InlineClient) projectInlineMessage(ctx context.Context, msg sidecar.Me
 			}
 		}
 	}
-	result, echoPending := ic.deliverInlineMessage(ctx, place, msg)
+	result, echoPending := ic.deliverInlineMessage(ctx, place, ic.remoteMessageEvent(msg))
 	if !historyDeliveryAccepted(result) || echoPending {
 		return result, echoPending
 	}
@@ -3823,12 +3934,11 @@ func (ic *InlineClient) projectInlineMessage(ctx context.Context, msg sidecar.Me
 
 // deliverInlineMessage puts a message in its place and checks that it got there.
 // echoPending means it's a Matrix send whose own confirmation will place it.
-func (ic *InlineClient) deliverInlineMessage(ctx context.Context, place chatPlace, msg sidecar.MessageRecord) (bridgev2.EventHandlingResult, bool) {
-	evt := ic.remoteMessageEvent(msg)
+func (ic *InlineClient) deliverInlineMessage(ctx context.Context, place chatPlace, evt *simplevent.Message[sidecar.MessageRecord]) (result bridgev2.EventHandlingResult, echoPending bool) {
+	msg := evt.Data
 	evt.PortalKey = place.key
 	evt.TransactionID, _ = ic.pendingEcho(place, msg)
 	evt.CreatePortal = !place.threaded()
-	var echoPending bool
 	var sendErr error
 	var room id.RoomID
 	evt.PreHandleFunc = func(_ context.Context, portal *bridgev2.Portal) { room = portal.MXID }
@@ -3837,15 +3947,19 @@ func (ic *InlineClient) deliverInlineMessage(ctx context.Context, place chatPlac
 	}
 	evt.ConvertMessageFunc = ic.convertForPlace(place, &echoPending)
 	// Run the edit here because mautrix drops subevent errors from the upsert result.
+	upsert := evt.HandleExistingFunc
+	if upsert == nil {
+		upsert = upsertExistingInlineMessage
+	}
 	evt.HandleExistingFunc = func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data sidecar.MessageRecord) (bridgev2.UpsertResult, error) {
-		res, err := upsertExistingInlineMessage(ctx, portal, intent, existing, data)
+		res, err := upsert(ctx, portal, intent, existing, data)
 		for _, edit := range res.SubEvents {
 			sendErr = eventHandlingResultError("edit", portal.Internal().HandleRemoteEvent(ctx, ic.UserLogin, edit.GetType(), edit))
 		}
 		res.SubEvents = nil
 		return res, err
 	}
-	result := ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, evt)
+	result = ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, evt)
 	// A queued handler may still be writing the callback results.
 	if result.Queued {
 		return result, false
