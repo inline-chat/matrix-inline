@@ -20,8 +20,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
+	"github.com/rivo/uniseg"
 	"go.mau.fi/util/dbutil"
+	"go.mau.fi/util/emojirunes"
 	"go.mau.fi/util/ptr"
+	"go.mau.fi/util/variationselector"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -930,23 +933,46 @@ func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.
 	if err != nil {
 		return false, inlineMutationError(actionChat, err)
 	}
-	rest := strings.TrimPrefix(name, optionalStringValue(dialog.Emoji))
-	// A mark, joiner, skin tone or tag can extend the prefix into a different emoji.
-	next, _ := utf8.DecodeRuneInString(rest)
-	if unicode.IsMark(next) || next == '\u200d' ||
-		(next >= 0x1F3FB && next <= 0x1F3FF) || (next >= 0xE0020 && next <= 0xE007F) {
-		rest = name
-	}
-	title := strings.TrimSpace(rest)
+	title, emoji := splitRoomName(name, msg.Portal.Name, optionalStringValue(dialog.Emoji))
 	if title == "" {
 		return false, fmt.Errorf("Inline thread names cannot be empty")
 	}
-	if err := ic.Sidecar.UpdateChatInfo(ctx, sidecar.UpdateChatInfoRequest{ChatID: chatID, Title: &title}); err != nil {
+	if err := ic.Sidecar.UpdateChatInfo(ctx, sidecar.UpdateChatInfoRequest{ChatID: chatID, Title: &title, Emoji: emoji}); err != nil {
 		return false, inlineMutationError(actionChat, err)
+	}
+	if emoji != nil {
+		ic.updateCachedDialog(chatID, func(dialog *sidecar.DialogRecord) {
+			dialog.Emoji = emoji
+		})
 	}
 	msg.Portal.Name = name
 	msg.Portal.NameSet = true
 	return true, nil
+}
+
+func splitRoomName(name, oldName, icon string) (string, *string) {
+	previous, _, _, _ := uniseg.FirstGraphemeClusterInString(oldName, -1)
+	first, rest, width, _ := uniseg.FirstGraphemeClusterInString(name, -1)
+	if icon != "" && previous == icon && first != previous && rest != "" && width > 0 && isRoomEmoji(first) {
+		return strings.TrimSpace(rest), &first
+	}
+
+	rest = strings.TrimPrefix(name, icon)
+	// A mark, joiner, skin tone or tag can extend the prefix into a different emoji.
+	next, _ := utf8.DecodeRuneInString(rest)
+	if unicode.IsMark(next) || next == '\u200d' ||
+		(next >= 0x1F3FB && next <= 0x1F3FF) || (next >= 0xE0020 && next <= 0xE007F) {
+		return name, nil
+	}
+	return strings.TrimSpace(rest), nil
+}
+
+func isRoomEmoji(first string) bool {
+	// Text symbols need emoji presentation, but keycaps and joined emoji can omit the selector.
+	if strings.Contains(variationselector.FullyQualify(first), variationselector.VS16) {
+		return strings.ContainsAny(first, "\ufe0f\u20e3\u200d")
+	}
+	return emojirunes.IsOnlyEmojis(first)
 }
 
 func (ic *InlineClient) HandleMatrixMembership(ctx context.Context, msg *bridgev2.MatrixMembershipChange) (*bridgev2.MatrixMembershipResult, error) {
