@@ -261,7 +261,24 @@ displayname_template: "{{.Name}}"
 chat_name_template: "{{.Name}}"
 # Workspace Spaces: .Name, .ID
 workspace_name_template: "{{.Name}}"
-`, &ic.Config, nil
+`, &ic.Config, configupgrade.SimpleUpgrader(upgradeNetworkConfig)
+}
+
+func upgradeNetworkConfig(helper configupgrade.Helper) {
+	helper.Copy(configupgrade.Str, "displayname")
+	helper.Copy(configupgrade.Str, "network_url")
+	helper.Copy(configupgrade.Str, "network_icon")
+	helper.Copy(configupgrade.Str, "sidecar_url")
+	helper.Copy(configupgrade.Str, "hidden_dialogs")
+	helper.Copy(configupgrade.Bool, "bridge_presence")
+	helper.Copy(configupgrade.Str, "emoji_avatar_dir")
+	helper.Copy(configupgrade.Bool, "workspace_avatar_in_rooms")
+	helper.Copy(configupgrade.Bool, "dm_only")
+	helper.Copy(configupgrade.Bool, "mute_channels_by_default")
+	helper.Copy(configupgrade.Bool, "archive_to_low_priority")
+	helper.Copy(configupgrade.Str, "displayname_template")
+	helper.Copy(configupgrade.Str, "chat_name_template")
+	helper.Copy(configupgrade.Str, "workspace_name_template")
 }
 
 func (ic *InlineConnector) GetDBMetaTypes() database.MetaTypes {

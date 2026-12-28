@@ -2,12 +2,18 @@ package connector
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/bridgev2/matrix"
+	"maunium.net/go/mautrix/bridgev2/matrix/mxmain"
 	"maunium.net/go/mautrix/id"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
@@ -89,6 +95,64 @@ func TestValidateConfigRejectsInvalidHiddenDialogsPolicy(t *testing.T) {
 	connector := &InlineConnector{Config: Config{HiddenDialogs: "sometimes"}}
 	if err := connector.validateConfig(); err == nil || !strings.Contains(err.Error(), "hidden_dialogs") {
 		t.Fatalf("validateConfig() error = %v, want hidden_dialogs rejection", err)
+	}
+}
+
+func TestLoadConfigPreservesNetworkSettings(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	ic := &InlineConnector{}
+	br := mxmain.BridgeMain{Connector: ic, ConfigPath: filepath.Join(dir, "config.yaml"), SaveConfig: true}
+	want := Config{
+		DisplayName:            "Inline Beta",
+		NetworkURL:             "https://test.invalid",
+		NetworkIcon:            "mxc://test.invalid/inline",
+		SidecarURL:             "http://127.0.0.1:29352",
+		HiddenDialogs:          "include",
+		EmojiAvatarDir:         dir,
+		WorkspaceAvatarInRooms: true,
+		BridgePresence:         true,
+		DMOnly:                 true,
+		MuteChannelsByDefault:  true,
+		ArchiveToLowPriority:   true,
+		DisplaynameTemplate:    "User {{.Name}}",
+		ChatNameTemplate:       "Inline {{.Name}}",
+		WorkspaceNameTemplate:  "Space {{.Name}}",
+	}
+	example, _, _ := ic.GetConfig()
+	var defaults Config
+	if err := yaml.Unmarshal([]byte(example), &defaults); err != nil {
+		t.Fatal(err)
+	}
+	// A default value would hide a missing copy in the upgrader.
+	values, base := reflect.ValueOf(want), reflect.ValueOf(defaults)
+	for i := range values.NumField() {
+		if values.Field(i).Equal(base.Field(i)) {
+			t.Fatalf("set a non-default value for %s", values.Type().Field(i).Name)
+		}
+	}
+
+	data, err := yaml.Marshal(map[string]Config{"network": want})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(br.ConfigPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	br.LoadConfig()
+	if ic.Config != want {
+		t.Errorf("loaded network = %+v, want %+v", ic.Config, want)
+	}
+	data, err = os.ReadFile(br.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved struct{ Network Config }
+	if err := yaml.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Network != want {
+		t.Errorf("saved network = %+v, want %+v", saved.Network, want)
 	}
 }
 
