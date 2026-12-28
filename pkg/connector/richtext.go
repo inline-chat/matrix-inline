@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
@@ -131,14 +132,26 @@ var superscript = map[rune]rune{
 	'0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴',
 	'5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹',
 	'+': '⁺', '-': '⁻', '−': '⁻', '=': '⁼', '(': '⁽', ')': '⁾',
-	' ': ' ', '™': '™', '®': '®',
+	'™': '™', '®': '®', '℠': '℠', '©': '©',
 	'⁰': '⁰', '¹': '¹', '²': '²', '³': '³', '⁴': '⁴',
 	'⁵': '⁵', '⁶': '⁶', '⁷': '⁷', '⁸': '⁸', '⁹': '⁹',
 	'⁺': '⁺', '⁻': '⁻', '⁼': '⁼', '⁽': '⁽', '⁾': '⁾',
 }
 
+func superscriptRune(r rune) rune {
+	if unicode.IsSpace(r) {
+		return r
+	}
+	return superscript[r]
+}
+
+var bareSuperscript = regexp.MustCompile(`^(?:.|\([^()[\]{}]*\)|\[[^()[\]{}]*\]|\{[^()[\]{}]*\})$`)
+
+// Match the last rune already written followed by the suffix.
+var plainSuperscript = regexp.MustCompile(`(?is)^(?:.(?:th|tm|sm)|\p{Nd}(?:st|nd|rd|er|re|ère|ème))$`)
+
 // Choose one representation for the whole exponent, even across formatting.
-func superscriptPrefix(node *xhtml.Node) (prefix string, raise bool) {
+func superscriptPrefix(node *xhtml.Node, before string) (prefix string, raise bool) {
 	var text strings.Builder
 	raise = true
 	for child := range node.Descendants() {
@@ -148,7 +161,7 @@ func superscriptPrefix(node *xhtml.Node) (prefix string, raise bool) {
 		}
 		if child.Type == xhtml.TextNode {
 			text.WriteString(child.Data)
-			if strings.ContainsFunc(child.Data, func(r rune) bool { return superscript[r] == 0 }) {
+			if strings.ContainsFunc(child.Data, func(r rune) bool { return superscriptRune(r) == 0 }) {
 				raise = false
 			}
 		}
@@ -157,12 +170,11 @@ func superscriptPrefix(node *xhtml.Node) (prefix string, raise bool) {
 		return "", true
 	}
 	value := strings.TrimSpace(text.String())
-	switch value {
-	case "st", "nd", "rd", "th":
+	last, _ := utf8.DecodeLastRuneInString(before)
+	if plainSuperscript.MatchString(string(last) + value) {
 		return "", false
 	}
-	first, size := utf8.DecodeRuneInString(value)
-	if size == len(value) || strings.ContainsRune("([{", first) {
+	if bareSuperscript.MatchString(value) {
 		return "^", false
 	}
 	return "^(", false
@@ -217,7 +229,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		}
 		if node.Type == xhtml.TextNode {
 			if raiseText {
-				write(strings.Map(func(r rune) rune { return superscript[r] }, node.Data))
+				write(strings.Map(superscriptRune, node.Data))
 				return nil
 			}
 			if node.Parent != nil && !inPre {
@@ -323,7 +335,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		case "blockquote":
 			entity.Kind = "TYPE_BLOCKQUOTE"
 		case "sup":
-			prefix, raise := superscriptPrefix(node)
+			prefix, raise := superscriptPrefix(node, body.String())
 			if raise {
 				raiseText = true
 				defer func() { raiseText = false }()
