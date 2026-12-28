@@ -16,11 +16,11 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/coder/websocket"
+	"github.com/rivo/uniseg"
 	"go.mau.fi/util/dbutil"
+	"go.mau.fi/util/emojirunes"
 	"go.mau.fi/util/ptr"
 
 	"maunium.net/go/mautrix/bridgev2"
@@ -913,29 +913,22 @@ func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.
 		return false, bridgev2.ErrRoomMetadataNotSupported
 	}
 	name := strings.TrimSpace(msg.Content.Name)
-	if name == "" {
+	title := name
+	var emoji *string
+	first, rest, _, _ := uniseg.FirstGraphemeClusterInString(name, -1)
+	if emojirunes.IsOnlyEmojis(first) {
+		// A previous rename may not have reached the dialog cache yet.
+		emoji = &first
+		title = strings.TrimSpace(rest)
+	}
+	if title == "" {
 		return false, fmt.Errorf("Inline thread names cannot be empty")
 	}
 	chatID, err := chatIDFromPortal(msg.Portal)
 	if err != nil {
 		return false, err
 	}
-	dialog, _, err := ic.dialogState(ctx, chatID)
-	if err != nil {
-		return false, inlineMutationError(actionChat, err)
-	}
-	rest := strings.TrimPrefix(name, optionalStringValue(dialog.Emoji))
-	// A mark, joiner, skin tone or tag can extend the prefix into a different emoji.
-	next, _ := utf8.DecodeRuneInString(rest)
-	if unicode.IsMark(next) || next == '\u200d' ||
-		(next >= 0x1F3FB && next <= 0x1F3FF) || (next >= 0xE0020 && next <= 0xE007F) {
-		rest = name
-	}
-	title := strings.TrimSpace(rest)
-	if title == "" {
-		return false, fmt.Errorf("Inline thread names cannot be empty")
-	}
-	if err := ic.Sidecar.UpdateChatInfo(ctx, sidecar.UpdateChatInfoRequest{ChatID: chatID, Title: &title}); err != nil {
+	if err := ic.Sidecar.UpdateChatInfo(ctx, sidecar.UpdateChatInfoRequest{ChatID: chatID, Title: &title, Emoji: emoji}); err != nil {
 		return false, inlineMutationError(actionChat, err)
 	}
 	msg.Portal.Name = name
