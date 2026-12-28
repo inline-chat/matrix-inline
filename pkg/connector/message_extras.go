@@ -26,7 +26,7 @@ func normalizeReaction(reaction string) string {
 // matrixLocationText turns an m.location event into a description and an
 // Apple Maps link, which opens in Maps on Apple devices and on the web
 // elsewhere.
-func matrixLocationText(content *event.MessageEventContent, raw map[string]any, relayed bool) (string, error) {
+func matrixLocationText(content *event.MessageEventContent, source event.Content, relayed bool) (string, error) {
 	geo := strings.TrimPrefix(strings.TrimSpace(content.GeoURI), "geo:")
 	coordinates, _, _ := strings.Cut(geo, ";")
 	coords := strings.Split(coordinates, ",")
@@ -38,15 +38,15 @@ func matrixLocationText(content *event.MessageEventContent, raw map[string]any, 
 	if latErr != nil || lonErr != nil || lat < -90 || lat > 90 || lon < -180 || lon > 180 {
 		return "", errors.New("This location has invalid coordinates")
 	}
-	link := fmt.Sprintf("https://maps.apple.com/?ll=%.6f,%.6f", lat, lon)
+	text := fmt.Sprintf("https://maps.apple.com/?ll=%.6f,%.6f", lat, lon)
 	uri := "geo:" + coordinates
-	body := content.Body
-	var relayLine string
+	body, relayLine := content.Body, ""
 	if relayed {
-		relayLine, body = locationBodyDescription(content.Body, uri), ""
+		original := source.AsMessage().Body
+		relayLine = strings.TrimSpace(strings.ReplaceAll(body, original, locationBodyDescription(original, uri)))
+		body = ""
 	}
-	text := link
-	if desc := locationDescription(raw, body, uri); desc != "" {
+	if desc := locationDescription(source.Raw, body, uri); desc != "" {
 		text = desc + "\n" + text
 	}
 	if relayLine != "" {

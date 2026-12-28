@@ -53,7 +53,7 @@ func TestReactionsUseTheFullyQualifiedEmoji(t *testing.T) {
 }
 
 func TestMatrixLocationBecomesAMapLink(t *testing.T) {
-	text, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, Body: "Office", GeoURI: "geo:51.5008,0.1247;u=35"}, nil, false)
+	text, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, Body: "Office", GeoURI: "geo:51.5008,0.1247;u=35"}, event.Content{}, false)
 	if err != nil || text != "Office\nhttps://maps.apple.com/?ll=51.500800,0.124700" {
 		t.Fatalf("text = %q, %v", text, err)
 	}
@@ -84,7 +84,7 @@ func TestMatrixLocationBecomesAMapLink(t *testing.T) {
 		{"North gate\ngeo:1,2\nRing twice", "geo:1,2", "North gate\nRing twice\n" + link},
 		{"Meet at geo:1,2, bring ID", "geo:1,2", "Meet at, bring ID\n" + link},
 	} {
-		text, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, Body: tc.body, GeoURI: tc.uri}, nil, false)
+		text, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, Body: tc.body, GeoURI: tc.uri}, event.Content{}, false)
 		if err != nil || text != tc.want {
 			t.Errorf("body %q: text = %q, %v, want %q", tc.body, text, err, tc.want)
 		}
@@ -99,12 +99,12 @@ func TestMatrixLocationBecomesAMapLink(t *testing.T) {
 		{"m.location", "geo:1,23", "geo:1,23"},
 	} {
 		raw := map[string]any{tc.key: map[string]any{"description": tc.description}}
-		text, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, Body: "Office (geo:1,2)", GeoURI: "geo:1,2"}, raw, false)
+		text, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, Body: "Office (geo:1,2)", GeoURI: "geo:1,2"}, event.Content{Raw: raw}, false)
 		if err != nil || text != tc.want+"\n"+link {
 			t.Errorf("%s description %q: text = %q, %v", tc.key, tc.description, text, err)
 		}
 	}
-	if _, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, GeoURI: "geo:999,2"}, nil, false); err == nil {
+	if _, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, GeoURI: "geo:999,2"}, event.Content{}, false); err == nil {
 		t.Fatal("invalid coordinates accepted")
 	}
 }
@@ -120,11 +120,12 @@ func TestMatrixLocationHandler(t *testing.T) {
 		{"Pickup at north gate (geo:1,2)", "", defaultFormat, "**Alice** sent a location"},
 		{"North gate (geo:1,2)", "North gate", withMessage, "**Alice**: North gate\nNorth gate"},
 		{"North gate (geo:1,2)", "", withMessage, "**Alice**: North gate"},
+		{`User Location "north gate" geo:1,2 at 2026-01-01T12:00:00Z`, "", withMessage, "**Alice**: north gate"},
 	} {
 		b := newThreadBridge(t)
 		msg := b.matrixReply("$location", nil)
-		msg.ThreadRoot, msg.Content.RelatesTo = nil, nil
-		msg.Content.MsgType, msg.Content.GeoURI, msg.Content.Body = event.MsgLocation, "geo:1,2", tc.body
+		msg.Content = &event.MessageEventContent{MsgType: event.MsgLocation, GeoURI: "geo:1,2", Body: tc.body}
+		msg.ThreadRoot, msg.Event.Content.Parsed = nil, msg.Content
 		if tc.description != "" {
 			msg.Event.Content.Raw = map[string]any{"m.location": map[string]any{"description": tc.description}}
 		}
@@ -132,9 +133,8 @@ func TestMatrixLocationHandler(t *testing.T) {
 			formatLocationRelay(t, msg, tc.format)
 		}
 		_, err := b.HandleMatrixMessage(t.Context(), msg)
-		mustNoError(t)(err)
-		if len(b.inline.sends) != 1 || b.inline.sends[0].Text != tc.want+"\nhttps://maps.apple.com/?ll=1.000000,2.000000" {
-			t.Errorf("body %q: sent %+v, want %q before link", tc.body, b.inline.sends, tc.want)
+		if err != nil || len(b.inline.sends) != 1 || b.inline.sends[0].Text != tc.want+"\nhttps://maps.apple.com/?ll=1.000000,2.000000" {
+			t.Errorf("body %q: sent %+v, %v, want %q before link", tc.body, b.inline.sends, err, tc.want)
 		}
 	}
 }
