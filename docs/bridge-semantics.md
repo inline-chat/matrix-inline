@@ -287,9 +287,10 @@ into the bridge (WebAssembly; no system libraries needed). GIFs, SVGs, images ov
 50 megapixels and anything that fails to decode go as files with their
 original bytes. As before, a Matrix file with an image type is sent as a photo.
 
-The bridge strips MIME parameters such as `codecs` from video uploads. Only
-`video/mp4` with a filename ending in `.mp4` (case-insensitive) goes as video.
-Other videos, including MOV and M4V, arrive as files.
+The bridge strips MIME parameters such as `codecs` and assumes `video/mp4` when
+a video has no MIME type. Only `video/mp4` uploads with a `.mp4` filename
+(case-insensitive), size and duration arrive as videos. MOV, M4V and videos
+missing size or duration arrive as files.
 
 A workspace Space shows the workspace photo, which is uploaded once per photo
 and removed when the photo is cleared. The connected account shows the user's

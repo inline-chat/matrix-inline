@@ -48,7 +48,7 @@ func isMatrixVCard(content *event.MessageEventContent) bool {
 		return false
 	}
 	if content.Info != nil {
-		switch strings.ToLower(strings.TrimSpace(strings.SplitN(content.Info.MimeType, ";", 2)[0])) {
+		switch baseMediaType(content.Info.MimeType) {
 		case "text/vcard", "text/x-vcard", "text/directory":
 			return true
 		}

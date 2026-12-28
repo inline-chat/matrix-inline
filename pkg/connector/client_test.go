@@ -879,12 +879,13 @@ func TestInlineMediaMessageType(t *testing.T) {
 
 func TestMatrixVideoUpload(t *testing.T) {
 	for _, test := range []struct {
-		name, fileName, mimeType, wantKind, wantMime string
+		name, fileName, mimeType, wantKind, wantName, wantMime string
 	}{
-		{"MP4", "clip.mp4", "video/mp4", "video", "video/mp4"},
-		{"MOV", "IMG_0001.MOV", "video/quicktime", "document", "video/quicktime"},
-		{"M4V", "clip.m4v", "video/x-m4v", "document", "video/x-m4v"},
-		{"MP4_with_codecs", "clip.mp4", `video/mp4; codecs="avc1.64001f"`, "video", "video/mp4"},
+		{"MP4", "clip.mp4", "video/mp4", "video", "clip.mp4", "video/mp4"},
+		{"MOV", "IMG_0001.MOV", "video/quicktime", "document", "IMG_0001.MOV", "video/quicktime"},
+		{"MOV_with_literal_percent", "take%2F1.MOV", "video/quicktime", "document", "take%252F1.MOV", "video/quicktime"},
+		{"M4V", "clip.m4v", "video/x-m4v", "document", "clip.m4v", "video/x-m4v"},
+		{"MP4_with_codecs", "clip.mp4", `video/mp4; codecs="avc1.64001f"`, "video", "clip.mp4", "video/mp4"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			b := newThreadBridge(t)
@@ -900,8 +901,8 @@ func TestMatrixVideoUpload(t *testing.T) {
 					return
 				}
 				name, mime := optionalStringValue(upload.FileName), optionalStringValue(upload.MimeType)
-				if upload.Kind != test.wantKind || name != test.fileName || mime != test.wantMime {
-					t.Errorf("upload = %q %q %q, want %q %q %q", upload.Kind, name, mime, test.wantKind, test.fileName, test.wantMime)
+				if upload.Kind != test.wantKind || name != test.wantName || mime != test.wantMime {
+					t.Errorf("upload = %q %q %q, want %q %q %q", upload.Kind, name, mime, test.wantKind, test.wantName, test.wantMime)
 				}
 				writeConnectorSidecarResult(t, w, "message", sidecar.MessageMutation{State: sidecar.TransactionCompleted, MessageID: int64Ptr(42)})
 			}))
