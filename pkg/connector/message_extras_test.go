@@ -36,6 +36,7 @@ func TestMatrixListsHeadingsAndQuotesReachInline(t *testing.T) {
 func TestMatrixTextAfterBlockStartsOnNewLine(t *testing.T) {
 	for html, want := range map[string]string{
 		`<p>Paid: $10</p>25 orders pending.`:            "Paid: $10\n25 orders pending.",
+		`<del><p>Paid: $10</p></del>25`:                 "Paid: $10\n25",
 		`<ol><li>Paid: $10</li></ol>25 orders pending.`: "1. Paid: $10\n25 orders pending.",
 		`<ul><li>one</li></ul>two`:                      "• one\ntwo",
 		`<blockquote>Approved</blockquote>No, hold it.`: "Approved\nNo, hold it.",
@@ -70,6 +71,16 @@ func TestMatrixEntityAfterBlock(t *testing.T) {
 		text, entities, err := matrixTextToInline(content, false, nil, func(string) string { return "two" })
 		if err != nil || text != "😀\ntwo" || len(entities) != 1 ||
 			entities[0].Kind != kind || entities[0].Offset != 3 || entities[0].Length != 3 {
+			t.Errorf("%s => %q, entities = %+v, err=%v", content.FormattedBody, text, entities, err)
+		}
+	}
+	for _, block := range []string{"<p>😀</p>", "<table><tr><td>😀</td></tr></table>"} {
+		content := &event.MessageEventContent{MsgType: event.MsgText, Format: event.FormatHTML,
+			FormattedBody: block + `<a href="https://example.org"> <b>two</b></a>`}
+		text, entities, err := matrixTextToInline(content, false, nil, nil)
+		if err != nil || text != "😀 \ntwo" || len(entities) != 2 ||
+			entities[0].Kind != "TYPE_BOLD" || entities[1].Kind != "TYPE_TEXT_URL" ||
+			entities[0].Offset != 4 || entities[1].Offset != 4 || entities[0].Length != 3 || entities[1].Length != 3 {
 			t.Errorf("%s => %q, entities = %+v, err=%v", content.FormattedBody, text, entities, err)
 		}
 	}

@@ -163,7 +163,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 	write := func(value string) int64 {
 		if pendingBreak {
 			if rest := strings.TrimLeft(value, " \t"); rest != "" {
-				if !strings.HasPrefix(rest, "\n") {
+				if !strings.HasPrefix(rest, "\n") && needsBreak() {
 					body.WriteByte('\n')
 					units++
 				}
@@ -358,8 +358,8 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			cellStart = previousStart
 		}
 		// A separator emitted inside an inline wrapper belongs outside its entity.
-		if afterBlock && strings.HasPrefix(body.String()[startByte:], "\n") {
-			entity.Offset++
+		if rest := strings.TrimLeft(body.String()[startByte:], " \t"); afterBlock && strings.HasPrefix(rest, "\n") {
+			entity.Offset = units - int64(utf16Length(rest)) + 1
 		}
 		entity.Length = units - entity.Offset
 		if entity.Kind != "" && entity.Length > 0 {
@@ -369,10 +369,10 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			}
 		}
 		if block && tag != "tr" {
-			if depth == 0 {
-				pendingBreak = needsBreak()
-			} else if node.NextSibling != nil {
+			if depth > 0 && node.NextSibling != nil {
 				newline()
+			} else {
+				pendingBreak = needsBreak()
 			}
 		}
 		if units > maxInlineTextUTF16Units {
