@@ -56,18 +56,30 @@ func TestMatrixLocationBecomesAMapLink(t *testing.T) {
 		t.Fatalf("text = %q, %v", text, err)
 	}
 	const link = "https://maps.apple.com/?ll=1.000000,2.000000"
-	for _, tc := range []struct{ body, want string }{
-		{"Pickup at north gate (geo:1,2)", "Pickup at north gate\n" + link},
-		{"Pickup at north gate\ngeo:1,2", "Pickup at north gate\n" + link},
-		{"Meet geo:1,2 after lunch", "Meet after lunch\n" + link},
-		{`User Location "north gate" geo:1,2 at 2026-01-01T12:00:00.000Z`, "north gate\n" + link},
-		{"Location geo:1,2 at 2026-01-01T12:00:00Z", link},
-		{"Location geo:1,2", link},
-		{"Location was shared at geo:1,2", link},
-		{"geo:1,2", link},
-		{"Location: Office\nMain Street", "Location: Office\nMain Street\n" + link},
+	for _, tc := range []struct{ body, uri, want string }{
+		{"Pickup at north gate (geo:1,2)", "geo:1,2", "Pickup at north gate\n" + link},
+		{"Pickup at north gate\ngeo:1,2", "geo:1,2", "Pickup at north gate\n" + link},
+		{"Meet geo:1,2 after lunch", "geo:1,2", "Meet after lunch\n" + link},
+		{`User Location "north gate" geo:1,2 at 2026-01-01T12:00:00.000Z`, "geo:1,2", "north gate\n" + link},
+		{"Location geo:1,2 at 2026-01-01T12:00:00Z", "geo:1,2", link},
+		{"Location geo:1,2", "geo:1,2", link},
+		{"Location was shared at geo:1,2", "geo:1,2", link},
+		{"geo:1,2", "geo:1,2", link},
+		{"Location: Office\nMain Street", "geo:1,2", "Location: Office\nMain Street\n" + link},
+		{"Location geo:1,2", "geo:1,2;u=35", link},
+		{"Location geo:1,2;u=35", "geo:1,2", link},
+		{"Location (geo:1,2)", "geo:1,2", link},
+		{"Meet at geo:1,2,3", "geo:1,2", "Meet at geo:1,2,3\n" + link},
+		{"Meet at geo:1,23", "geo:1,2", "Meet at geo:1,23\n" + link},
+		{"Detour via geo:1,23 then geo:1,2", "geo:1,2", "Detour via geo:1,23 then\n" + link},
+		{"Pickup geo:1,2 geo:1,2", "geo:1,2", "Pickup\n" + link},
+		{`Location "geo:1,2" geo:1,2 at 2026-01-01T12:00:00Z`, "geo:1,2", link},
+		{`Location "Pickup geo:1,2" geo:1,2 at 2026-01-01T12:00:00Z`, "geo:1,2", "Pickup\n" + link},
+		{"Location \"North gate\nRing twice\" geo:1,2 at 2026-01-01T12:00:00Z", "geo:1,2", "North gate\nRing twice\n" + link},
+		{"North gate\ngeo:1,2\nRing twice", "geo:1,2", "North gate\nRing twice\n" + link},
+		{"Meet at geo:1,2, bring ID", "geo:1,2", "Meet at, bring ID\n" + link},
 	} {
-		text, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, Body: tc.body, GeoURI: "geo:1,2"}, nil)
+		text, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, Body: tc.body, GeoURI: tc.uri}, nil)
 		if err != nil || text != tc.want {
 			t.Errorf("body %q: text = %q, %v, want %q", tc.body, text, err, tc.want)
 		}
@@ -77,6 +89,9 @@ func TestMatrixLocationBecomesAMapLink(t *testing.T) {
 		{"org.matrix.msc3488.location", "South gate", "South gate"},
 		{"m.location", "geo:1,2", "Office"},
 		{"m.location", " ", "Office"},
+		{"m.location", "geo:1,2;u=35", "Office"},
+		{"m.location", "North gate (geo:1,2;u=35)", "North gate"},
+		{"m.location", "geo:1,23", "geo:1,23"},
 	} {
 		evt := &event.Event{Content: event.Content{Raw: map[string]any{
 			tc.key: map[string]any{"description": tc.description},
@@ -88,6 +103,28 @@ func TestMatrixLocationBecomesAMapLink(t *testing.T) {
 	}
 	if _, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, GeoURI: "geo:999,2"}, nil); err == nil {
 		t.Fatal("invalid coordinates accepted")
+	}
+}
+
+func TestMatrixLocationHandler(t *testing.T) {
+	for _, tc := range []struct {
+		sender     *bridgev2.OrigSender
+		body, want string
+	}{
+		{nil, "Location geo:1,2", "North gate"},
+		{&bridgev2.OrigSender{}, "**Alice** sent a location", "**Alice** sent a location"},
+	} {
+		b := newThreadBridge(t)
+		msg := b.matrixReply("$location", nil)
+		msg.ThreadRoot, msg.Content.RelatesTo = nil, nil
+		msg.OrigSender = tc.sender
+		msg.Content.MsgType, msg.Content.GeoURI, msg.Content.Body = event.MsgLocation, "geo:1,2", tc.body
+		msg.Event.Content.Raw = map[string]any{"m.location": map[string]any{"description": "North gate"}}
+		_, err := b.HandleMatrixMessage(t.Context(), msg)
+		mustNoError(t)(err)
+		if len(b.inline.sends) != 1 || b.inline.sends[0].Text != tc.want+"\nhttps://maps.apple.com/?ll=1.000000,2.000000" {
+			t.Fatalf("body %q: sent %+v", tc.body, b.inline.sends)
+		}
 	}
 }
 

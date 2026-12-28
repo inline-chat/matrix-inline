@@ -28,7 +28,8 @@ func normalizeReaction(reaction string) string {
 // elsewhere.
 func matrixLocationText(content *event.MessageEventContent, evt *event.Event) (string, error) {
 	geo := strings.TrimPrefix(strings.TrimSpace(content.GeoURI), "geo:")
-	coords := strings.Split(strings.SplitN(geo, ";", 2)[0], ",")
+	coordinates, _, _ := strings.Cut(geo, ";")
+	coords := strings.Split(coordinates, ",")
 	if len(coords) < 2 {
 		return "", errors.New("This location has no coordinates")
 	}
@@ -38,13 +39,13 @@ func matrixLocationText(content *event.MessageEventContent, evt *event.Event) (s
 		return "", errors.New("This location has invalid coordinates")
 	}
 	link := fmt.Sprintf("https://maps.apple.com/?ll=%.6f,%.6f", lat, lon)
-	uri := "geo:" + geo
+	uri := "geo:" + coordinates
 	if evt != nil {
 		for _, key := range []string{"m.location", "org.matrix.msc3488.location"} {
 			location, _ := evt.Content.Raw[key].(map[string]any)
 			description, _ := location["description"].(string)
-			description = strings.TrimSpace(description)
-			if description != "" && description != uri {
+			description = locationBodyDescription(description, uri)
+			if description != "" {
 				return description + "\n" + link, nil
 			}
 		}
@@ -56,30 +57,34 @@ func matrixLocationText(content *event.MessageEventContent, evt *event.Event) (s
 	return description + "\n" + link, nil
 }
 
+// Match the whole token so a longer coordinate stays intact. Leave sentence
+// punctuation behind and consume the line break only on a coordinate-only line.
+const geoToken = `\bgeo:[^\s()"']*[^\s().,;:!?"']`
+const locationToken = `(?:\(` + geoToken + `\)|` + geoToken + `)`
+
+var locationURI = regexp.MustCompile(`(?m)^[ \t]*` + locationToken + `[ \t]*(?:\r?\n)?|[ \t]*` + locationToken)
+
 // The Matrix JS SDK wraps the description in quotes and adds a timestamp.
-var locationBodyPrefix = regexp.MustCompile(`^(?:User )?Location(?: "(.*)")?$`)
+var locationStandardBody = regexp.MustCompile(`^(?:(?:User )?Location(?: "((?s:.*))")?|Location was shared at)\s+(` + locationToken + `)(?: at (\S+))?$`)
 
 func locationBodyDescription(body, uri string) string {
+	matches := func(token string) bool {
+		coordinates, _, _ := strings.Cut(strings.Trim(token, " \t\r\n()"), ";")
+		return coordinates == uri
+	}
 	body = strings.TrimSpace(body)
-	before, after, found := strings.Cut(body, uri)
-	if !found {
-		return body
-	}
-	if strings.HasSuffix(before, "(") && strings.HasPrefix(after, ")") {
-		before, after = strings.TrimSuffix(before, "("), strings.TrimPrefix(after, ")")
-	}
-	before, after = strings.TrimSpace(before), strings.TrimSpace(after)
-	if before == "Location was shared at" {
-		before = ""
-	} else if match := locationBodyPrefix.FindStringSubmatch(before); match != nil {
-		before = match[1]
-		if stamp, ok := strings.CutPrefix(after, "at "); ok {
-			if _, err := time.Parse(time.RFC3339, stamp); err == nil {
-				after = ""
-			}
+	if m := locationStandardBody.FindStringSubmatch(body); m != nil && matches(m[2]) {
+		if _, err := time.Parse(time.RFC3339, m[3]); m[3] == "" || err == nil {
+			body = m[1]
 		}
 	}
-	return strings.TrimSpace(before + " " + after)
+	body = locationURI.ReplaceAllStringFunc(body, func(token string) string {
+		if matches(token) {
+			return ""
+		}
+		return token
+	})
+	return strings.TrimSpace(body)
 }
 
 func isMatrixVCard(content *event.MessageEventContent) bool {
