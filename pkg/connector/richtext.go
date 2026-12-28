@@ -563,18 +563,15 @@ const maxMatrixTextBytes = 28_000
 
 const matrixTextCutOffNotice = "\n\n… (message cut off, open Inline to read the rest)"
 
-// fitInlineTextForMatrix keeps converted text under maxMatrixTextBytes. It
-// drops the formatted body first and cuts the plain body only when that alone
-// is still too long.
-func fitInlineTextForMatrix(converted *bridgev2.ConvertedMessage) {
-	if converted == nil {
-		return
+// fitInlineTextForMatrix reports only cuts to the plain body. Dropping
+// formatting alone still leaves the complete text available for edits.
+func fitInlineTextForMatrix(content *event.MessageEventContent) bool {
+	if content == nil {
+		return false
 	}
-	for _, part := range converted.Parts {
-		if part != nil && part.Content != nil {
-			fitMatrixContentText(part.Content)
-		}
-	}
+	body := content.Body
+	fitMatrixContentText(content)
+	return content.Body != body
 }
 
 func fitMatrixContentText(content *event.MessageEventContent) bool {
