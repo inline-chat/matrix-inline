@@ -33,6 +33,25 @@ func TestMatrixListsHeadingsAndQuotesReachInline(t *testing.T) {
 	}
 }
 
+func TestMatrixTextAfterBlockStartsOnNewLine(t *testing.T) {
+	for html, want := range map[string]string{
+		`<p>Paid: $10</p>25 orders pending.`:            "Paid: $10\n25 orders pending.",
+		`<ol><li>Paid: $10</li></ol>25 orders pending.`: "1. Paid: $10\n25 orders pending.",
+		`<ul><li>one</li></ul>two`:                      "• one\ntwo",
+		`<blockquote>Approved</blockquote>No, hold it.`: "Approved\nNo, hold it.",
+		`<h2>Plan</h2>Details`:                          "Plan\nDetails",
+		`<pre><code>run</code></pre>Done`:               "run\nDone",
+		"<p>one</p>\ntwo":                               "one\ntwo",
+		`<p>one</p><br>two`:                             "one\ntwo",
+	} {
+		content := &event.MessageEventContent{MsgType: event.MsgText, Format: event.FormatHTML, FormattedBody: html}
+		text, _, err := matrixTextToInline(content, false, nil, nil)
+		if err != nil || text != want {
+			t.Errorf("%s => %q (want %q), err=%v", html, text, want, err)
+		}
+	}
+}
+
 func TestInlineBlockquoteRendersInMatrix(t *testing.T) {
 	content := &event.MessageEventContent{MsgType: event.MsgText, Body: "said: hi"}
 	applyInlineEntities(content, "said: hi", []sidecar.MessageEntityRecord{{Kind: "TYPE_BLOCKQUOTE", Offset: 6, Length: 2}}, nil, nil)

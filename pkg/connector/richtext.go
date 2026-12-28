@@ -144,9 +144,14 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			return "", nil, fmt.Errorf("Matrix formatted message is too large")
 		}
 		var err error
-		nodes, err = xhtml.ParseFragment(strings.NewReader(content.FormattedBody), &xhtml.Node{Type: xhtml.ElementNode, Data: "div", DataAtom: atom.Div})
+		root := &xhtml.Node{Type: xhtml.ElementNode, Data: "div", DataAtom: atom.Div}
+		nodes, err = xhtml.ParseFragment(strings.NewReader(content.FormattedBody), root)
 		if err != nil {
 			return "", nil, fmt.Errorf("parse Matrix formatted text: %w", err)
+		}
+		// ParseFragment detaches the nodes. Restore sibling links for block breaks.
+		for _, node := range nodes {
+			root.AppendChild(node)
 		}
 	} else if !utf8.ValidString(text) {
 		return "", nil, fmt.Errorf("Inline text must be valid UTF-8")
@@ -346,22 +351,22 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 				return fmt.Errorf("Matrix formatted text has too many entities")
 			}
 		}
-		if block && tag != "tr" && node.NextSibling != nil {
-			newline()
+		if next := node.NextSibling; block && tag != "tr" && next != nil {
+			// Nested blocks and tables already added a break unconditionally.
+			// For other top-level blocks, keep an existing break single.
+			explicitBreak := next.DataAtom == atom.Br || (next.Type == xhtml.TextNode && strings.HasPrefix(next.Data, "\n"))
+			if depth > 0 || tag == "table" || !explicitBreak {
+				newline()
+			}
 		}
 		if units > maxInlineTextUTF16Units {
 			return errInlineTextTooLong
 		}
 		return nil
 	}
-	for i, node := range nodes {
+	for _, node := range nodes {
 		if err := walk(node, 0, false, false); err != nil {
 			return "", nil, err
-		}
-		// ParseFragment detaches its top-level nodes, so a table here
-		// has no NextSibling even when more text follows.
-		if node.DataAtom == atom.Table && i+1 < len(nodes) {
-			newline()
 		}
 	}
 	text = body.String()
