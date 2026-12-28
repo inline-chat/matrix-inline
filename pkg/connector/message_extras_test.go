@@ -13,10 +13,11 @@ import (
 
 func TestMatrixListParagraphsStayWithMarkers(t *testing.T) {
 	for html, want := range map[string]string{
-		`<ol><li><p>Pack</p></li><li><p>Ship</p></li></ol>`:               "1. Pack\n2. Ship",
-		"<ul>\n<li>\n<p>Pack</p>\n</li>\n<li>\n<p>Ship</p>\n</li>\n</ul>": "\n• Pack\n\n\n• Ship\n\n\n",
-		`<ol><li></li><li><p>Pack</p><p>Use tape.</p></li></ol>`:          "1. \n2. Pack\nUse tape.",
-		`<ol><li><ul><li><p>deep</p></li></ul></li></ol>`:                 "1. \n  • deep",
+		`<ol><li><p>Pack</p></li><li><p>Ship</p></li></ol>`:                              "1. Pack\n2. Ship",
+		"<ol>\n<li>\n<!-- note -->\n<p>Pack</p>\n</li>\n<li>\n<p>Ship</p>\n</li>\n</ol>": "\n1. Pack\n\n\n2. Ship\n\n\n",
+		"<ul>\n<li>\n<p>Pack</p>\n</li>\n<li>\n<p>Ship</p>\n</li>\n</ul>":                "\n• Pack\n\n\n• Ship\n\n\n",
+		`<ol><li></li><li><p>Pack</p><p>Use tape.</p></li></ol>`:                         "1. \n2. Pack\nUse tape.",
+		`<ol><li><ul><li><p>deep</p></li></ul></li></ol>`:                                "1. \n  • deep",
 	} {
 		content := &event.MessageEventContent{MsgType: event.MsgText, Format: event.FormatHTML, FormattedBody: html}
 		text, _, err := matrixTextToInline(content, false, nil, nil)
