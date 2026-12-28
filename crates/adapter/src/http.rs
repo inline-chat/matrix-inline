@@ -1330,7 +1330,6 @@ async fn press_button(
 fn login_error(mut error: ClientRequestError) -> ClientRequestError {
     // The REST backend exposes the API error name only in "api error: NAME: description".
     if let ClientRequestError::Backend(err) = &mut error
-        && err.category == ClientErrorCategory::Internal
         && let Some((name, _)) = err
             .message
             .strip_prefix("api error: ")
