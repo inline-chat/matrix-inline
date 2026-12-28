@@ -194,12 +194,27 @@ impl AdapterEventStore {
                 .optional()?;
             if let Some(payload) = existing {
                 let mut envelope: SidecarEventEnvelope = serde_json::from_str(&payload)?;
-                if envelope.generation.is_empty() {
-                    envelope.generation = generation;
+                if envelope.event == event {
+                    if envelope.generation.is_empty() {
+                        envelope.generation = generation;
+                    }
+                    transaction.commit()?;
+                    return Ok(envelope);
                 }
-                transaction.commit()?;
-                return Ok(envelope);
+                // Converting a client store starts its delivery IDs again, so a
+                // receipt left by a crash can carry a new event's ID.
+                transaction.execute(
+                    "DELETE FROM sidecar_client_delivery_receipts
+                     WHERE session_namespace = ?1 AND client_delivery_id = ?2",
+                    params![namespace, client_delivery_id],
+                )?;
             }
+            // So can an event the bridge hasn't acknowledged yet.
+            transaction.execute(
+                "UPDATE sidecar_events SET client_delivery_id = NULL
+                 WHERE session_namespace = ?1 AND client_delivery_id = ?2",
+                params![namespace, client_delivery_id],
+            )?;
         }
         let current = latest_sequence(&transaction, &namespace)?;
         let sequence = current
@@ -676,6 +691,39 @@ mod tests {
         assert_eq!(first.sequence, Some(1));
         assert!(store.replay("team", 1).unwrap().is_empty());
         store.finalize_client_delivery("team", 42).unwrap();
+    }
+
+    /// Upgrading from 0.3.1 starts the client's delivery IDs again.
+    #[test]
+    fn a_reused_delivery_id_does_not_drop_or_block_a_new_event() {
+        let deleted = |message_id| ClientEvent::MessageDeleted {
+            chat_id: InlineId::new(7),
+            message_id: InlineId::new(message_id),
+        };
+        // The older event keeps its receipt after a crash, or only its row
+        // while the bridge has yet to acknowledge it.
+        for crashed in [true, false] {
+            let store = AdapterEventStore::open_in_memory("team").unwrap();
+            store
+                .append_for_namespace_delivery("team", Some(42), deleted(11))
+                .unwrap();
+            if !crashed {
+                store.finalize_client_delivery("team", 42).unwrap();
+            }
+
+            let next = store
+                .append_for_namespace_delivery("team", Some(42), deleted(12))
+                .unwrap();
+
+            assert_eq!(next.sequence, Some(2));
+            let events: Vec<_> = store
+                .replay("team", 0)
+                .unwrap()
+                .into_iter()
+                .map(|envelope| envelope.event)
+                .collect();
+            assert_eq!(events, [deleted(11), deleted(12)]);
+        }
     }
 
     #[test]
