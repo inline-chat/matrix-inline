@@ -238,7 +238,7 @@ func TestUnplayableVideoGoesAsFile(t *testing.T) {
 		{"clip.MP4", "video/mp4", "video"},
 		{"clip.mp4", "video/quicktime", "document"},
 		{"clip.mp4", "video/webm", "document"},
-		{"clip.mp4", "", "document"},
+		{"clip.mp4", "", "video"},
 		{"clip.mov", "video/mp4", "document"},
 		{"clip", "video/mp4", "document"},
 	} {

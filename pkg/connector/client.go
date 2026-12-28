@@ -4461,6 +4461,8 @@ func matrixMediaMimeType(content *event.MessageEventContent) string {
 	switch effectiveMatrixMessageType(content) {
 	case event.MsgImage:
 		return "image/jpeg"
+	case event.MsgVideo:
+		return "video/mp4"
 	case event.MsgAudio:
 		return "audio/ogg"
 	default:
