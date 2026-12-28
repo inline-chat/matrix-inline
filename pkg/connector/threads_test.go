@@ -159,6 +159,7 @@ type fakeInline struct {
 	calls        []string
 	sends        []sidecar.SendTextRequest
 	edits        []sidecar.EditMessageRequest
+	reacts       []sidecar.ReactRequest
 	reads        []sidecar.ReadRequest
 	creates      int
 	failChat     int64
@@ -319,6 +320,11 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			mutation.MessageID = &messageID
 		}
 		writeConnectorSidecarResult(f.t, w, "message", mutation)
+	case "/rpc/react":
+		var request sidecar.ReactRequest
+		decode(&request)
+		f.reacts = append(f.reacts, request)
+		writeConnectorSidecarResult(f.t, w, "empty", nil)
 	case "/rpc/edit":
 		var request sidecar.EditMessageRequest
 		decode(&request)

@@ -384,7 +384,7 @@ func (ic *InlineClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) 
 func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
 	features := &event.RoomFeatures{
 		// Clients cache features by ID: bump the date when they change.
-		ID:            "chat.inline.capabilities.2026_12_26_1+dm",
+		ID:            "chat.inline.capabilities.2026_12_28_2+dm",
 		MaxTextLength: maxInlineTextUTF16Units,
 		Formatting: event.FormattingFeatureMap{
 			event.FmtBold: event.CapLevelFullySupported, event.FmtItalic: event.CapLevelFullySupported, event.FmtUnderline: event.CapLevelFullySupported, event.FmtStrikethrough: event.CapLevelFullySupported, event.FmtInlineCode: event.CapLevelFullySupported, event.FmtCodeBlock: event.CapLevelFullySupported, event.FmtSyntaxHighlighting: event.CapLevelFullySupported, event.FmtInlineLink: event.CapLevelFullySupported, event.FmtUserLink: event.CapLevelPartialSupport,
@@ -470,11 +470,10 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 		Reply:  event.CapLevelPartialSupport,
 		Thread: event.CapLevelFullySupported,
 		// Inline has no poll message yet.
-		Poll:          event.CapLevelRejected,
-		Edit:          event.CapLevelFullySupported,
-		Delete:        event.CapLevelFullySupported,
-		Reaction:      event.CapLevelFullySupported,
-		ReactionCount: 1,
+		Poll:     event.CapLevelRejected,
+		Edit:     event.CapLevelFullySupported,
+		Delete:   event.CapLevelFullySupported,
+		Reaction: event.CapLevelFullySupported,
 		// Inline only accepts a single Unicode emoji as a reaction.
 		CustomEmojiReactions: false,
 		ReadReceipts:         true,
@@ -482,7 +481,7 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 		MarkAsUnread:         true,
 	}
 	if portal != nil && portal.OtherUserID == "" {
-		features.ID = "chat.inline.capabilities.2026_12_26_1+group"
+		features.ID = "chat.inline.capabilities.2026_12_28_2+group"
 		features.State = event.StateFeatureMap{
 			event.StateRoomName.Type: {Level: event.CapLevelFullySupported},
 		}
@@ -748,10 +747,9 @@ func (ic *InlineClient) PreHandleMatrixReaction(ctx context.Context, msg *bridge
 		return bridgev2.MatrixReactionPreResponse{}, unsupportedMatrixOperation(errors.New("Inline doesn't support custom emoji reactions"))
 	}
 	return bridgev2.MatrixReactionPreResponse{
-		SenderID:     ic.GetUserID(),
-		EmojiID:      networkid.EmojiID(reaction),
-		Emoji:        reaction,
-		MaxReactions: 1,
+		SenderID: ic.GetUserID(),
+		EmojiID:  networkid.EmojiID(reaction),
+		Emoji:    reaction,
 	}, nil
 }
 
