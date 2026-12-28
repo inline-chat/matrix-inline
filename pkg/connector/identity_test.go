@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -603,6 +604,16 @@ func TestCreateGroupParticipants(t *testing.T) {
 					t.Fatalf("expected a new group room, got %s (%v)", response.MXID, response.Portal.RoomType)
 				}
 				request := b.inline.createChats[0]
+				if request.Title == nil || *request.Title != "Project" {
+					t.Fatalf("wrong title: %+v", request)
+				}
+				var wantParticipants []sidecar.ChatCreateParticipant
+				if wantPeople {
+					wantParticipants = []sidecar.ChatCreateParticipant{{UserID: 7}}
+				}
+				if !slices.Equal(request.Participants, wantParticipants) {
+					t.Fatalf("participants: got %v, want %v", request.Participants, wantParticipants)
+				}
 				if request.IsPublic != (test.kind == "public_channel") {
 					t.Fatalf("wrong visibility: %+v", request)
 				}
