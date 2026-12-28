@@ -301,6 +301,50 @@ func TestPendingWorkspaceLinkRetryRechecksPrivateChatAccess(t *testing.T) {
 	}
 }
 
+func TestChatDeleteSpaceRefusalDoesNotBlockLiveReaction(t *testing.T) {
+	b := newThreadBridge(t)
+	b.stored(textMessage(7, 11, 2000))
+	b.matrix.out.take()
+	b.storeNamespace, b.sidecarEventGeneration = "fixture", "test"
+	var ack atomic.Uint64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rpc/events/ack" {
+			b.inline.ServeHTTP(w, r)
+			return
+		}
+		var req sidecar.EventAckRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		ack.Store(req.Sequence)
+		json.NewEncoder(w).Encode(sidecar.EventAckResponse{Generation: "test", AcknowledgedSequence: req.Sequence})
+	}))
+	defer server.Close()
+	b.Sidecar = sidecar.NewClient(server.URL).WithSessionNamespace("fixture")
+	mustNoError(t)(b.saveWorkspaceNavigation(t.Context(), map[string]*WorkspaceNavigation{
+		"3": {SpaceID: 3, Active: true, RoomID: "!space:example.org", Links: map[string]WorkspaceRoomLink{
+			"8": {RoomID: "!deleted:example.org", Attached: true},
+		}},
+	}))
+	b.matrix.out.state.failure = errors.New("Matrix refused Space change")
+	for i, evt := range []sidecar.ClientEvent{
+		{Type: "ChatDeleted", ChatDeleted: &sidecar.ChatIDEvent{ChatID: 8}},
+		{Type: "ReactionChanged", ReactionChanged: &sidecar.ReactionChangedEvent{ChatID: 7, MessageID: 11, UserID: 7, Reaction: "👍"}},
+	} {
+		seq := uint64(i + 1)
+		err := b.handleSequencedSidecarEvent(t.Context(), &sidecar.EventEnvelope{
+			SessionNamespace: "fixture", Generation: "test", Reliability: sidecar.EventLossless, Sequence: &seq, Event: evt,
+		})
+		if err != nil {
+			t.Fatalf("%s blocked live events at ack %d: %v", evt.Type, ack.Load(), err)
+		}
+	}
+	sent := b.matrix.out.take()
+	if ack.Load() != 2 || len(sent) != 1 || sent[0].kind != event.EventReaction || sent[0].room != b.room.MXID {
+		t.Fatalf("ack %d, Matrix events %+v", ack.Load(), sent)
+	}
+}
+
 func TestDeletedChatNavigationCleanupRetriesAndPreservesOtherRooms(t *testing.T) {
 	db := testBridgeDatabase(t)
 	bridge, api := identityTestBridge(t, db)
@@ -313,16 +357,25 @@ func TestDeletedChatNavigationCleanupRetriesAndPreservesOtherRooms(t *testing.T)
 	}
 	client := &InlineClient{UserLogin: &bridgev2.UserLogin{UserLogin: login, Bridge: bridge}}
 	api.failure = errors.New("Matrix unavailable")
+	_, err := db.Exec(t.Context(), "CREATE TRIGGER fail_save BEFORE UPDATE ON user_login BEGIN SELECT RAISE(FAIL, 'save failed'); END")
+	mustNoError(t)(err)
 	if err := client.removeChatWorkspaceLinks(t.Context(), 7); err == nil {
-		t.Fatal("failed link removal was accepted")
+		t.Fatal("accepted deletion without saving the pending removal")
 	}
-	if len(client.workspaceNavigationSnapshot()["3"].Links) != 2 {
-		t.Fatal("failed cleanup discarded its retry state")
+	_, err = db.Exec(t.Context(), "DROP TRIGGER fail_save")
+	mustNoError(t)(err)
+	mustNoError(t)(client.removeChatWorkspaceLinks(t.Context(), 7))
+	restored, err := db.UserLogin.GetByID(t.Context(), "1")
+	mustNoError(t)(err)
+	client = &InlineClient{AccountID: "1", UserLogin: &bridgev2.UserLogin{UserLogin: restored, Bridge: bridge}}
+	if !client.workspaceNavigationSnapshot()["3"].Links["7"].PendingRemoval {
+		t.Fatal("failed cleanup lost its retry state on reload")
 	}
+	// Keep the existing Space without creating or updating its portal.
+	client.dmOnly = true
+	mustNoError(t)(client.reconcileWorkspaceNavigation(t.Context(), &sidecar.AccountStateSnapshot{}))
 	api.failure = nil
-	if err := client.removeChatWorkspaceLinks(t.Context(), 7); err != nil {
-		t.Fatal(err)
-	}
+	client.retryWorkspaceLinks(t.Context())
 	stored, err := db.UserLogin.GetByID(t.Context(), "1")
 	if err != nil {
 		t.Fatal(err)

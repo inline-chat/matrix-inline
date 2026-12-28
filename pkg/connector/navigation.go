@@ -31,8 +31,9 @@ type WorkspaceNavigation struct {
 }
 
 type WorkspaceRoomLink struct {
-	RoomID   id.RoomID `json:"room_id"`
-	Attached bool      `json:"attached"`
+	RoomID         id.RoomID `json:"room_id"`
+	Attached       bool      `json:"attached"`
+	PendingRemoval bool      `json:"pending_removal,omitempty"`
 }
 
 func (ic *InlineClient) workspacePortalID(spaceID int64) networkid.PortalID {
@@ -262,7 +263,7 @@ func (ic *InlineClient) reconcileWorkspaceNavigation(ctx context.Context, snapsh
 			}
 		}
 		for chatID, link := range space.Links {
-			remove := !space.Active
+			remove := link.PendingRemoval || !space.Active
 			if parsed, err := strconv.ParseInt(chatID, 10, 64); err == nil {
 				if dialog, ok := ic.cachedDialog(parsed); ok {
 					remove = remove || !ic.shouldProjectDialog(ctx, dialog) || (dialog.StructureKnown && (dialog.SpaceID == nil || *dialog.SpaceID != space.SpaceID))
@@ -285,7 +286,7 @@ func (ic *InlineClient) reconcileWorkspaceNavigation(ctx context.Context, snapsh
 					}
 				}
 				if err := ic.sendWorkspaceLink(ctx, space.RoomID, link.RoomID, remove); err != nil {
-					if firstErr == nil {
+					if !link.PendingRemoval && firstErr == nil {
 						firstErr = err
 					}
 					continue
@@ -360,7 +361,7 @@ func (ic *InlineClient) syncDialogWorkspaceLink(ctx context.Context, portal *bri
 }
 
 // A source chat deletion revokes its navigation independently of workspace
-// membership. Persisted source deletion events keep this cleanup retryable.
+// membership. Keep refused removals on the login so the event can advance.
 func (ic *InlineClient) removeChatWorkspaceLinks(ctx context.Context, chatID int64) error {
 	if ic.UserLogin == nil || ic.UserLogin.Bridge == nil {
 		return nil
@@ -376,9 +377,11 @@ func (ic *InlineClient) removeChatWorkspaceLinks(ctx context.Context, chatID int
 			continue
 		}
 		if err := ic.sendWorkspaceLink(ctx, space.RoomID, link.RoomID, true); err != nil {
-			return err
+			link.PendingRemoval = true
+			space.Links[chatKey] = link
+		} else {
+			delete(space.Links, chatKey)
 		}
-		delete(space.Links, chatKey)
 		changed = true
 	}
 	if changed {
