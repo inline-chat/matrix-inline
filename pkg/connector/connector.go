@@ -265,20 +265,16 @@ workspace_name_template: "{{.Name}}"
 }
 
 func upgradeNetworkConfig(helper configupgrade.Helper) {
-	helper.Copy(configupgrade.Str, "displayname")
-	helper.Copy(configupgrade.Str, "network_url")
-	helper.Copy(configupgrade.Str, "network_icon")
-	helper.Copy(configupgrade.Str, "sidecar_url")
-	helper.Copy(configupgrade.Str, "hidden_dialogs")
-	helper.Copy(configupgrade.Bool|configupgrade.Str, "bridge_presence")
-	helper.Copy(configupgrade.Str, "emoji_avatar_dir")
-	helper.Copy(configupgrade.Bool|configupgrade.Str, "workspace_avatar_in_rooms")
-	helper.Copy(configupgrade.Bool|configupgrade.Str, "dm_only")
-	helper.Copy(configupgrade.Bool|configupgrade.Str, "mute_channels_by_default")
-	helper.Copy(configupgrade.Bool|configupgrade.Str, "archive_to_low_priority")
-	helper.Copy(configupgrade.Str, "displayname_template")
-	helper.Copy(configupgrade.Str, "chat_name_template")
-	helper.Copy(configupgrade.Str, "workspace_name_template")
+	// Let the YAML decoder interpret each scalar using the destination field's type.
+	const scalar = configupgrade.Str | configupgrade.Int | configupgrade.Float | configupgrade.Bool | configupgrade.Timestamp
+	for _, key := range []string{
+		"displayname", "network_url", "network_icon", "sidecar_url",
+		"hidden_dialogs", "bridge_presence", "emoji_avatar_dir", "workspace_avatar_in_rooms",
+		"dm_only", "mute_channels_by_default", "archive_to_low_priority",
+		"displayname_template", "chat_name_template", "workspace_name_template",
+	} {
+		helper.Copy(scalar, key)
+	}
 }
 
 func (ic *InlineConnector) GetDBMetaTypes() database.MetaTypes {
