@@ -160,6 +160,7 @@ type fakeInline struct {
 	sends        []sidecar.SendTextRequest
 	edits        []sidecar.EditMessageRequest
 	reads        []sidecar.ReadRequest
+	createChats  []sidecar.CreateThreadRequest
 	creates      int
 	failChat     int64
 
@@ -176,6 +177,11 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	switch r.URL.Path {
+	case "/rpc/chat/create-thread":
+		var request sidecar.CreateThreadRequest
+		decode(&request)
+		f.createChats = append(f.createChats, request)
+		writeConnectorSidecarResult(f.t, w, "created_chat", sidecar.CreatedChat{ChatID: 8, Title: request.Title})
 	case "/rpc/chat/participants":
 		var request sidecar.ChatParticipantsRequest
 		decode(&request)
