@@ -82,6 +82,8 @@ func TestVCardCaptionDoesNotMixContacts(t *testing.T) {
 		file string
 	}{
 		{"complete", cards},
+		{"missing VERSION", strings.Replace(cards, "VERSION:3.0\r\nFN:Zoe", "FN:Zoe", 1)},
+		{"byte order mark", "\ufeff" + cards},
 		{"cut-off Zoe", strings.TrimSuffix(cards, "END:VCARD\r\n")},
 		{"no line break", strings.Replace(cards, "END:VCARD\r\nBEGIN:VCARD", "END:VCARDBEGIN:VCARD", 1)},
 	} {
