@@ -283,8 +283,10 @@ backups encrypted and restrict access to the bridge operator.
 When upgrading from 0.3.1 or earlier, check `network` in `config.yaml` before
 starting the bridge. Those versions replaced the settings there with defaults
 at every start, so a recent backup may hold only defaults too. Enter your
-values again. Rooms bridged while `dm_only` was ignored stay in Matrix until
-you remove them.
+values again. Rooms bridged while `dm_only` was ignored stay in Matrix. With it
+on, they get no new Inline messages, but what you send there still reaches
+Inline. Leave the rooms you don't want. Don't delete the chat for everyone: that
+deletes it in Inline too.
 
 When upgrading from 0.3.1 or earlier, the adapter copies each
 `<name>.sqlite3` client store into a new `<name>.v1.sqlite` beside it. Logins

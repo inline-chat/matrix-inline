@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -100,7 +101,6 @@ func TestValidateConfigRejectsInvalidHiddenDialogsPolicy(t *testing.T) {
 
 func TestLoadConfigPreservesNetworkSettings(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("HOME", dir)
 	ic := &InlineConnector{}
 	br := mxmain.BridgeMain{Connector: ic, ConfigPath: filepath.Join(dir, "config.yaml"), SaveConfig: true}
 	want := Config{
@@ -136,6 +136,8 @@ func TestLoadConfigPreservesNetworkSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// yaml.v3 tags yes as a string but accepts it in bool fields.
+	data = bytes.Replace(data, []byte("dm_only: true"), []byte("dm_only: yes"), 1)
 	if err := os.WriteFile(br.ConfigPath, data, 0600); err != nil {
 		t.Fatal(err)
 	}

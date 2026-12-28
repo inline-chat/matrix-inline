@@ -175,8 +175,8 @@ RUST_LOG=info
 ## Bridge Profile
 
 matrix-inline ships with the official Inline display name, URL, and bridge icon.
-Docker deployments also apply the same icon to the appservice bot profile by
-default.
+The generated config uses the Inline icon for the appservice bot. Docker keeps
+the configured icon and bot avatar unless you set an override.
 
 ```yaml
 appservice:
