@@ -923,34 +923,42 @@ func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.
 	if err != nil {
 		return false, err
 	}
-	first, rest, width, _ := uniseg.FirstGraphemeClusterInString(name, -1)
-	previous, _, _, _ := uniseg.FirstGraphemeClusterInString(msg.Portal.Name, -1)
-	var emoji *string
-	if first != previous && rest != "" && width > 0 && isRoomEmoji(first) && isRoomEmoji(previous) {
-		emoji = &first
-	} else {
-		dialog, _, err := ic.storedDialog(ctx, chatID)
-		if err != nil {
-			return false, inlineMutationError(actionChat, err)
-		}
-		rest = strings.TrimPrefix(name, optionalStringValue(dialog.Emoji))
-		// A mark, joiner, skin tone or tag can extend the prefix into a different emoji.
-		next, _ := utf8.DecodeRuneInString(rest)
-		if unicode.IsMark(next) || next == '\u200d' ||
-			(next >= 0x1F3FB && next <= 0x1F3FF) || (next >= 0xE0020 && next <= 0xE007F) {
-			rest = name
-		}
+	dialog, _, err := ic.dialogState(ctx, chatID)
+	if err != nil {
+		return false, inlineMutationError(actionChat, err)
 	}
-	title := strings.TrimSpace(rest)
+	title, emoji := splitRoomName(name, msg.Portal.Name, optionalStringValue(dialog.Emoji))
 	if title == "" {
 		return false, fmt.Errorf("Inline thread names cannot be empty")
 	}
 	if err := ic.Sidecar.UpdateChatInfo(ctx, sidecar.UpdateChatInfoRequest{ChatID: chatID, Title: &title, Emoji: emoji}); err != nil {
 		return false, inlineMutationError(actionChat, err)
 	}
+	if emoji != nil {
+		ic.updateCachedDialog(chatID, func(dialog *sidecar.DialogRecord) {
+			dialog.Emoji = emoji
+		})
+	}
 	msg.Portal.Name = name
 	msg.Portal.NameSet = true
 	return true, nil
+}
+
+func splitRoomName(name, oldName, icon string) (string, *string) {
+	previous, _, _, _ := uniseg.FirstGraphemeClusterInString(oldName, -1)
+	first, rest, width, _ := uniseg.FirstGraphemeClusterInString(name, -1)
+	if icon != "" && previous == icon && first != previous && rest != "" && width > 0 && isRoomEmoji(first) {
+		return strings.TrimSpace(rest), &first
+	}
+
+	rest = strings.TrimPrefix(name, icon)
+	// A mark, joiner, skin tone or tag can extend the prefix into a different emoji.
+	next, _ := utf8.DecodeRuneInString(rest)
+	if unicode.IsMark(next) || next == '\u200d' ||
+		(next >= 0x1F3FB && next <= 0x1F3FF) || (next >= 0xE0020 && next <= 0xE007F) {
+		return name, nil
+	}
+	return strings.TrimSpace(rest), nil
 }
 
 func isRoomEmoji(first string) bool {
