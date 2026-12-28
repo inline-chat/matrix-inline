@@ -476,11 +476,10 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 		Reply:  event.CapLevelPartialSupport,
 		Thread: event.CapLevelFullySupported,
 		// Inline has no poll message yet.
-		Poll:          event.CapLevelRejected,
-		Edit:          event.CapLevelFullySupported,
-		Delete:        event.CapLevelFullySupported,
-		Reaction:      event.CapLevelFullySupported,
-		ReactionCount: 1,
+		Poll:     event.CapLevelRejected,
+		Edit:     event.CapLevelFullySupported,
+		Delete:   event.CapLevelFullySupported,
+		Reaction: event.CapLevelFullySupported,
 		// Inline only accepts a single Unicode emoji as a reaction.
 		CustomEmojiReactions: false,
 		ReadReceipts:         true,
@@ -767,10 +766,9 @@ func (ic *InlineClient) PreHandleMatrixReaction(ctx context.Context, msg *bridge
 		return bridgev2.MatrixReactionPreResponse{}, unsupportedMatrixOperation(errors.New("Inline doesn't support custom emoji reactions"))
 	}
 	return bridgev2.MatrixReactionPreResponse{
-		SenderID:     ic.GetUserID(),
-		EmojiID:      networkid.EmojiID(reaction),
-		Emoji:        reaction,
-		MaxReactions: 1,
+		SenderID: ic.GetUserID(),
+		EmojiID:  networkid.EmojiID(reaction),
+		Emoji:    reaction,
 	}, nil
 }
 

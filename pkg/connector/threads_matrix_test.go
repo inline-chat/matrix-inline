@@ -89,8 +89,57 @@ func (b *threadBridge) enableMatrixEvents(t *testing.T) {
 }
 
 func (b *threadBridge) queueMatrixMessage(t *testing.T, eventID id.EventID, body string, relate *event.RelatesTo) bridgev2.EventHandlingResult {
-	evt := roomMessage("!room:example.org", body)
-	evt.ID = eventID
-	evt.Content.AsMessage().RelatesTo = relate
-	return b.UserLogin.Bridge.QueueMatrixEvent(t.Context(), evt)
+	return b.queueMatrixEvent(t, eventID, event.EventMessage, &event.MessageEventContent{
+		MsgType: event.MsgText, Body: body, RelatesTo: relate,
+	})
+}
+
+func (b *threadBridge) queueMatrixEvent(t *testing.T, eventID id.EventID, kind event.Type, content any) bridgev2.EventHandlingResult {
+	return b.UserLogin.Bridge.QueueMatrixEvent(t.Context(), &event.Event{
+		ID: eventID, Type: kind, Sender: "@test:example.org", RoomID: b.room.MXID,
+		Content: event.Content{Parsed: content},
+	})
+}
+
+func TestMatrixReactionsCanBeRemovedIndividually(t *testing.T) {
+	b := newThreadBridge(t)
+	b.enableMatrixEvents(t)
+	queue := func(eventID id.EventID, kind event.Type, content any) {
+		t.Helper()
+		result := b.queueMatrixEvent(t, eventID, kind, content)
+		if !result.Success || result.Error != nil {
+			t.Fatalf("handling %s failed: %+v", eventID, result)
+		}
+	}
+	reactions := []struct {
+		id    id.EventID
+		emoji string
+	}{{"$up", "👍"}, {"$down", "👎"}}
+	for _, reaction := range reactions {
+		queue(reaction.id, event.EventReaction, &event.ReactionEventContent{
+			RelatesTo: event.RelatesTo{Type: event.RelAnnotation, EventID: "$root", Key: reaction.emoji},
+		})
+	}
+	for _, sent := range b.matrix.out.take() {
+		if sent.kind == event.EventRedaction {
+			t.Errorf("second reaction redacted %s", sent.redacts)
+		}
+	}
+	if got := b.inline.reacts; len(got) != len(reactions) {
+		t.Fatalf("Inline requests = %+v, want two additions", got)
+	}
+	for i, reaction := range reactions {
+		row, err := b.UserLogin.Bridge.DB.Reaction.GetByMXID(t.Context(), reaction.id)
+		if err != nil || row == nil || string(row.EmojiID) != reaction.emoji {
+			t.Errorf("stored reaction for %s = %+v, %v, want %s", reaction.id, row, err, reaction.emoji)
+		}
+		got := b.inline.reacts[i]
+		if got.ChatID != 7 || got.MessageID != 11 || got.Remove || got.Reaction != reaction.emoji {
+			t.Errorf("Inline request = %+v, want %s added to 7/11", got, reaction.emoji)
+		}
+	}
+	queue("$remove", event.EventRedaction, &event.RedactionEventContent{Redacts: "$up"})
+	if got := b.inline.reacts; len(got) != 3 || got[2].ChatID != 7 || got[2].MessageID != 11 || !got[2].Remove || got[2].Reaction != "👍" {
+		t.Fatalf("Inline requests = %+v, want only 👍 removed", got)
+	}
 }

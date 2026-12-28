@@ -46,6 +46,9 @@ func TestRoomCapabilitiesOnlyAdvertiseWhatInlineAccepts(t *testing.T) {
 	ic := &InlineClient{}
 	for _, portal := range []*bridgev2.Portal{testPortal("7"), nil} {
 		features := ic.GetCapabilities(context.Background(), portal)
+		if features.ReactionCount != 0 {
+			t.Errorf("reaction limit = %d, want unlimited", features.ReactionCount)
+		}
 		if features.CustomEmojiReactions {
 			t.Fatal("custom emoji reactions advertised; Inline accepts a single Unicode emoji only")
 		}
