@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.mau.fi/util/variationselector"
 	"maunium.net/go/mautrix/bridgev2"
@@ -24,7 +26,7 @@ func normalizeReaction(reaction string) string {
 // matrixLocationText turns an m.location event into a description and an
 // Apple Maps link, which opens in Maps on Apple devices and on the web
 // elsewhere.
-func matrixLocationText(content *event.MessageEventContent) (string, error) {
+func matrixLocationText(content *event.MessageEventContent, evt *event.Event) (string, error) {
 	geo := strings.TrimPrefix(strings.TrimSpace(content.GeoURI), "geo:")
 	coords := strings.Split(strings.SplitN(geo, ";", 2)[0], ",")
 	if len(coords) < 2 {
@@ -36,11 +38,48 @@ func matrixLocationText(content *event.MessageEventContent) (string, error) {
 		return "", errors.New("This location has invalid coordinates")
 	}
 	link := fmt.Sprintf("https://maps.apple.com/?ll=%.6f,%.6f", lat, lon)
-	description := strings.TrimSpace(content.Body)
-	if description == "" || strings.Contains(description, "geo:") {
+	uri := "geo:" + geo
+	if evt != nil {
+		for _, key := range []string{"m.location", "org.matrix.msc3488.location"} {
+			location, _ := evt.Content.Raw[key].(map[string]any)
+			description, _ := location["description"].(string)
+			description = strings.TrimSpace(description)
+			if description != "" && description != uri {
+				return description + "\n" + link, nil
+			}
+		}
+	}
+	description := locationBodyDescription(content.Body, uri)
+	if description == "" {
 		return link, nil
 	}
 	return description + "\n" + link, nil
+}
+
+// The Matrix JS SDK wraps the description in quotes and adds a timestamp.
+var locationBodyPrefix = regexp.MustCompile(`^(?:User )?Location(?: "(.*)")?$`)
+
+func locationBodyDescription(body, uri string) string {
+	body = strings.TrimSpace(body)
+	before, after, found := strings.Cut(body, uri)
+	if !found {
+		return body
+	}
+	if strings.HasSuffix(before, "(") && strings.HasPrefix(after, ")") {
+		before, after = strings.TrimSuffix(before, "("), strings.TrimPrefix(after, ")")
+	}
+	before, after = strings.TrimSpace(before), strings.TrimSpace(after)
+	if before == "Location was shared at" {
+		before = ""
+	} else if match := locationBodyPrefix.FindStringSubmatch(before); match != nil {
+		before = match[1]
+		if stamp, ok := strings.CutPrefix(after, "at "); ok {
+			if _, err := time.Parse(time.RFC3339, stamp); err == nil {
+				after = ""
+			}
+		}
+	}
+	return strings.TrimSpace(before + " " + after)
 }
 
 func isMatrixVCard(content *event.MessageEventContent) bool {

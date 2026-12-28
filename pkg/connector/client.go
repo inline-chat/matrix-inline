@@ -550,7 +550,7 @@ func (ic *InlineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.M
 // handleMatrixLocationMessage sends a location as a map link, since Inline has
 // no location message. Inline shows its usual link preview for it.
 func (ic *InlineClient) handleMatrixLocationMessage(ctx context.Context, msg *bridgev2.MatrixMessage, chatID int64, reply *int64) (*bridgev2.MatrixMessageResponse, error) {
-	text, err := matrixLocationText(msg.Content)
+	text, err := matrixLocationText(msg.Content, msg.Event)
 	if err != nil {
 		return nil, unsupportedMatrixOperation(err)
 	}

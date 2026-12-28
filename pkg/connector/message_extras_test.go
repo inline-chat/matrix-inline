@@ -51,15 +51,42 @@ func TestReactionsUseTheFullyQualifiedEmoji(t *testing.T) {
 }
 
 func TestMatrixLocationBecomesAMapLink(t *testing.T) {
-	text, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, Body: "Office", GeoURI: "geo:51.5008,0.1247;u=35"})
+	text, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, Body: "Office", GeoURI: "geo:51.5008,0.1247;u=35"}, nil)
 	if err != nil || text != "Office\nhttps://maps.apple.com/?ll=51.500800,0.124700" {
 		t.Fatalf("text = %q, %v", text, err)
 	}
-	text, _ = matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, Body: "Location geo:1,2", GeoURI: "geo:1,2"})
-	if text != "https://maps.apple.com/?ll=1.000000,2.000000" {
-		t.Fatalf("text = %q", text)
+	const link = "https://maps.apple.com/?ll=1.000000,2.000000"
+	for _, tc := range []struct{ body, want string }{
+		{"Pickup at north gate (geo:1,2)", "Pickup at north gate\n" + link},
+		{"Pickup at north gate\ngeo:1,2", "Pickup at north gate\n" + link},
+		{"Meet geo:1,2 after lunch", "Meet after lunch\n" + link},
+		{`User Location "north gate" geo:1,2 at 2026-01-01T12:00:00.000Z`, "north gate\n" + link},
+		{"Location geo:1,2 at 2026-01-01T12:00:00Z", link},
+		{"Location geo:1,2", link},
+		{"Location was shared at geo:1,2", link},
+		{"geo:1,2", link},
+		{"Location: Office\nMain Street", "Location: Office\nMain Street\n" + link},
+	} {
+		text, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, Body: tc.body, GeoURI: "geo:1,2"}, nil)
+		if err != nil || text != tc.want {
+			t.Errorf("body %q: text = %q, %v, want %q", tc.body, text, err, tc.want)
+		}
 	}
-	if _, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, GeoURI: "geo:999,2"}); err == nil {
+	for _, tc := range []struct{ key, description, want string }{
+		{"m.location", "North gate", "North gate"},
+		{"org.matrix.msc3488.location", "South gate", "South gate"},
+		{"m.location", "geo:1,2", "Office"},
+		{"m.location", " ", "Office"},
+	} {
+		evt := &event.Event{Content: event.Content{Raw: map[string]any{
+			tc.key: map[string]any{"description": tc.description},
+		}}}
+		text, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, Body: "Office (geo:1,2)", GeoURI: "geo:1,2"}, evt)
+		if err != nil || text != tc.want+"\n"+link {
+			t.Errorf("%s description %q: text = %q, %v", tc.key, tc.description, text, err)
+		}
+	}
+	if _, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, GeoURI: "geo:999,2"}, nil); err == nil {
 		t.Fatal("invalid coordinates accepted")
 	}
 }
