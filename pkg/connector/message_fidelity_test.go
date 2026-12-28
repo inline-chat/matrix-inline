@@ -330,6 +330,96 @@ func TestBoundedMatrixMediaNetworkFailureIsRetryable(t *testing.T) {
 	}
 }
 
+type matrixEditCase struct {
+	name, text string
+	before     string
+	fromMatrix bool
+	stored     *event.MessageEventContent
+	refuse     bool
+}
+
+func (test matrixEditCase) target(t *testing.T, client *InlineClient, portal *bridgev2.Portal) *database.Message {
+	t.Helper()
+	target := &database.Message{ID: makeMessageID(7, 11), Room: portal.PortalKey}
+	if test.stored != nil {
+		target.Metadata = &MessageMetadata{MatrixContent: test.stored, MediaHandled: true}
+		return target
+	}
+	if test.fromMatrix {
+		msg := &bridgev2.MatrixMessage{}
+		msg.Content = &event.MessageEventContent{MsgType: event.MsgText, Body: "1" + test.text}
+		sent, err := client.matrixSendResponse(msg, 7, &sidecar.MessageMutation{State: sidecar.TransactionCompleted, MessageID: fidelityInt(11)}, msg.Content.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sent.DB.Room = portal.PortalKey
+		return sent.DB
+	}
+	source := sidecar.MessageRecord{ChatID: 7, MessageID: 11, SenderID: 1, Content: sidecar.MessageContent{Type: "text", Text: "1" + test.text}}
+	if test.before != "" {
+		source.Content.Text = "1" + test.before
+	}
+	if test.name == "formatting dropped" {
+		source.Metadata.Entities = []sidecar.MessageEntityRecord{{Kind: "TYPE_BOLD", Offset: 0, Length: 1}}
+	}
+	converted, err := convertInlineMessage(t.Context(), portal, nil, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.Metadata = converted.Parts[0].DBMetadata
+	if test.before != "" {
+		source.Content.Text = "1" + test.text
+		if _, err := convertInlineMessageEdit(t.Context(), portal, nil, []*database.Message{target}, source); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return target
+}
+
+func TestMatrixEditOfConvertedInlineText(t *testing.T) {
+	const literal = " copied text\n\n… (message cut off, open Inline to read the rest)"
+	long := strings.Repeat("x", 36_840)
+	for _, test := range []matrixEditCase{
+		{name: "plain", text: long, refuse: true},
+		{name: "escaped", text: strings.Repeat("<tag>", 3_848), refuse: true},
+		{name: "formatting dropped", text: strings.Repeat("x", 19_240)},
+		{name: "literal notice from Inline", text: literal},
+		{name: "literal notice from Matrix", text: literal, fromMatrix: true},
+		{name: "Inline edit grows", before: literal, text: long, refuse: true},
+		{name: "Inline edit shrinks", before: long, text: literal},
+		{name: "cut caption stored before upgrade", stored: &event.MessageEventContent{
+			MsgType: event.MsgImage, FileName: "photo.jpg", URL: "mxc://test/photo",
+			Body: "1 visible caption\n\n… (message cut off, open Inline to read the rest)",
+		}, refuse: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := optionsTestClient()
+			adapter, paths, bodies := countingSidecar(t)
+			client.Sidecar = adapter
+			portal := testPortal("7")
+			portal.Receiver = client.UserLogin.ID
+			target := test.target(t, client, portal)
+			original := target.Metadata.(*MessageMetadata).MatrixContent
+			replacement := cloneMatrixContent(original)
+			replacement.Body = "2" + original.Body[1:]
+			err := client.HandleMatrixEdit(t.Context(), &bridgev2.MatrixEdit{MatrixEventBase: bridgev2.MatrixEventBase[*event.MessageEventContent]{Portal: portal, Content: replacement}, EditTarget: target})
+			calls := paths()
+			if test.refuse {
+				if err == nil || !strings.Contains(err.Error(), "edit it in Inline") || len(calls) != 0 {
+					t.Fatalf("edit = %v, adapter calls = %v, want refusal directing user to Inline and no calls", err, calls)
+				}
+				return
+			}
+			if err != nil || len(calls) != 1 || calls[0] != "/rpc/edit" {
+				t.Fatalf("edit = %v, adapter calls = %v, want one successful edit", err, calls)
+			}
+			if got, _ := bodies()[0]["text"].(string); got != "2"+test.text {
+				t.Fatalf("adapter did not receive the complete replacement (%d bytes sent, want %d)", len(got), 1+len(test.text))
+			}
+		})
+	}
+}
+
 func TestMatrixEditRejectsAttachmentReplacementBeforeSourceMutation(t *testing.T) {
 	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
