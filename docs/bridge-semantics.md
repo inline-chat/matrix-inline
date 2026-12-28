@@ -37,10 +37,12 @@ change in these rooms appears in a separate notice. Pending child context and
 workspace links retry in bounded passes even when the room is idle. If Matrix
 refuses to add a chat to a workspace Space or remove it, the bridge saves the
 pending change and continues processing live events. The link may be missing
-or stale until a retry succeeds, even across restarts. The bridge checks
-Inline chat access again before retrying an add. If it cannot verify access,
-it skips the add and continues processing deletions. When a chat moves, the
-bridge can link it in the new Space while removal from the old Space is pending.
+or stale until a retry succeeds, even across restarts. If the bridge cannot
+verify Inline chat access, it logs a warning and keeps the add pending.
+Pending adds wait for a bounded retry pass, which checks access again.
+When a chat moves, the bridge can link it in the new Space while removal from
+the old Space is pending. If the same room returns to the old Space before
+removal succeeds, the bridge cancels that removal and checks access again.
 
 Workspace Spaces are scoped to the source account. Confirmed workspace
 removal schedules navigation cleanup. A temporary refresh failure retains

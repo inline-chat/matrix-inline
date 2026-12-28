@@ -385,8 +385,11 @@ func (ic *InlineClient) syncDialogWorkspaceLinkLocked(ctx context.Context, porta
 			}
 		}
 	}
-	// Preserve an old room awaiting removal in the destination Space.
-	if desired == nil || desired.Links[chatKey].PendingRemoval {
+	if desired == nil {
+		return nil
+	}
+	// Leave saved links to retry unless this room has returned before removal.
+	if link, exists := desired.Links[chatKey]; exists && (!link.PendingRemoval || link.RoomID != portal.MXID) {
 		return nil
 	}
 	if desired.RoomID == "" {
@@ -397,21 +400,17 @@ func (ic *InlineClient) syncDialogWorkspaceLinkLocked(ctx context.Context, porta
 	if desired.Links == nil {
 		desired.Links = make(map[string]WorkspaceRoomLink)
 	}
-	if link, exists := desired.Links[chatKey]; exists && link.RoomID == portal.MXID && link.Attached {
-		return nil
-	}
-	// Workspace membership alone does not grant access to a private chat.
-	// Only create a new navigation entry after this login can inspect its source audience.
 	if ic.Sidecar == nil {
 		return fmt.Errorf("Inline source access check is unavailable")
-	}
-	if _, err := ic.Sidecar.ChatParticipants(ctx, sidecar.ChatParticipantsRequest{ChatID: dialog.ChatID}); err != nil {
-		// A stale dialog may refer to a deleted chat during replay recovery.
-		return nil
 	}
 	desired.Links[chatKey] = WorkspaceRoomLink{RoomID: portal.MXID}
 	if err := ic.saveWorkspaceNavigation(ctx, spaces); err != nil {
 		return err
+	}
+	// Workspace membership alone does not grant access to a private chat.
+	if _, err := ic.Sidecar.ChatParticipants(ctx, sidecar.ChatParticipantsRequest{ChatID: dialog.ChatID}); err != nil {
+		ic.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_id", chatKey).Msg("Failed to verify Inline chat access for workspace link")
+		return nil
 	}
 	if !ic.applyWorkspaceLink(ctx, desired, chatKey, false) {
 		return nil
