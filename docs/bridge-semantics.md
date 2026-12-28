@@ -33,15 +33,17 @@ This cleanup does not invite the user back. Hidden dialogs remain excluded
 by default.
 
 User-authored Matrix topics are preserved. An [auto-delete](#auto-delete)
-change in these rooms appears in a separate notice. Pending child context and workspace
-links retry in bounded passes even when the room is idle. If Matrix refuses to
-remove a deleted chat from a workspace Space, the bridge saves the pending
-removal and retries it across restarts. The deletion completes and live events
-continue while the stale link remains visible. Workspace Spaces are
-scoped to the source account. Confirmed workspace removal removes navigation;
-a temporary refresh failure retains known navigation. Neither cached membership
-nor a Matrix Space grants source permissions or causes independently accessible
-chat history to be deleted.
+change in these rooms appears in a separate notice. Pending child context and
+workspace links retry in bounded passes even when the room is idle. If Matrix
+refuses to add a chat to a workspace Space or remove it, the bridge saves the
+pending change and continues processing live events. The link may be missing
+or stale until a retry succeeds, even across restarts. The bridge checks
+Inline chat access again before retrying an add.
+
+Workspace Spaces are scoped to the source account. Confirmed workspace
+removal schedules navigation cleanup. A temporary refresh failure retains
+known navigation. Neither cached membership nor a Matrix Space grants source
+permissions or causes independently accessible chat history to be deleted.
 
 Workspace detail refreshes rotate through at most eight workspaces per pass
 within a ten-second budget. Partial successes are retained, and an incomplete

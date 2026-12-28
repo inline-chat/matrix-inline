@@ -263,7 +263,10 @@ func (ic *InlineClient) reconcileWorkspaceNavigation(ctx context.Context, snapsh
 			}
 		}
 		for chatID, link := range space.Links {
-			remove := link.PendingRemoval || !space.Active
+			if link.PendingRemoval {
+				continue
+			}
+			remove := !space.Active
 			if parsed, err := strconv.ParseInt(chatID, 10, 64); err == nil {
 				if dialog, ok := ic.cachedDialog(parsed); ok {
 					remove = remove || !ic.shouldProjectDialog(ctx, dialog) || (dialog.StructureKnown && (dialog.SpaceID == nil || *dialog.SpaceID != space.SpaceID))
@@ -285,18 +288,7 @@ func (ic *InlineClient) reconcileWorkspaceNavigation(ctx context.Context, snapsh
 						continue
 					}
 				}
-				if err := ic.sendWorkspaceLink(ctx, space.RoomID, link.RoomID, remove); err != nil {
-					if !link.PendingRemoval && firstErr == nil {
-						firstErr = err
-					}
-					continue
-				}
-				if remove {
-					delete(space.Links, chatID)
-				} else {
-					link.Attached = true
-					space.Links[chatID] = link
-				}
+				ic.applyWorkspaceLink(ctx, space, chatID, remove)
 			}
 		}
 	}
@@ -372,16 +364,10 @@ func (ic *InlineClient) removeChatWorkspaceLinks(ctx context.Context, chatID int
 	chatKey := strconv.FormatInt(chatID, 10)
 	changed := false
 	for _, space := range spaces {
-		link, exists := space.Links[chatKey]
-		if !exists {
+		if _, exists := space.Links[chatKey]; !exists {
 			continue
 		}
-		if err := ic.sendWorkspaceLink(ctx, space.RoomID, link.RoomID, true); err != nil {
-			link.PendingRemoval = true
-			space.Links[chatKey] = link
-		} else {
-			delete(space.Links, chatKey)
-		}
+		ic.applyWorkspaceLink(ctx, space, chatKey, true)
 		changed = true
 	}
 	if changed {
@@ -404,13 +390,21 @@ func (ic *InlineClient) syncDialogWorkspaceLinkLocked(ctx context.Context, porta
 	}
 	for _, space := range spaces {
 		link, exists := space.Links[chatKey]
-		if exists && (space != desired || link.RoomID != portal.MXID) {
-			if err := ic.sendWorkspaceLink(ctx, space.RoomID, link.RoomID, true); err != nil {
-				return err
-			}
-			delete(space.Links, chatKey)
+		if !exists {
+			continue
+		}
+		// Only the bounded retry may clear an old room awaiting removal.
+		// A returning chat must not overwrite it with its new room.
+		if link.PendingRemoval {
+			return nil
+		}
+		if space != desired || link.RoomID != portal.MXID {
+			removed := ic.applyWorkspaceLink(ctx, space, chatKey, true)
 			if err := ic.saveWorkspaceNavigation(ctx, spaces); err != nil {
 				return err
+			}
+			if !removed {
+				return nil
 			}
 		}
 	}
@@ -440,11 +434,30 @@ func (ic *InlineClient) syncDialogWorkspaceLinkLocked(ctx context.Context, porta
 	if err := ic.saveWorkspaceNavigation(ctx, spaces); err != nil {
 		return err
 	}
-	if err := ic.sendWorkspaceLink(ctx, desired.RoomID, portal.MXID, false); err != nil {
-		return err
+	if !ic.applyWorkspaceLink(ctx, desired, chatKey, false) {
+		return nil
 	}
-	desired.Links[chatKey] = WorkspaceRoomLink{RoomID: portal.MXID, Attached: true}
 	return ic.saveWorkspaceNavigation(ctx, spaces)
+}
+
+// applyWorkspaceLink records the outcome for the caller to persist. A failed
+// add stays unattached. A failed removal needs an explicit marker because the
+// dialog that prompted it may no longer be cached after a restart.
+func (ic *InlineClient) applyWorkspaceLink(ctx context.Context, space *WorkspaceNavigation, chatID string, remove bool) bool {
+	link := space.Links[chatID]
+	if err := ic.sendWorkspaceLink(ctx, space.RoomID, link.RoomID, remove); err != nil {
+		ic.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_id", chatID).Bool("remove", remove).Msg("Failed to update Inline workspace link")
+		link.PendingRemoval = remove
+		space.Links[chatID] = link
+		return false
+	}
+	if remove {
+		delete(space.Links, chatID)
+	} else {
+		link.Attached = true
+		space.Links[chatID] = link
+	}
+	return true
 }
 
 func (ic *InlineClient) sendWorkspaceLink(ctx context.Context, spaceID, roomID id.RoomID, remove bool) error {

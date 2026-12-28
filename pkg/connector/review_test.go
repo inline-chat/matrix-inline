@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridgev2"
@@ -312,12 +314,7 @@ func TestChatDeleteSpaceRefusalDoesNotBlockLiveReaction(t *testing.T) {
 			b.inline.ServeHTTP(w, r)
 			return
 		}
-		var req sidecar.EventAckRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			t.Error(err)
-		}
-		ack.Store(req.Sequence)
-		json.NewEncoder(w).Encode(sidecar.EventAckResponse{Generation: "test", AcknowledgedSequence: req.Sequence})
+		acknowledgeTestEvent(t, w, r, &ack)
 	}))
 	defer server.Close()
 	b.Sidecar = sidecar.NewClient(server.URL).WithSessionNamespace("fixture")
@@ -356,6 +353,8 @@ func TestDeletedChatNavigationCleanupRetriesAndPreservesOtherRooms(t *testing.T)
 		t.Fatal(err)
 	}
 	client := &InlineClient{UserLogin: &bridgev2.UserLogin{UserLogin: login, Bridge: bridge}}
+	var logs bytes.Buffer
+	bridge.Log = zerolog.New(&logs)
 	api.failure = errors.New("Matrix unavailable")
 	_, err := db.Exec(t.Context(), "CREATE TRIGGER fail_save BEFORE UPDATE ON user_login BEGIN SELECT RAISE(FAIL, 'save failed'); END")
 	mustNoError(t)(err)
@@ -364,7 +363,11 @@ func TestDeletedChatNavigationCleanupRetriesAndPreservesOtherRooms(t *testing.T)
 	}
 	_, err = db.Exec(t.Context(), "DROP TRIGGER fail_save")
 	mustNoError(t)(err)
+	logs.Reset()
 	mustNoError(t)(client.removeChatWorkspaceLinks(t.Context(), 7))
+	if !bytes.Contains(logs.Bytes(), []byte(`"chat_id":"7"`)) || !bytes.Contains(logs.Bytes(), []byte("Matrix unavailable")) {
+		t.Fatalf("missing chat ID or refusal in log: %s", logs.String())
+	}
 	restored, err := db.UserLogin.GetByID(t.Context(), "1")
 	mustNoError(t)(err)
 	client = &InlineClient{AccountID: "1", UserLogin: &bridgev2.UserLogin{UserLogin: restored, Bridge: bridge}}
@@ -639,5 +642,81 @@ func TestWithholdingClearResultDoesNotAllowReplay(t *testing.T) {
 	b.tryClear(ce, confirm)
 	if b.pendingClear != nil || len(b.inline.clears) != 1 {
 		t.Fatal("withheld result did not consume the confirmation exactly once")
+	}
+}
+
+func TestWorkspaceLinkRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		link    WorkspaceRoomLink
+		refresh bool
+		remove  bool
+		spaceID *int64
+	}{
+		{"first add", WorkspaceRoomLink{}, false, false, int64Ptr(3)},
+		{"refresh add", WorkspaceRoomLink{RoomID: "!room:example.org"}, true, false, int64Ptr(3)},
+		{"returning chat", WorkspaceRoomLink{RoomID: "!old:example.org", Attached: true, PendingRemoval: true}, true, true, int64Ptr(3)},
+		{"replacement", WorkspaceRoomLink{RoomID: "!old:example.org", Attached: true}, false, true, int64Ptr(3)},
+		{"left space", WorkspaceRoomLink{RoomID: "!room:example.org", Attached: true}, true, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newThreadBridge(t)
+			ctx, must := t.Context(), mustNoError(t)
+			db := b.UserLogin.Bridge.DB
+			space := &WorkspaceNavigation{SpaceID: 3, Active: true, RoomID: "!space:example.org", Links: map[string]WorkspaceRoomLink{}}
+			if tc.link.RoomID != "" {
+				space.Links["7"] = tc.link
+			}
+			must(b.saveWorkspaceNavigation(ctx, map[string]*WorkspaceNavigation{"3": space}))
+			dialog := sidecar.DialogRecord{Kind: "chat", ChatID: 7, StructureKnown: true, SpaceID: tc.spaceID}
+			b.rememberDialog(dialog)
+			b.matrix.out.state.failure = errors.New("Matrix refused Space change")
+			if tc.refresh {
+				key := networkid.PortalKey{ID: b.workspacePortalID(3), Receiver: b.UserLogin.ID}
+				must(db.Portal.Insert(ctx, &database.Portal{PortalKey: key, MXID: space.RoomID, RoomType: database.RoomTypeSpace, Metadata: &PortalMetadata{}}))
+				must(b.reconcileWorkspaceNavigation(ctx, &sidecar.AccountStateSnapshot{}))
+			} else {
+				must(b.syncDialogWorkspaceLink(ctx, b.room, dialog))
+			}
+			// Restart without the cached dialog that prompted the write.
+			login, err := db.UserLogin.GetByID(ctx, b.UserLogin.ID)
+			must(err)
+			bridge, api := identityTestBridge(t, db)
+			client := &InlineClient{UserLogin: &bridgev2.UserLogin{UserLogin: login, Bridge: bridge}, Sidecar: b.Sidecar}
+			client.retryWorkspaceLinks(ctx)
+			want := b.room.MXID
+			if tc.remove {
+				want = tc.link.RoomID
+			}
+			if len(api.states) != 1 || api.states[0].key != string(want) || (len(api.states[0].content.Parsed.(*event.SpaceChildEventContent).Via) == 0) != tc.remove {
+				t.Fatalf("retry for %s (remove %t) wrote %+v", want, tc.remove, api.states)
+			}
+			if tc.link.PendingRemoval {
+				must(client.syncDialogWorkspaceLink(ctx, b.room, dialog))
+				if len(api.states) != 2 || api.states[1].key != string(b.room.MXID) || len(api.states[1].content.Parsed.(*event.SpaceChildEventContent).Via) == 0 {
+					t.Fatalf("returning chat was not linked after cleanup: %+v", api.states)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkspaceRefreshLeavesPendingRemovalsForRetry(t *testing.T) {
+	b := newThreadBridge(t)
+	b.dmOnly = true
+	links := map[string]WorkspaceRoomLink{}
+	for i := 1; i <= identityProjectionRetryLimit+1; i++ {
+		links[fmt.Sprint(i)] = WorkspaceRoomLink{RoomID: id.RoomID(fmt.Sprintf("!room%d:example.org", i)), PendingRemoval: true}
+	}
+	mustNoError(t)(b.saveWorkspaceNavigation(t.Context(), map[string]*WorkspaceNavigation{
+		"3": {SpaceID: 3, Active: true, RoomID: "!space:example.org", Links: links},
+	}))
+	mustNoError(t)(b.reconcileWorkspaceNavigation(t.Context(), &sidecar.AccountStateSnapshot{}))
+	if n := len(b.matrix.out.state.states); n != 0 {
+		t.Fatalf("refresh retried %d pending removals", n)
+	}
+	b.retryWorkspaceLinks(t.Context())
+	if n := len(b.matrix.out.state.states); n != identityProjectionRetryLimit {
+		t.Fatalf("retry wrote %d links, want %d", n, identityProjectionRetryLimit)
 	}
 }

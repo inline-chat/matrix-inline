@@ -128,15 +128,7 @@ func (ic *InlineClient) retryWorkspaceLinks(ctx context.Context) {
 					continue
 				}
 			}
-			if err := ic.sendWorkspaceLink(ctx, space.RoomID, link.RoomID, remove); err != nil {
-				continue
-			}
-			if remove {
-				delete(space.Links, chatID)
-			} else {
-				link.Attached = true
-				space.Links[chatID] = link
-			}
+			ic.applyWorkspaceLink(ctx, space, chatID, remove)
 		}
 	}
 	if err := ic.saveWorkspaceNavigation(ctx, spaces); err != nil {

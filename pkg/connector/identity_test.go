@@ -495,8 +495,8 @@ func TestWorkspaceRevocationSurvivesReopenAndRetainsIndependentRoom(t *testing.T
 	}
 	client := &InlineClient{AccountID: "1", UserLogin: &bridgev2.UserLogin{UserLogin: login, Bridge: bridge}}
 	api.failure = errors.New("temporary Matrix outage")
-	if err := client.reconcileWorkspaceNavigation(t.Context(), &sidecar.AccountStateSnapshot{RemovedSpaceIDs: []int64{3}}); err == nil {
-		t.Fatal("failed navigation write hidden")
+	if err := client.reconcileWorkspaceNavigation(t.Context(), &sidecar.AccountStateSnapshot{RemovedSpaceIDs: []int64{3}}); err != nil {
+		t.Fatalf("workspace revocation blocked: %v", err)
 	}
 	db.RawDB.Close()
 	db = openTestBridgeDatabase(t, path)
