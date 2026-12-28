@@ -72,6 +72,7 @@ func TestMatrixLocationBecomesAMapLink(t *testing.T) {
 		{"Location: Office\nMain Street", "geo:1,2", "Location: Office\nMain Street\n" + link},
 		{"Location geo:1,2", "geo:1,2;u=35", link},
 		{"Location geo:1,2;u=35", "geo:1,2", link},
+		{"Location geo:1,2;floor=3", "geo:1,2;floor=3", link},
 		{"Location (geo:1,2)", "geo:1,2", link},
 		{"Meet at geo:1,2,3", "geo:1,2", "Meet at geo:1,2,3\n" + link},
 		{"Meet at geo:1,23", "geo:1,2", "Meet at geo:1,23\n" + link},
@@ -97,9 +98,7 @@ func TestMatrixLocationBecomesAMapLink(t *testing.T) {
 		{"m.location", "North gate (geo:1,2;u=35)", "North gate"},
 		{"m.location", "geo:1,23", "geo:1,23"},
 	} {
-		raw := map[string]any{
-			tc.key: map[string]any{"description": tc.description},
-		}
+		raw := map[string]any{tc.key: map[string]any{"description": tc.description}}
 		text, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, Body: "Office (geo:1,2)", GeoURI: "geo:1,2"}, raw, false)
 		if err != nil || text != tc.want+"\n"+link {
 			t.Errorf("%s description %q: text = %q, %v", tc.key, tc.description, text, err)
@@ -116,18 +115,18 @@ func TestMatrixLocationHandler(t *testing.T) {
 	for _, tc := range []struct{ body, description, format, want string }{
 		{"Location geo:1,2", "North gate", "", "North gate"},
 		{"Location geo:1,2", "North gate", defaultFormat, "**Alice** sent a location\nNorth gate"},
+		{"Location geo:1,2", "A", defaultFormat, "**Alice** sent a location\nA"},
 		{"Pickup geo:1,2;closed today", "", "", "Pickup;closed today"},
-		{"Pickup at north gate (geo:1,2)", "", defaultFormat, "**Alice** sent a location\nPickup at north gate"},
-		{"North gate (geo:1,2)", "North gate", withMessage, "**Alice**: North gate"},
+		{"Pickup at north gate (geo:1,2)", "", defaultFormat, "**Alice** sent a location"},
+		{"North gate (geo:1,2)", "North gate", withMessage, "**Alice**: North gate\nNorth gate"},
 		{"North gate (geo:1,2)", "", withMessage, "**Alice**: North gate"},
 	} {
 		b := newThreadBridge(t)
 		msg := b.matrixReply("$location", nil)
 		msg.ThreadRoot, msg.Content.RelatesTo = nil, nil
 		msg.Content.MsgType, msg.Content.GeoURI, msg.Content.Body = event.MsgLocation, "geo:1,2", tc.body
-		msg.Event.Content.Raw = map[string]any{"body": tc.body}
 		if tc.description != "" {
-			msg.Event.Content.Raw["m.location"] = map[string]any{"description": tc.description}
+			msg.Event.Content.Raw = map[string]any{"m.location": map[string]any{"description": tc.description}}
 		}
 		if tc.format != "" {
 			formatLocationRelay(t, msg, tc.format)

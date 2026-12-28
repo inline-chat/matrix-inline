@@ -43,11 +43,10 @@ func matrixLocationText(content *event.MessageEventContent, raw map[string]any, 
 	body := content.Body
 	var relayLine string
 	if relayed {
-		body, _ = raw["body"].(string)
-		relayLine = locationBodyDescription(content.Body, uri)
+		relayLine, body = locationBodyDescription(content.Body, uri), ""
 	}
 	text := link
-	if desc := locationDescription(raw, body, uri); desc != "" && !strings.Contains(relayLine, desc) {
+	if desc := locationDescription(raw, body, uri); desc != "" {
 		text = desc + "\n" + text
 	}
 	if relayLine != "" {
@@ -68,7 +67,7 @@ func locationDescription(raw map[string]any, body, uri string) string {
 }
 
 // Match complete coordinates and parameters without swallowing adjacent prose.
-const geoToken = `\bgeo:-?\d+(?:\.\d+)?(?:,-?\d+(?:\.\d+)?){1,2}(?:;(?:u=\d+(?:\.\d+)?|crs=wgs84))*`
+const geoToken = `\bgeo:-?\d+(?:\.\d+)?(?:,-?\d+(?:\.\d+)?){1,2}(?:;[A-Za-z0-9-]+=[\w%+-]+(?:\.[\w%+-]+)*)*`
 const locationToken = `(?:\(` + geoToken + `\)|` + geoToken + `)`
 
 var locationURI = regexp.MustCompile(`(?m)^[ \t]*` + locationToken + `[ \t]*(?:\r?\n)?|[ \t]*` + locationToken)
