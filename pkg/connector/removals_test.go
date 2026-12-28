@@ -320,7 +320,27 @@ func TestHiddenChatMissedEditContinuesAfterFailure(t *testing.T) {
 	mustNoError(t)(b.syncDialogs(t.Context(), false))
 	b.wantEdit(b.matrix.out.take(), target, later.Content.Text)
 	b.matrix.out.failEdit = ""
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	b.wantEdit(b.matrix.out.take(), "$root", earlier.Content.Text)
 	b.wantNoEditRetry()
+}
+
+func TestHiddenChatMissedEditDownloadFailureNoticesOnce(t *testing.T) {
+	b := hiddenChatWithEdit(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	edited := &b.inline.messages[7][0]
+	edited.Content = sidecar.MessageContent{Type: "media", Kind: "photo", URL: server.URL + "/photo.jpg"}
+	b.stored(*edited)
+	b.setParentHidden(false)
+	for range 3 {
+		mustNoError(t)(b.syncDialogs(t.Context(), false))
+	}
+	if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].message == nil || sent[0].message.MsgType != event.MsgNotice || sent[0].message.Body != "An error occurred while processing an incoming edit" {
+		t.Fatalf("sent %+v, want one edit error notice", sent)
+	}
 }
 
 func TestMissedEditBeforeUpgrade(t *testing.T) {
@@ -334,19 +354,28 @@ func TestMissedEditBeforeUpgrade(t *testing.T) {
 }
 
 func TestHiddenAgainDuringMissedEdit(t *testing.T) {
-	b := hiddenChatWithEdit(t)
-	b.stored(b.inline.messages[7][0])
-	b.setParentHidden(false)
-	b.matrix.out.afterEdit = func() {
-		b.setParentHidden(true)
-		edited := &b.inline.messages[7][0]
-		edited.Content.Text, edited.Metadata.Revision = "Use gate C", int64Ptr(3)
-		b.stored(*edited)
+	for _, showDuringWalk := range []bool{false, true} {
+		b := hiddenChatWithEdit(t)
+		b.stored(b.inline.messages[7][0])
+		b.setParentHidden(false)
+		visible := b.inline.dialogs[7]
+		b.matrix.out.afterEdit = func() {
+			b.setParentHidden(true)
+			edited := &b.inline.messages[7][0]
+			edited.Content.Text, edited.Metadata.Revision = "Use gate C", int64Ptr(3)
+			b.stored(*edited)
+			if showDuringWalk {
+				b.inline.dialogs[7] = visible
+				b.rememberDialog(visible)
+			}
+		}
+		mustNoError(t)(b.syncDialogs(t.Context(), false))
+		b.wantEdit(b.matrix.out.take(), "$root", "Use gate B")
+		b.matrix.out.afterEdit = nil
+		if !showDuringWalk {
+			b.setParentHidden(false)
+		}
+		mustNoError(t)(b.syncDialogs(t.Context(), false))
+		b.wantEdit(b.matrix.out.take(), "$root", "Use gate C")
 	}
-	mustNoError(t)(b.syncDialogs(t.Context(), false))
-	b.wantEdit(b.matrix.out.take(), "$root", "Use gate B")
-	b.matrix.out.afterEdit = nil
-	b.setParentHidden(false)
-	mustNoError(t)(b.syncDialogs(t.Context(), false))
-	b.wantEdit(b.matrix.out.take(), "$root", "Use gate C")
 }

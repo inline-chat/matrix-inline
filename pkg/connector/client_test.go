@@ -41,7 +41,7 @@ func TestUpsertExistingInlineMessageSkipsUnchangedReplay(t *testing.T) {
 	}}
 
 	portal := testPortal("7")
-	result, err := upsertExistingInlineMessage(t.Context(), portal, nil, existing, message)
+	result, err := new(inlineDelivery).upsertExistingInlineMessage(t.Context(), portal, nil, existing, message)
 	if err != nil {
 		t.Fatalf("upsertExistingInlineMessage() error = %v", err)
 	}
@@ -50,7 +50,7 @@ func TestUpsertExistingInlineMessageSkipsUnchangedReplay(t *testing.T) {
 	}
 
 	message.Content.Text = "edited"
-	result, err = upsertExistingInlineMessage(t.Context(), portal, nil, existing, message)
+	result, err = new(inlineDelivery).upsertExistingInlineMessage(t.Context(), portal, nil, existing, message)
 	if err != nil {
 		t.Fatalf("edited upsert error = %v", err)
 	}
@@ -75,7 +75,7 @@ func TestUpsertExistingInlineMediaRetriesLegacyUnavailableProjection(t *testing.
 	legacy := []*database.Message{{
 		Metadata: &MessageMetadata{InlineFingerprint: fingerprint},
 	}}
-	result, err := upsertExistingInlineMessage(t.Context(), portal, nil, legacy, message)
+	result, err := new(inlineDelivery).upsertExistingInlineMessage(t.Context(), portal, nil, legacy, message)
 	if err != nil {
 		t.Fatalf("legacy media upsert error = %v", err)
 	}
@@ -86,7 +86,7 @@ func TestUpsertExistingInlineMediaRetriesLegacyUnavailableProjection(t *testing.
 	handled := []*database.Message{{
 		Metadata: &MessageMetadata{InlineFingerprint: fingerprint, MediaHandled: true},
 	}}
-	result, err = upsertExistingInlineMessage(t.Context(), portal, nil, handled, message)
+	result, err = new(inlineDelivery).upsertExistingInlineMessage(t.Context(), portal, nil, handled, message)
 	if err != nil {
 		t.Fatalf("handled media upsert error = %v", err)
 	}

@@ -267,7 +267,7 @@ func TestInlineCopyOfMatrixSentTextIsNotAnEdit(t *testing.T) {
 	}
 	upsert := func(metadata *MessageMetadata, data sidecar.MessageRecord) bridgev2.UpsertResult {
 		t.Helper()
-		res, err := upsertExistingInlineMessage(t.Context(), portal, nil, []*database.Message{{ID: makeMessageID(7, 11), Room: portal.PortalKey, Metadata: metadata}}, data)
+		res, err := new(inlineDelivery).upsertExistingInlineMessage(t.Context(), portal, nil, []*database.Message{{ID: makeMessageID(7, 11), Room: portal.PortalKey, Metadata: metadata}}, data)
 		if err != nil {
 			t.Fatal(err)
 		}
