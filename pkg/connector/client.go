@@ -908,10 +908,16 @@ func (ic *InlineClient) HandleMute(ctx context.Context, msg *bridgev2.MatrixMute
 	return nil
 }
 
-func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.MatrixRoomName) (bool, error) {
+func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.MatrixRoomName) (changed bool, err error) {
 	if msg.Portal == nil || msg.Portal.OtherUserID != "" {
 		return false, bridgev2.ErrRoomMetadataNotSupported
 	}
+	defer func() {
+		if err != nil {
+			msg.Portal.NameSet = false
+			msg.Portal.UpdateInfo(ctx, &bridgev2.ChatInfo{Name: &msg.Portal.Name}, ic.UserLogin, nil, time.Time{})
+		}
+	}()
 	name := strings.TrimSpace(msg.Content.Name)
 	if name == "" {
 		return false, fmt.Errorf("Inline thread names cannot be empty")
@@ -976,6 +982,11 @@ func (ic *InlineClient) HandleMatrixMembership(ctx context.Context, msg *bridgev
 		return nil, fmt.Errorf("%w: %s to %s", bridgev2.ErrMembershipNotSupported, msg.Type.From, msg.Type.To)
 	}
 	if err != nil {
+		if msg.Type == bridgev2.Kick {
+			if joinErr := ghost.Intent.EnsureJoined(ctx, msg.Portal.MXID); joinErr != nil {
+				ic.loginLog().Warn().Err(joinErr).Int64("chat_id", chatID).Int64("user_id", userID).Msg("Failed to rejoin after refused removal")
+			}
+		}
 		return nil, inlineMutationError(actionChat, err)
 	}
 	return &bridgev2.MatrixMembershipResult{}, nil
@@ -3446,22 +3457,30 @@ func (ic *InlineClient) chatInfoForChat(ctx context.Context, chatID int64, name 
 		dialog = sidecar.DialogRecord{ChatID: chatID}
 	}
 	info := ic.chatInfoForDialog(ctx, dialog, name)
-	info.Members = ic.chatMemberListFromParticipants(ctx, page)
+	participants := ic.chatMemberListFromParticipants(ctx, page)
+	if participants != nil {
+		info.Members = participants
+	} else if dialog.SpaceID == nil {
+		return info, nil
+	}
 	if dialog.SpaceID != nil {
 		// Without participants, workspace roles can still show that an admin was
 		// demoted. The empty list carries only power levels, not membership.
-		if info.Members == nil {
+		if participants == nil {
 			hasRoom, err := ic.hasMatrixRoom(ctx, chatID)
 			if err != nil {
 				return nil, err
 			}
 			if !hasRoom {
-				// Keep Members nil so bridgev2 invites the login at room creation.
+				// Keep the login invite and room levels from chatInfoForDialog.
 				return info, nil
 			}
 			info.Members = &bridgev2.ChatMemberList{}
 		}
 		ic.applyWorkspaceDeleteRule(ctx, *dialog.SpaceID, chatID, info.Members)
+	}
+	if dialog.Kind == "chat" {
+		ic.allowRoomActions(info.Members)
 	}
 	return info, nil
 }
@@ -3482,11 +3501,12 @@ func (ic *InlineClient) chatInfoForDialog(ctx context.Context, dialog sidecar.Di
 		info.Type, info.Name = &roomType, nil
 		info.Members = ic.chatMemberListForDM(ctx, *dialog.PeerUserID)
 	} else {
+		info.Members = ic.chatMemberListForKnownSelf(ctx)
 		if dialog.Kind == "chat" {
 			roomType := database.RoomTypeDefault
 			info.Type = &roomType
+			ic.allowRoomActions(info.Members)
 		}
-		info.Members = ic.chatMemberListForKnownSelf(ctx)
 	}
 	info.ExtraUpdates = func(updateCtx context.Context, portal *bridgev2.Portal) bool {
 		changed := ic.updateChildContext(updateCtx, portal, dialog)
@@ -3639,6 +3659,7 @@ func (ic *InlineClient) chatInfoForCreatedChat(ctx context.Context, chat *sideca
 		}
 	}
 
+	ic.allowRoomActions(memberList)
 	return &bridgev2.ChatInfo{
 		Type:        &roomType,
 		Name:        name,

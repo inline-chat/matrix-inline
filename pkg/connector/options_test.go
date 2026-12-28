@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -55,6 +56,8 @@ func TestSelfStaysLeftOnParticipantResync(t *testing.T) {
 
 type levelMatrix struct {
 	redactingMatrix
+	name    string
+	joined  []id.UserID
 	invites []id.RoomID
 	levels  map[id.RoomID]*event.PowerLevelsEventContent
 	sends   int
@@ -72,9 +75,13 @@ func (i *levelIntent) EnsureInvited(_ context.Context, room id.RoomID, _ id.User
 	return nil
 }
 func (i *levelIntent) EnsureJoined(context.Context, id.RoomID, ...bridgev2.EnsureJoinedParams) error {
+	i.matrix.joined = append(i.matrix.joined, i.mxid)
 	return nil
 }
 func (i *levelIntent) SendState(_ context.Context, room id.RoomID, typ event.Type, _ string, content *event.Content, _ time.Time) (*mautrix.RespSendEvent, error) {
+	if typ == event.StateRoomName {
+		i.matrix.name = content.AsRoomName().Name
+	}
 	if typ == event.StatePowerLevels {
 		i.matrix.sends++
 		if i.matrix.fail {
@@ -106,6 +113,202 @@ func workspaceLevelClient(t *testing.T) (*InlineClient, *levelMatrix, *bridgev2.
 	}
 	m.levels[portal.MXID] = &event.PowerLevelsEventContent{Users: map[id.UserID]int{br.Bot.GetMXID(): 100, "@g3:example.org": 50}, UsersDefault: 5}
 	return ic, m, portal
+}
+
+func checkRoomActionLevels(t *testing.T, pl *event.PowerLevelsEventContent, login id.UserID, want int) {
+	t.Helper()
+	user, ghost := pl.GetUserLevel(login), pl.GetUserLevel("@g2:example.org")
+	if name, kick := pl.GetEventLevel(event.StateRoomName), pl.Kick(); user != want || name != 1 || kick != 1 || user <= ghost {
+		t.Errorf("user = %d (want %d), name = %d, kick = %d, ghost = %d", user, want, name, kick, ghost)
+	}
+	if pl.Redact() != 50 || pl.Ban() != 50 || pl.StateDefault() != 50 {
+		t.Errorf("redact = %d, ban = %d, state default = %d", pl.Redact(), pl.Ban(), pl.StateDefault())
+	}
+}
+
+func TestRoomActionLevels(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		space        *int64
+		admin, empty bool
+	}{
+		{"home", nil, false, false},
+		{"home-empty", nil, false, true},
+		{"member", int64Ptr(5), false, false},
+		{"admin", int64Ptr(5), true, false},
+		{"public", int64Ptr(5), false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			ic, m, existing := workspaceLevelClient(t)
+			login := ic.UserLogin
+			login.Client = ic
+			ic.dialogs[9] = sidecar.DialogRecord{ChatID: 9, Kind: sidecar.ConversationChat, SpaceID: tc.space, IsPublic: boolPtr(tc.name == "public"), StructureKnown: true}
+			ic.workspaceAdmins = map[int64]map[int64]bool{5: {42: tc.admin}}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/rpc/chat/participants" {
+					t.Errorf("unexpected request %s", r.URL.Path)
+					http.NotFound(w, r)
+					return
+				}
+				page := sidecar.ChatParticipantsPage{}
+				if !tc.empty {
+					page.Participants = []sidecar.ChatParticipantRecord{{UserID: 42}, {UserID: 2}}
+				}
+				writeConnectorSidecarResult(t, w, "chat_participants", page)
+			}))
+			defer server.Close()
+			ic.Sidecar = sidecar.NewClient(server.URL)
+			info, err := ic.chatInfoForChat(ctx, 9, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			portal, err := login.Bridge.GetPortalByKey(ctx, ic.portalKeyForChat(9))
+			if err != nil {
+				t.Fatal(err)
+			}
+			pl := &event.PowerLevelsEventContent{Users: map[id.UserID]int{login.Bridge.Bot.GetMXID(): 9001}}
+			invites, _, err := portal.Internal().GetInitialMemberList(ctx, info.Members, login, pl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(invites, login.UserMXID) {
+				t.Errorf("login missing from invites %v", invites)
+			}
+			want := 1
+			if tc.admin {
+				want = 50
+			}
+			checkRoomActionLevels(t, pl, login.UserMXID, want)
+
+			// Start a separate room with the old Matrix defaults.
+			dialog := ic.dialogs[9]
+			dialog.ChatID = 8
+			ic.dialogs[8] = dialog
+			m.levels[existing.MXID] = &event.PowerLevelsEventContent{Users: map[id.UserID]int{login.Bridge.Bot.GetMXID(): 100}}
+			syncLevels := func() *event.PowerLevelsEventContent {
+				t.Helper()
+				info, err := ic.chatInfoForChat(ctx, 8, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				existing.UpdateInfo(ctx, info, login, nil, time.Time{})
+				return m.levels[existing.MXID]
+			}
+			checkRoomActionLevels(t, syncLevels(), login.UserMXID, want)
+			sends := m.sends
+			syncLevels()
+			if m.sends != sends {
+				t.Error("second sync resent unchanged levels")
+			}
+			if tc.admin {
+				ic.workspaceAdmins[5][42] = false
+				if got := syncLevels().GetUserLevel(login.UserMXID); got != 1 {
+					t.Errorf("demoted login = %d, want 1", got)
+				}
+			}
+			m.levels[existing.MXID].SetUserLevel(login.UserMXID, 75)
+			if got := syncLevels().GetUserLevel(login.UserMXID); got != 75 {
+				t.Errorf("manual level = %d, want 75", got)
+			}
+		})
+	}
+}
+
+func TestRoomActionLevelLimits(t *testing.T) {
+	ctx := t.Context()
+	ic, _, _ := workspaceLevelClient(t)
+	login := ic.UserLogin
+	group := ic.chatInfoForCreatedChat(ctx, &sidecar.CreatedChat{ChatID: 9}, []networkid.UserID{"2"})
+	for _, tc := range []struct {
+		usersDefault, ban, wantUser, wantAction int
+	}{
+		{0, 50, 1, 1},
+		{5, 50, 6, 6},
+		{0, 25, 1, 1},
+		{49, 50, 49, 50},
+		{49, 60, 49, 50},
+		{24, 25, 24, 50},
+	} {
+		pl := &event.PowerLevelsEventContent{Users: map[id.UserID]int{login.Bridge.Bot.GetMXID(): 100}, UsersDefault: tc.usersDefault, BanPtr: &tc.ban}
+		group.Members.PowerLevels.Apply("", pl)
+		user, name, kick := pl.GetUserLevel(login.UserMXID), pl.GetEventLevel(event.StateRoomName), pl.Kick()
+		if user != tc.wantUser || name != tc.wantAction || kick != tc.wantAction {
+			t.Errorf("default %d, ban %d: user = %d, name = %d, kick = %d", tc.usersDefault, tc.ban, user, name, kick)
+		}
+	}
+
+	dm := ic.chatInfoForDialog(ctx, sidecar.DialogRecord{PeerUserID: int64Ptr(2)}, nil)
+	if dm.Members.PowerLevels != nil {
+		t.Error("unexpected power levels for DM")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc/state/chat":
+			writeConnectorSidecarResult(t, w, "chat_state", sidecar.ChatStateSnapshot{ChatID: 9})
+		case "/rpc/chat/participants":
+			writeConnectorSidecarResult(t, w, "chat_participants", sidecar.ChatParticipantsPage{Participants: []sidecar.ChatParticipantRecord{{UserID: 2}}})
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	ic.Sidecar = sidecar.NewClient(server.URL)
+	unknown, err := ic.chatInfoForChat(ctx, 9, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unknown.Members.PowerLevels != nil {
+		t.Error("unexpected power levels for unidentified chat")
+	}
+}
+
+func TestRefusedRoomActionsAreUndone(t *testing.T) {
+	ctx := t.Context()
+	ic, m, portal := workspaceLevelClient(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc/chat/info", "/rpc/state/chat", "/rpc/chat/participants/remove":
+			http.Error(w, "refused", http.StatusForbidden)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	ic.Sidecar = sidecar.NewClient(server.URL)
+	dialog := ic.dialogs[8]
+	dialog.Emoji = stringPtr("🚀")
+	ic.dialogs[8] = dialog
+	portal.Name, portal.NameSet = "🚀 Launch", true
+	for _, name := range []string{"Renamed", "", "🚀", "Lookup failed"} {
+		if name == "Lookup failed" {
+			delete(ic.dialogs, 8)
+		}
+		m.name = ""
+		changed, err := ic.HandleMatrixRoomName(ctx, &bridgev2.MatrixRoomName{
+			MatrixEventBase: bridgev2.MatrixEventBase[*event.RoomNameEventContent]{
+				Portal: portal, Content: &event.RoomNameEventContent{Name: name},
+			},
+		})
+		if err == nil || changed || !portal.NameSet || m.name != "🚀 Launch" {
+			t.Errorf("rename to %q: changed = %v, err = %v, restored = %q/%v", name, changed, err, m.name, portal.NameSet)
+		}
+	}
+
+	ic.dialogs[8] = dialog
+	ghost, err := ic.UserLogin.Bridge.GetGhostByID(ctx, "7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ic.HandleMatrixMembership(ctx, &bridgev2.MatrixMembershipChange{
+		MatrixRoomMeta: bridgev2.MatrixRoomMeta[*event.MemberEventContent]{
+			MatrixEventBase: bridgev2.MatrixEventBase[*event.MemberEventContent]{Portal: portal},
+		},
+		Target: ghost, Type: bridgev2.Kick,
+	})
+	if err == nil || !slices.Equal(m.joined, []id.UserID{ghost.Intent.GetMXID()}) {
+		t.Errorf("kick: err = %v, rejoined = %v", err, m.joined)
+	}
 }
 
 func TestWorkspaceAdminDemotion(t *testing.T) {
@@ -391,8 +594,8 @@ func TestWorkspaceDeleteResync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Members != nil {
-		t.Fatal("empty member list suppresses the default user invite")
+	if !info.Members.MemberMap[ic.GetUserID()].IsFromMe {
+		t.Fatal("missing login invite without participants")
 	}
 
 	br := ic.UserLogin.Bridge
