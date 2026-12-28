@@ -92,6 +92,8 @@ type threadIntent struct {
 	createErr       error
 	onCreate        func()
 	failRoom        id.RoomID
+	failEdit        id.EventID
+	afterEdit       func()
 	invitedRoom     id.RoomID
 	invitedUser     id.UserID
 	commandSender   id.UserID
@@ -108,6 +110,9 @@ func (i *threadIntent) GetEvent(_ context.Context, room id.RoomID, eventID id.Ev
 func (i *threadIntent) SendMessage(_ context.Context, room id.RoomID, kind event.Type, content *event.Content, _ *bridgev2.MatrixSendExtra) (*mautrix.RespSendEvent, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if i.failEdit != "" && kind == event.EventMessage && content.AsMessage().RelatesTo.GetReplaceID() == i.failEdit {
+		return nil, errors.New("edit failed")
+	}
 	if room == i.failRoom && room != "" {
 		return nil, errors.New("delivery failed")
 	}
@@ -120,6 +125,9 @@ func (i *threadIntent) SendMessage(_ context.Context, room id.RoomID, kind event
 		sent.redacts = parsed.Redacts
 	}
 	i.sent = append(i.sent, sent)
+	if i.afterEdit != nil && sent.message != nil && sent.message.NewContent != nil {
+		i.afterEdit()
+	}
 	return &mautrix.RespSendEvent{EventID: sent.id}, nil
 }
 
@@ -428,8 +436,8 @@ func (b *threadBridge) createParentRoom(roomID id.RoomID) {
 	t, br := b.t, b.UserLogin.Bridge
 	db, must := br.DB, mustNoError(t)
 	key := b.portalKeyForChat(7)
-	must(db.Portal.Insert(t.Context(), &database.Portal{PortalKey: key, MXID: roomID, Metadata: &PortalMetadata{HistoryCheckpoint: 11, HistoryCoverageVersion: 1}}))
-	must(db.Message.Insert(t.Context(), &database.Message{ID: makeMessageID(7, 11), Room: key, SenderID: "7", SenderMXID: "@inline_7:example.org", MXID: "$root", Timestamp: time.Unix(100, 0), Metadata: &MessageMetadata{InlineFingerprint: inlineMessageFingerprint(textMessage(7, 11, 100))}}))
+	must(db.Portal.Insert(t.Context(), &database.Portal{PortalKey: key, MXID: roomID, Metadata: &PortalMetadata{HistoryCheckpoint: 11, HistoryCoverageVersion: 1, EditsCurrent: true}}))
+	must(db.Message.Insert(t.Context(), &database.Message{ID: makeMessageID(7, 11), Room: key, SenderID: "7", SenderMXID: b.matrix.out.GetMXID(), MXID: "$root", Timestamp: time.Unix(100, 0), Metadata: &MessageMetadata{InlineFingerprint: inlineMessageFingerprint(textMessage(7, 11, 100))}}))
 	room, err := br.GetExistingPortalByKey(t.Context(), key)
 	must(err)
 	b.room = room
@@ -1182,6 +1190,13 @@ func TestMatrixReplyAfterTheThreadIsDeletedStartsANewOne(t *testing.T) {
 	}
 }
 
+func (b *threadBridge) wantEdit(sent []sentEvent, target id.EventID, body string) {
+	b.t.Helper()
+	if len(sent) != 1 || sent[0].room != b.room.MXID || sent[0].message == nil || sent[0].message.NewContent == nil || sent[0].message.NewContent.Body != body || sent[0].message.RelatesTo.GetReplaceID() != target {
+		b.t.Fatalf("sent %+v, want an edit of %s to %q", sent, target, body)
+	}
+}
+
 func TestEditsAndReactionsInAThread(t *testing.T) {
 	b := newThreadBridge(t)
 	b.reply(71, 2000)
@@ -1191,12 +1206,9 @@ func TestEditsAndReactionsInAThread(t *testing.T) {
 	text, revision := "changed", int64(2)
 	edited.Content.Text, edited.Metadata.Revision = text, &revision
 	b.stored(edited)
-	sent := b.matrix.out.take()
-	if len(sent) != 1 || sent[0].message == nil || sent[0].message.NewContent == nil || sent[0].message.NewContent.Body != "changed" || sent[0].message.RelatesTo.GetReplaceID() != "$sent1" {
-		t.Fatalf("sent %+v, want an edit of $sent1", sent)
-	}
+	b.wantEdit(b.matrix.out.take(), "$sent1", text)
 	b.handle(sidecar.ClientEvent{Type: "ReactionChanged", ReactionChanged: &sidecar.ReactionChangedEvent{ChatID: 70, MessageID: 71, UserID: 7, Reaction: "👍"}})
-	sent = b.matrix.out.take()
+	sent := b.matrix.out.take()
 	if len(sent) != 1 || sent[0].kind != event.EventReaction || sent[0].room != "!room:example.org" {
 		t.Fatalf("sent %+v, want a reaction in the parent room", sent)
 	}

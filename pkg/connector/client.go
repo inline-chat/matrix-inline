@@ -1355,7 +1355,7 @@ func (ic *InlineClient) skipHiddenChatEvent(ctx context.Context, chatID int64, r
 			Str("inline_event_type", eventType).
 			Msg("Skipped Matrix projection for hidden Inline dialog")
 	}
-	return true, nil
+	return true, ic.setEditsCurrent(ctx, chatID, false)
 }
 
 // skipHiddenChatRemoval is skipHiddenChatEvent for events that only take
@@ -1397,6 +1397,9 @@ func (ic *InlineClient) hasMatrixRoom(ctx context.Context, chatID int64) (bool, 
 // a hidden chat that's already in Matrix. Everything else stays excluded.
 func (ic *InlineClient) reconcileHiddenRemovals(ctx context.Context, chatID int64) error {
 	if bridged, err := ic.hasMatrixCopy(ctx, chatID); err != nil || !bridged {
+		return err
+	}
+	if err := ic.setEditsCurrent(ctx, chatID, false); err != nil {
 		return err
 	}
 	state, err := ic.Sidecar.ChatState(ctx, sidecar.ChatStateRequest{ChatID: chatID})
@@ -1521,6 +1524,11 @@ func (ic *InlineClient) syncDialogs(ctx context.Context, refreshLive bool) error
 				ic.readProjectionMu.Unlock()
 				readVisited = true
 				readRetries--
+			}
+			if project {
+				if err := ic.sendMissedEdits(ctx, dialog.ChatID); err != nil {
+					ic.UserLogin.Bridge.Log.Warn().Err(err).Int64("chat_id", dialog.ChatID).Msg("Failed to compare saved Inline edits")
+				}
 			}
 			if !project || place.threaded() {
 				// A thread has no room to sync. Its replies come with its original
@@ -2574,7 +2582,9 @@ func (ic *InlineClient) reconcileChatContents(ctx context.Context, chatID int64)
 	if err := ic.reconcileMessageDeletes(ctx, chatID, state.DeletedMessageIDs); err != nil {
 		return err
 	}
-	if err := ic.reconcileCachedHistory(ctx, chatID); err != nil {
+	if err := ic.reconcileCachedHistory(ctx, chatID, func(ctx context.Context, msg sidecar.MessageRecord) error {
+		return eventHandlingResultError("reconciled message upsert", ic.queueInlineMessage(ctx, msg))
+	}); err != nil {
 		return err
 	}
 	if err := ic.reconcileReactions(ctx, state); err != nil {
@@ -2617,7 +2627,63 @@ func (ic *InlineClient) fetchAllDialogsForReconciliation(ctx context.Context, af
 	return nil, fmt.Errorf("Inline dialog reconciliation exceeded %d pages", reconciliationMaxPages)
 }
 
-func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64) error {
+func (ic *InlineClient) setEditsCurrent(ctx context.Context, chatID int64, current bool) error {
+	if !ic.bridgeReady() {
+		return nil
+	}
+	if !current {
+		// Skipping a hidden event must never create a portal.
+		portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(chatID))
+		if err != nil || portal == nil {
+			return err
+		}
+	}
+	return ic.updateThreadMetadata(ctx, chatID, func(meta *PortalMetadata) bool {
+		if meta.EditsCurrent == current {
+			return false
+		}
+		meta.EditsCurrent = current
+		return true
+	})
+}
+
+func (ic *InlineClient) sendMissedEdits(ctx context.Context, chatID int64) error {
+	if !ic.bridgeReady() {
+		return nil
+	}
+	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(chatID))
+	if err != nil || (portal != nil && portalIdentityMetadata(portal).EditsCurrent) {
+		return err
+	}
+	if bridged, err := ic.hasMatrixCopy(ctx, chatID); err != nil || !bridged {
+		return err
+	}
+	err = ic.reconcileCachedHistory(ctx, chatID, func(ctx context.Context, msg sidecar.MessageRecord) error {
+		place, bridged, err := ic.placeMessage(ctx, chatID, msg.MessageID)
+		if err != nil || !bridged {
+			return err
+		}
+		// Try each edit once so a refusal can't block later edits or repeat notices.
+		result, _ := ic.deliverInlineMessage(ctx, place, msg)
+		if err := eventHandlingResultError("missed edit", result); err != nil {
+			ic.UserLogin.Bridge.Log.Warn().Err(err).Int64("chat_id", chatID).Int64("message_id", msg.MessageID).Msg("Failed to deliver missed Inline edit")
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := ic.setEditsCurrent(ctx, chatID, true); err != nil {
+		return err
+	}
+	// Check after saving so a hide during the comparison isn't overwritten.
+	if visible, err := ic.shouldProjectChat(ctx, chatID, false); err != nil || !visible {
+		return errors.Join(err, ic.setEditsCurrent(ctx, chatID, false))
+	}
+	return nil
+}
+
+func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64, deliver func(context.Context, sidecar.MessageRecord) error) error {
 	limit := uint32(reconciliationPageLimit)
 	after := int64(0)
 	for pageIndex := 0; pageIndex < reconciliationMaxPages; pageIndex++ {
@@ -2646,7 +2712,7 @@ func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64
 			}
 		}
 		for _, message := range page.Messages {
-			if err := eventHandlingResultError("reconciled message upsert", ic.queueInlineMessage(ctx, message)); err != nil {
+			if err := deliver(ctx, message); err != nil {
 				return err
 			}
 		}

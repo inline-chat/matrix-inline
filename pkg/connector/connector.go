@@ -104,6 +104,9 @@ type MessageMetadata struct {
 }
 
 type PortalMetadata struct {
+	// An unset value means compare saved edits when the chat is next visible.
+	EditsCurrent bool `json:"edits_current,omitempty"`
+
 	DeleteGrants           map[id.UserID]deleteGrant `json:"delete_grants,omitempty"`
 	Opened                 bool                      `json:"opened,omitempty"`
 	PendingPins            *[]id.EventID             `json:"pending_pins,omitempty"`

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -152,6 +153,7 @@ func TestHiddenChatNeverBridgedCreatesNoPortalOnDelete(t *testing.T) {
 	hidden := true
 	ic.dialogs[9] = sidecar.DialogRecord{ChatID: 9, ChatListHidden: &hidden}
 	for _, evt := range []sidecar.ClientEvent{
+		{Type: "MessageStored", MessageStored: &sidecar.MessageStoredEvent{Message: textMessage(9, 11, 100)}},
 		{Type: "MessageDeleted", MessageDeleted: &sidecar.MessageIDEvent{ChatID: 9, MessageID: 11}},
 		{Type: "ChatHistoryCleared", ChatHistoryCleared: &sidecar.ChatHistoryClearedEvent{ChatID: 9}},
 		{Type: "ReactionChanged", ReactionChanged: &sidecar.ReactionChangedEvent{ChatID: 9, MessageID: 11, UserID: 7, Reaction: "👍", Removed: true}},
@@ -165,7 +167,7 @@ func TestHiddenChatNeverBridgedCreatesNoPortalOnDelete(t *testing.T) {
 	}
 	portal, err := ic.UserLogin.Bridge.DB.Portal.GetByKey(t.Context(), ic.portalKeyForChat(9))
 	if err != nil || portal != nil {
-		t.Fatalf("deletion created a portal for a never-bridged chat: %+v, %v", portal, err)
+		t.Fatalf("event created a portal for a never-bridged chat: %+v, %v", portal, err)
 	}
 }
 
@@ -189,4 +191,162 @@ func TestReconcileAppliesMissedDeletionsToHiddenChat(t *testing.T) {
 	if len(paths) != 1 || paths[0] != "/rpc/state/chat" {
 		t.Fatalf("adapter calls = %v, want only the chat state", paths)
 	}
+}
+
+func (b *threadBridge) setParentHidden(hidden bool) {
+	b.t.Helper()
+	dialog := b.inline.dialogs[7]
+	dialog.ChatListHidden = &hidden
+	b.inline.dialogs[7] = dialog
+	b.handle(sidecar.ClientEvent{Type: "ChatUpserted", ChatUpserted: &sidecar.ChatIDEvent{ChatID: 7}})
+}
+
+func hiddenChatWithEdit(t *testing.T) *threadBridge {
+	t.Helper()
+	b := newThreadBridge(t)
+	hidden := true
+	dialog := b.inline.dialogs[7]
+	dialog.ChatListHidden = &hidden
+	b.inline.dialogs[7] = dialog
+	b.rememberDialog(dialog)
+	edited := textMessage(7, 11, 100)
+	edited.Content.Text, edited.Metadata.Revision = "Use gate B", int64Ptr(2)
+	b.inline.messages[7] = []sidecar.MessageRecord{edited}
+	return b
+}
+
+func TestHiddenChatMissedEdit(t *testing.T) {
+	b := hiddenChatWithEdit(t)
+	b.stored(b.inline.messages[7][0])
+	if sent := b.matrix.out.take(); len(sent) != 0 {
+		t.Fatalf("sent while hidden: %+v", sent)
+	}
+
+	b.inline.messages[7] = append(b.inline.messages[7], textMessage(7, 12, 101))
+	dialog := b.inline.dialogs[7]
+	dialog.LastMessageID = int64Ptr(12)
+	b.inline.dialogs[7] = dialog
+	b.setParentHidden(false)
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	sent := b.matrix.out.take()
+	if len(sent) != 2 || sent[1].message == nil || sent[1].message.Body != "7/12" {
+		t.Fatalf("sent %+v, want an edit followed by 7/12", sent)
+	}
+	b.wantEdit(sent[:1], "$root", "Use gate B")
+
+	b.wantNoEditRetry()
+}
+
+func (b *threadBridge) wantNoEditRetry() {
+	t := b.t
+	t.Helper()
+	b.inline.takeCalls()
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	if sent := b.matrix.out.take(); len(sent) != 0 {
+		t.Fatalf("repeated delivery: %+v", sent)
+	}
+	if slices.Contains(b.inline.takeCalls(), "/rpc/state/chat/history") {
+		t.Fatal("read saved history again after delivering the edit")
+	}
+}
+
+func TestHiddenChatMissedEditAfterRestart(t *testing.T) {
+	b := hiddenChatWithEdit(t)
+	b.handle(sidecar.ClientEvent{Type: "MessageUpserted", MessageUpserted: &sidecar.MessageIDEvent{ChatID: 7, MessageID: 11}})
+	if sent := b.matrix.out.take(); len(sent) != 0 {
+		t.Fatalf("sent while hidden: %+v", sent)
+	}
+	reopened := openThreadBridge(t, b.UserLogin.Bridge.DB, false)
+	reopened.inline.messages = b.inline.messages
+	reopened.inline.dialogs = b.inline.dialogs
+	reopened.setParentHidden(false)
+	reopened.inline.historyError = func(sidecar.HistoryRequest) string { return "Unavailable" }
+	mustNoError(t)(reopened.syncDialogs(t.Context(), false))
+	if sent := reopened.matrix.out.take(); len(sent) != 0 || !slices.Contains(reopened.inline.takeCalls(), "/rpc/state/chat/history") {
+		t.Fatalf("expected a failed saved history read, sent %+v", sent)
+	}
+	reopened.inline.historyError = nil
+	mustNoError(t)(reopened.syncDialogs(t.Context(), false))
+	reopened.wantEdit(reopened.matrix.out.take(), "$root", "Use gate B")
+}
+
+func TestHiddenParentMissedEditInThread(t *testing.T) {
+	b := newThreadBridge(t)
+	b.reply(71, 2000)
+	b.stored(b.original())
+	b.wantReplies(71)
+	hidden := true
+	b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70, ChatListHidden: &hidden}
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	b.setParentHidden(true)
+	edited := &b.inline.messages[70][0]
+	edited.Content.Text, edited.Metadata.Revision = "Use gate B", int64Ptr(2)
+	b.stored(*edited)
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	if sent := b.matrix.out.take(); len(sent) != 0 {
+		t.Fatalf("sent while parent hidden: %+v", sent)
+	}
+	b.setParentHidden(false)
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	b.wantEdit(b.matrix.out.take(), "$sent1", "Use gate B")
+}
+
+func TestReconcileHiddenChatMissedEdit(t *testing.T) {
+	b := hiddenChatWithEdit(t)
+	mustNoError(t)(b.reconcileDialogState(t.Context(), b.inline.dialogs[7]))
+	if sent := b.matrix.out.take(); len(sent) != 0 {
+		t.Fatalf("sent while hidden: %+v", sent)
+	}
+	b.setParentHidden(false)
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	b.wantEdit(b.matrix.out.take(), "$root", "Use gate B")
+}
+
+func TestHiddenChatMissedEditContinuesAfterFailure(t *testing.T) {
+	b := newThreadBridge(t)
+	later := textMessage(7, 12, 101)
+	b.stored(later)
+	target := b.matrix.out.take()[0].id
+	b.setParentHidden(true)
+	earlier := textMessage(7, 11, 100)
+	earlier.Content.Text, earlier.Metadata.Revision = "Use gate B", int64Ptr(2)
+	later.Content.Text, later.Metadata.Revision = "See you there", int64Ptr(2)
+	b.inline.messages[7] = []sidecar.MessageRecord{earlier, later}
+	b.stored(earlier)
+	b.stored(later)
+	b.setParentHidden(false)
+
+	b.matrix.out.failEdit = "$root"
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	b.wantEdit(b.matrix.out.take(), target, later.Content.Text)
+	b.matrix.out.failEdit = ""
+	b.wantNoEditRetry()
+}
+
+func TestMissedEditBeforeUpgrade(t *testing.T) {
+	b := newThreadBridge(t)
+	portalIdentityMetadata(b.room).EditsCurrent = false
+	edited := textMessage(7, 11, 100)
+	edited.Content.Text, edited.Metadata.Revision = "Use gate B", int64Ptr(2)
+	b.inline.messages[7] = []sidecar.MessageRecord{edited}
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	b.wantEdit(b.matrix.out.take(), "$root", "Use gate B")
+}
+
+func TestHiddenAgainDuringMissedEdit(t *testing.T) {
+	b := hiddenChatWithEdit(t)
+	b.stored(b.inline.messages[7][0])
+	b.setParentHidden(false)
+	b.matrix.out.afterEdit = func() {
+		b.setParentHidden(true)
+		edited := &b.inline.messages[7][0]
+		edited.Content.Text, edited.Metadata.Revision = "Use gate C", int64Ptr(3)
+		b.stored(*edited)
+	}
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	b.wantEdit(b.matrix.out.take(), "$root", "Use gate B")
+	b.matrix.out.afterEdit = nil
+	b.setParentHidden(false)
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	b.wantEdit(b.matrix.out.take(), "$root", "Use gate C")
 }
