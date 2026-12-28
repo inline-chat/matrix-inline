@@ -95,7 +95,6 @@ type MessageMetadata struct {
 	SourceRevision      *int64                     `json:"source_revision,omitempty"`
 	SourceEditTimestamp *int64                     `json:"source_edit_timestamp,omitempty"`
 	MatrixContent       *event.MessageEventContent `json:"matrix_content,omitempty"`
-	MatrixBodyCut       bool                       `json:"matrix_body_cut,omitempty"`
 	MediaIdentity       string                     `json:"media_identity,omitempty"`
 	// MatrixSentTextDigest identifies the text last sent to Inline from Matrix
 	// for this message. Inline's copy of that text is not an edit.

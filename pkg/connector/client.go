@@ -686,12 +686,12 @@ func (ic *InlineClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.Matr
 		return unsupportedMatrixOperation(err)
 	}
 	metadata, _ := msg.EditTarget.Metadata.(*MessageMetadata)
-	if metadata != nil && metadata.MatrixBodyCut {
-		return unsupportedMatrixOperation(errors.New("This message was cut off in Matrix. Please edit it in Inline."))
-	}
 	original, err := ic.originalEditContent(ctx, msg, metadata)
 	if err != nil {
 		return bridgev2.WrapErrorInStatus(err).WithStatus(event.MessageStatusRetriable).WithIsCertain(true).WithSendNotice(true).WithErrorReason(event.MessageStatusGenericError).WithMessage("The bridge couldn't load the original message to edit it.")
+	}
+	if strings.HasSuffix(original.Body, matrixTextCutOffNotice) {
+		return unsupportedMatrixOperation(errors.New("This message was cut off in Matrix. Please edit it in Inline."))
 	}
 	caption := false
 	switch effectiveMatrixMessageType(msg.Content) {
@@ -4004,7 +4004,8 @@ func convertInlineMessage(ctx context.Context, portal *bridgev2.Portal, intent b
 	applyInlineForwardNotice(ctx, portal, converted, data.Metadata.Forward)
 	appendInlineActionsNotice(converted, portal, data.ChatID, data.MessageID, data.Metadata.Revision, data.Metadata.Actions)
 	applyInlineLinkPreviews(ctx, portal, intent, converted, data.Metadata.Attachments)
-	finalizeInlineMessage(converted, data)
+	fitInlineTextForMatrix(converted)
+	setInlineMessageFingerprint(converted, data)
 	return converted, nil
 }
 
@@ -4034,11 +4035,12 @@ func convertInlineMessageEdit(ctx context.Context, portal *bridgev2.Portal, inte
 	applyInlineForwardNotice(ctx, portal, converted, data.Metadata.Forward)
 	appendInlineActionsNotice(converted, portal, data.ChatID, data.MessageID, data.Metadata.Revision, data.Metadata.Actions)
 	applyInlineLinkPreviews(ctx, portal, intent, converted, data.Metadata.Attachments)
-	finalizeInlineMessage(converted, data)
+	fitInlineTextForMatrix(converted)
+	setInlineMessageFingerprint(converted, data)
 	return &bridgev2.ConvertedEdit{ModifiedParts: []*bridgev2.ConvertedEditPart{converted.Parts[0].ToEditPart(existing[0])}}, nil
 }
 
-func finalizeInlineMessage(converted *bridgev2.ConvertedMessage, data sidecar.MessageRecord) {
+func setInlineMessageFingerprint(converted *bridgev2.ConvertedMessage, data sidecar.MessageRecord) {
 	if converted == nil {
 		return
 	}
@@ -4046,22 +4048,7 @@ func finalizeInlineMessage(converted *bridgev2.ConvertedMessage, data sidecar.Me
 		if part == nil {
 			continue
 		}
-		bodyCut := false
-		if part.Content != nil {
-			body := part.Content.Body
-			fitMatrixContentText(part.Content)
-			bodyCut = part.Content.Body != body
-		}
-		part.DBMetadata = &MessageMetadata{
-			InlineFingerprint:   inlineMessageFingerprint(data),
-			MediaHandled:        data.Content.Type == "media",
-			SourceRevision:      data.Metadata.Revision,
-			SourceEditTimestamp: data.Metadata.EditTimestamp,
-			MatrixContent:       cloneMatrixContent(part.Content),
-			MatrixBodyCut:       bodyCut,
-			MediaIdentity:       inlineMediaIdentity(data.Content),
-			PreviewDigest:       inlinePreviewDigest(data),
-		}
+		part.DBMetadata = &MessageMetadata{InlineFingerprint: inlineMessageFingerprint(data), MediaHandled: data.Content.Type == "media", SourceRevision: data.Metadata.Revision, SourceEditTimestamp: data.Metadata.EditTimestamp, MatrixContent: cloneMatrixContent(part.Content), MediaIdentity: inlineMediaIdentity(data.Content), PreviewDigest: inlinePreviewDigest(data)}
 	}
 }
 
