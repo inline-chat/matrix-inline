@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,10 +23,12 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
+	"maunium.net/go/mautrix/sqlstatestore"
 )
 
 func openTestBridgeDatabase(t *testing.T, path string) *database.Database {
@@ -354,5 +357,204 @@ func TestReadTimelineContinuesAcrossEmptyIntermediatePage(t *testing.T) {
 	}
 	if len(cursors) != 3 || len(timeline) != 2 || timeline[0].ID != "$old" || timeline[1].ID != "$new" {
 		t.Fatalf("empty page silently omitted older history: cursors=%v events=%v", cursors, timeline)
+	}
+}
+
+const refusalRoom = id.RoomID("!room:example.org")
+
+type refusalBridge struct {
+	*threadBridge
+	attempts atomic.Int32
+	canRetry atomic.Bool
+	status   atomic.Int32
+	sent     chan string
+}
+
+// Use a real ASIntent and SQL state store so mautrix decides whether to
+// join, invite or send, including when the ban hasn't reached the bridge.
+func newRefusalBridge(t *testing.T, cached event.Membership) *refusalBridge {
+	const ghostID = id.UserID("@inline_7:example.org")
+	b := &refusalBridge{threadBridge: newThreadBridge(t), sent: make(chan string, 3)}
+	b.status.Store(http.StatusForbidden)
+	b.UserLogin.User.ManagementRoom = managementRoom
+	b.matrix.guest = event.MembershipJoin
+	b.commandMembers(b.UserLogin.UserMXID)
+	b.users = map[int64]sidecar.UserRecord{7: {UserID: 7, DisplayName: stringPtr("Noisy Bot")}}
+	db := b.UserLogin.Bridge.DB
+	ctx, must := t.Context(), mustNoError(t)
+	b.storeNamespace, b.sidecarEventGeneration = "fixture", "test"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rest, isRoom := strings.CutPrefix(r.URL.Path, "/_matrix/client/v3/rooms/")
+		if !isRoom {
+			fmt.Fprint(w, "{}")
+			return
+		}
+		parts := strings.Split(rest, "/")
+		room, action := id.RoomID(parts[0]), parts[1]
+
+		if status := int(b.status.Load()); room == refusalRoom && status != 0 {
+			code := "M_BAD_STATE"
+			if action == "send" {
+				b.attempts.Add(1)
+				code = "M_FORBIDDEN"
+				if status == http.StatusRequestEntityTooLarge {
+					code = "M_TOO_LARGE"
+				}
+			}
+			w.WriteHeader(status)
+			json.NewEncoder(w).Encode(map[string]any{"errcode": code, "com.beeper.can_retry": b.canRetry.Load(), "error": "refused " + action})
+			return
+		}
+		if action == "send" {
+			var content event.MessageEventContent
+			if err := json.NewDecoder(r.Body).Decode(&content); err != nil {
+				t.Error(err)
+			}
+			if content.NewContent != nil {
+				content = *content.NewContent
+			}
+			b.sent <- content.Body
+			fmt.Fprintf(w, `{"event_id":"$%s"}`, parts[3])
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]string{"room_id": string(room)})
+	}))
+	t.Cleanup(srv.Close)
+	b.Sidecar = b.Sidecar.WithSessionNamespace("fixture")
+
+	store := sqlstatestore.NewSQLStateStore(db.Database, nil, false)
+	must(store.Upgrade(ctx))
+	as, err := appservice.CreateFull(appservice.CreateOpts{
+		Registration:     &appservice.Registration{AppToken: "fixture", SenderLocalpart: "bot"},
+		HomeserverDomain: "example.org", HomeserverURL: srv.URL, StateStore: store,
+	})
+	must(err)
+	as.DefaultHTTPRetries = 0
+	must(store.MarkRegistered(ctx, ghostID))
+	must(store.MarkRegistered(ctx, "@bot:example.org"))
+	must(store.SetMembership(ctx, refusalRoom, ghostID, cached))
+	// Use BotIntent to build the ghost's ASIntent without running Connector.Init.
+	app := &matrix.Connector{AS: as, Bot: as.Intent(ghostID), StateStore: store, Config: &bridgeconfig.Config{}}
+	ghost, err := b.UserLogin.Bridge.GetGhostByID(ctx, "7")
+	must(err)
+	ghost.Intent = app.BotIntent()
+
+	return b
+}
+
+func (b *threadBridge) receive(seq uint64, m sidecar.MessageRecord) error {
+	return b.handleSequencedSidecarEvent(b.t.Context(), &sidecar.EventEnvelope{
+		SessionNamespace: "fixture", Generation: "test", Reliability: sidecar.EventLossless, Sequence: &seq,
+		Event: sidecar.ClientEvent{Type: "MessageStored", MessageStored: &sidecar.MessageStoredEvent{Message: m}},
+	})
+}
+
+func (b *refusalBridge) checkCursor(want uint64) {
+	b.t.Helper()
+	login, err := b.UserLogin.Bridge.DB.UserLogin.GetByID(b.t.Context(), b.UserLogin.ID)
+	mustNoError(b.t)(err)
+	if saved := login.Metadata.(*UserLoginMetadata).LastSidecarSequence; saved != want || b.inline.ack.Load() != want || b.lastSidecarSequence != want {
+		b.t.Fatalf("cursor %d, saved %d, acknowledged %d, want %d", b.lastSidecarSequence, saved, b.inline.ack.Load(), want)
+	}
+}
+
+var refusalNotice = "Matrix refused a message or edit in " + refusalRoom.URI().MatrixToURL() + ", so it was skipped. Your other chats still work. Further refusals in that room are only in the bridge log."
+
+func TestBannedGhostDoesNotBlockOtherChats(t *testing.T) {
+	b := newRefusalBridge(t, event.MembershipBan)
+	must := mustNoError(t)
+	dialog := sidecar.DialogRecord{ChatID: 8, StructureKnown: true}
+	b.inline.dialogs[8], b.dialogs[8] = dialog, dialog
+	must(b.UserLogin.Bridge.DB.Portal.Insert(t.Context(), &database.Portal{PortalKey: b.portalKeyForChat(8), MXID: "!other:example.org", Metadata: &PortalMetadata{}}))
+
+	b.matrix.out.failRoom = managementRoom
+	must(b.receive(1, textMessage(7, 12, 2000)))
+	b.checkCursor(1)
+	b.matrix.out.failRoom = ""
+	must(b.receive(2, textMessage(7, 13, 2001)))
+	must(b.receive(3, textMessage(7, 14, 2002)))
+	must(b.receive(4, textMessage(8, 1, 2003)))
+	b.wantNotice(b.matrix.out.take(), managementRoom, refusalNotice)
+	b.status.Store(0)
+	must(b.receive(5, textMessage(7, 15, 2004)))
+	if len(b.sent) != 2 || <-b.sent != "8/1" || <-b.sent != "7/15" {
+		t.Fatal("missing message in the other chat or after unban")
+	}
+	b.checkCursor(5)
+}
+
+func TestMatrixRefusal(t *testing.T) {
+	original := textMessage(7, 11, 100)
+	edit := original
+	edit.Content.Text = "edited"
+	msg := textMessage(7, 12, 2000)
+	// New messages use HandleMatrixSendError, while edits return a subevent error.
+	for _, tc := range []struct {
+		name     string
+		message  sidecar.MessageRecord
+		status   int32
+		canRetry bool
+	}{
+		{"message/403", msg, 403, false},
+		{"message/413", msg, 413, false},
+		{"message/retryable 403", msg, 403, true},
+		{"edit/403", edit, 403, false},
+		{"edit/retryable 403", edit, 403, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newRefusalBridge(t, event.MembershipJoin)
+			b.status.Store(tc.status)
+			b.canRetry.Store(tc.canRetry)
+			must := mustNoError(t)
+			err := b.receive(1, tc.message)
+			if n := b.attempts.Load(); n != 1 || (err != nil) != tc.canRetry {
+				t.Fatalf("sent %d times, replay=%t, error=%v", n, tc.canRetry, err)
+			}
+			if !tc.canRetry {
+				b.checkCursor(1)
+				saved, err := b.UserLogin.Bridge.DB.Message.GetFirstPartByID(t.Context(), "42", makeMessageID(7, 11))
+				must(err)
+				if saved == nil || saved.MXID != "$root" || saved.Metadata.(*MessageMetadata).InlineFingerprint != inlineMessageFingerprint(original) {
+					t.Fatalf("refusal changed the original: %+v", saved)
+				}
+				b.wantNotice(b.matrix.out.take(), managementRoom, refusalNotice)
+				return
+			}
+			if len(b.matrix.out.take()) != 0 {
+				t.Fatal("temporary failure announced")
+			}
+			b.checkCursor(0)
+			b.status.Store(0)
+			must(b.receive(1, tc.message))
+			b.checkCursor(1)
+			if len(b.sent) != 1 || <-b.sent != tc.message.Content.Text {
+				t.Fatalf("replay did not deliver %q", tc.message.Content.Text)
+			}
+		})
+	}
+}
+
+func TestIgnoredWithoutRefusal(t *testing.T) {
+	b := newRefusalBridge(t, event.MembershipJoin)
+	must := mustNoError(t)
+	msg := textMessage(7, 11, 100)
+	msg.SenderID, msg.Content.Text = 8, "edited"
+	must(b.receive(1, msg))
+	b.checkCursor(1)
+	if b.attempts.Load() != 0 || len(b.matrix.out.take()) != 0 {
+		t.Fatal("wrong-sender edit caused a send or refusal notice")
+	}
+
+	// The parent room disappears after routing but before delivery.
+	reply := b.reply(1, 2000)
+	place, err := b.placeChat(t.Context(), reply.ChatID)
+	must(err)
+	if !place.threaded() {
+		t.Fatal("reply did not resolve to the parent thread")
+	}
+	must(b.room.RemoveMXID(t.Context()))
+	result, _ := b.deliverInlineMessage(t.Context(), place, reply)
+	if result.Error == nil || !strings.Contains(result.Error.Error(), "no durable Matrix mapping") || len(b.matrix.out.take()) != 0 {
+		t.Fatalf("missing parent room should require replay without a refusal notice: %+v", result)
 	}
 }

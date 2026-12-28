@@ -125,6 +125,8 @@ type InlineClient struct {
 	readProjectionCursor   int64
 	readProjectionAttempts map[int64]time.Time
 
+	refusedRooms sync.Map // Matrix room IDs with a refusal notice pending or sent for this login
+
 	pendingSendsMu sync.Mutex
 	pendingSends   map[networkid.TransactionID]pendingSend
 
@@ -140,6 +142,7 @@ type InlineClient struct {
 	seededMutes            map[int64]time.Time
 	pendingTags            map[int64]event.RoomTag
 	behindThreads          map[int64]networkid.MessageID
+	threadCursor           int64
 	replyThreads           map[networkid.MessageID]int64 // original message to reply thread
 	failedThreadLookups    map[int64]time.Time
 
@@ -3820,13 +3823,40 @@ func (ic *InlineClient) projectInlineMessage(ctx context.Context, msg sidecar.Me
 
 // deliverInlineMessage puts a message in its place and checks that it got there.
 // echoPending means it's a Matrix send whose own confirmation will place it.
-func (ic *InlineClient) deliverInlineMessage(ctx context.Context, place chatPlace, msg sidecar.MessageRecord) (result bridgev2.EventHandlingResult, echoPending bool) {
+func (ic *InlineClient) deliverInlineMessage(ctx context.Context, place chatPlace, msg sidecar.MessageRecord) (bridgev2.EventHandlingResult, bool) {
 	evt := ic.remoteMessageEvent(msg)
 	evt.PortalKey = place.key
 	evt.TransactionID, _ = ic.pendingEcho(place, msg)
 	evt.CreatePortal = !place.threaded()
+	var echoPending bool
+	var sendErr error
+	var room id.RoomID
+	evt.PreHandleFunc = func(_ context.Context, portal *bridgev2.Portal) { room = portal.MXID }
+	evt.MutateContextFunc = func(ctx context.Context) context.Context {
+		return context.WithValue(ctx, matrixSendErrorKey{}, &sendErr)
+	}
 	evt.ConvertMessageFunc = ic.convertForPlace(place, &echoPending)
-	result = ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, evt)
+	// Run the edit here because mautrix drops subevent errors from the upsert result.
+	evt.HandleExistingFunc = func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data sidecar.MessageRecord) (bridgev2.UpsertResult, error) {
+		res, err := upsertExistingInlineMessage(ctx, portal, intent, existing, data)
+		for _, edit := range res.SubEvents {
+			sendErr = eventHandlingResultError("edit", portal.Internal().HandleRemoteEvent(ctx, ic.UserLogin, edit.GetType(), edit))
+		}
+		res.SubEvents = nil
+		return res, err
+	}
+	result := ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, evt)
+	// A queued handler may still be writing the callback results.
+	if result.Queued {
+		return result, false
+	}
+	if sendErr != nil {
+		if matrixRefusedForGood(sendErr) {
+			ic.reportRefusedMessage(ctx, room, msg, sendErr)
+			return bridgev2.EventHandlingResultIgnored, false
+		}
+		return bridgev2.EventHandlingResultFailed.WithError(sendErr), false
+	}
 	if !historyDeliveryAccepted(result) || echoPending {
 		return result, echoPending
 	}
@@ -3997,7 +4027,6 @@ func (ic *InlineClient) remoteMessageEvent(msg sidecar.MessageRecord) *simpleven
 		Data:               msg,
 		ID:                 makeMessageID(msg.ChatID, msg.MessageID),
 		ConvertMessageFunc: convertInlineMessage,
-		HandleExistingFunc: upsertExistingInlineMessage,
 		ConvertEditFunc:    convertInlineMessageEdit,
 		TargetMessage:      makeMessageID(msg.ChatID, msg.MessageID),
 	}

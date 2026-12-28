@@ -111,9 +111,10 @@ live refresh counts against the Inline request budget when listing chats.
 Cached pages are local. After a restart or RPC-budget yield, the scan resumes
 from the last completed page.
 History coverage advances only after every message in a source-ID page has a
-durable Matrix mapping. Live arrivals do not advance this frontier. On the first
-upgrade, legacy greatest-ID checkpoints are rechecked from the oldest source
-page; existing mappings retain their room/event IDs.
+durable Matrix mapping or was permanently refused by Matrix. Live arrivals do
+not advance this frontier. On the first upgrade, legacy greatest-ID checkpoints
+are rechecked from the oldest source page; existing mappings retain their
+room/event IDs.
 
 When copying a file to Matrix, the bridge uses the smaller of 100 MiB and
 the homeserver's advertised upload limit. It checks the declared size before
@@ -376,14 +377,20 @@ rooms. If the bridge stops, you may need to resend messages still waiting.
 
 ### Messages Stop Arriving From Inline
 
-Events from Inline are delivered in order and never skipped. If one keeps
-failing, the bridge replays it with backoff (3 seconds up to 1 minute) and logs
+Events from Inline are delivered in order. If one keeps failing, the bridge
+replays it with backoff (3 seconds up to 1 minute) and logs
 `Inline event stream interrupted` with the event type, sequence, chat and
 message, so later messages wait behind it.
 
 - Search the bridge log for that line to find the stuck event.
 - Check the homeserver is reachable and accepting events from the bridge.
 - Check adapter logs for errors on the same chat or message.
+
+If Matrix permanently refuses a message or edit, the bridge skips it and logs
+`Skipping Inline message refused by Matrix`. Causes include a banned sender, a
+raised send level, an oversized message and, for senders not already in the
+room, a removed bridge bot. The bot sends one notice per room to your management
+room, and can repeat it after a restart.
 
 ### Rooms Have Missing Members
 

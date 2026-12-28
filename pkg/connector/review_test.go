@@ -303,16 +303,7 @@ func TestChatDeleteSpaceRefusalDoesNotBlockLiveReaction(t *testing.T) {
 	b.stored(textMessage(7, 11, 2000))
 	b.matrix.out.take()
 	b.storeNamespace, b.sidecarEventGeneration = "fixture", "test"
-	var ack atomic.Uint64
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/rpc/events/ack" {
-			b.inline.ServeHTTP(w, r)
-			return
-		}
-		acknowledgeTestEvent(t, w, r, &ack)
-	}))
-	defer server.Close()
-	b.Sidecar = sidecar.NewClient(server.URL).WithSessionNamespace("fixture")
+	b.Sidecar = b.Sidecar.WithSessionNamespace("fixture")
 	mustNoError(t)(b.saveWorkspaceNavigation(t.Context(), map[string]*WorkspaceNavigation{
 		"3": {SpaceID: 3, Active: true, RoomID: "!space:example.org", Links: map[string]WorkspaceRoomLink{
 			"8": {RoomID: "!deleted:example.org", Attached: true},
@@ -328,12 +319,12 @@ func TestChatDeleteSpaceRefusalDoesNotBlockLiveReaction(t *testing.T) {
 			SessionNamespace: "fixture", Generation: "test", Reliability: sidecar.EventLossless, Sequence: &seq, Event: evt,
 		})
 		if err != nil {
-			t.Fatalf("%s blocked live events at ack %d: %v", evt.Type, ack.Load(), err)
+			t.Fatalf("%s blocked live events at ack %d: %v", evt.Type, b.inline.ack.Load(), err)
 		}
 	}
 	sent := b.matrix.out.take()
-	if ack.Load() != 2 || len(sent) != 1 || sent[0].kind != event.EventReaction || sent[0].room != b.room.MXID {
-		t.Fatalf("ack %d, Matrix events %+v", ack.Load(), sent)
+	if b.inline.ack.Load() != 2 || len(sent) != 1 || sent[0].kind != event.EventReaction || sent[0].room != b.room.MXID {
+		t.Fatalf("ack %d, Matrix events %+v", b.inline.ack.Load(), sent)
 	}
 }
 
@@ -711,13 +702,10 @@ func TestReplayGapAfterRefusedWorkspaceAdd(t *testing.T) {
 			if !cached {
 				b.forgetDialog(7)
 			}
-			var ack atomic.Uint64
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/rpc/state/account":
 					writeConnectorSidecarResult(t, w, "account_state", sidecar.AccountStateSnapshot{DeletedChatIDs: []int64{7}})
-				case "/rpc/events/ack":
-					acknowledgeTestEvent(t, w, r, &ack)
 				default:
 					b.inline.ServeHTTP(w, r)
 				}
@@ -727,8 +715,8 @@ func TestReplayGapAfterRefusedWorkspaceAdd(t *testing.T) {
 			b.Sidecar = sidecar.NewClient(server.URL).WithSessionNamespace("fixture")
 			latest := uint64(12)
 			must(b.recoverSidecarReplayGap(ctx, &sidecar.EventReplayUnavailableError{EventGeneration: "test", LatestSequence: &latest}))
-			if _, exists := b.workspaceNavigationSnapshot()["3"].Links["7"]; exists || ack.Load() != latest {
-				t.Fatalf("link remains=%t, ack=%d", exists, ack.Load())
+			if _, exists := b.workspaceNavigationSnapshot()["3"].Links["7"]; exists || b.inline.ack.Load() != latest {
+				t.Fatalf("link remains=%t, ack=%d", exists, b.inline.ack.Load())
 			}
 		})
 	}

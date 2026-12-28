@@ -548,11 +548,13 @@ func (ic *InlineClient) drainReplyThreads(ctx context.Context) error {
 	ic.mu.RLock()
 	behind := maps.Clone(ic.behindThreads)
 	ic.mu.RUnlock()
+	// Start after the last pass's last thread, so no thread keeps the whole budget.
+	chatIDs := slices.Sorted(maps.Keys(behind))
+	next, _ := slices.BinarySearch(chatIDs, ic.threadCursor+1)
 	budget := threadCatchupPages
-	for _, chatID := range slices.Sorted(maps.Keys(behind)) {
-		if budget == 0 {
-			break
-		}
+	for i := 0; i < len(chatIDs) && budget > 0; i++ {
+		chatID := chatIDs[(next+i)%len(chatIDs)]
+		ic.threadCursor = chatID
 		// Do not let placeChat fetch an old original at the bottom of the room.
 		root, err := ic.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, ic.portalKeyForChat(chatID).Receiver, behind[chatID])
 		if err == nil && root == nil {
