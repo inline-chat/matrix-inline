@@ -2,6 +2,7 @@ package connector
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -57,6 +58,30 @@ func TestMatrixTextAfterBlockStartsOnNewLine(t *testing.T) {
 		text, _, err := matrixTextToInline(content, false, nil, nil)
 		if err != nil || text != want {
 			t.Errorf("%s => %q (want %q), err=%v", html, text, want, err)
+		}
+	}
+}
+
+func TestMatrixHorizontalRulesAndDetails(t *testing.T) {
+	for _, tc := range []struct {
+		html, want string
+		entities   []sidecar.MessageEntityRecord
+	}{
+		{"Batch 41<hr>23 units left", "Batch 41\n---\n23 units left", nil},
+		{"<hr>", "---", nil},
+		{"Batch 41<hr>", "Batch 41\n---", nil},
+		{"<p>a</p>\n<hr>\n<p>b</p>", "a\n---\nb", nil},
+		{"See<details><summary>Batch 41</summary>23 units left</details>Done", "See\nBatch 41\n23 units left\nDone", nil},
+		{"<details>\n<summary>T</summary>\ntext\n</details>\nDone", "\nT\ntext\n\nDone", nil},
+		{"<b>😀<hr>23</b><hr><i>left</i>", "😀\n---\n23\n---\nleft", []sidecar.MessageEntityRecord{
+			{Kind: "TYPE_BOLD", Offset: 0, Length: 9},
+			{Kind: "TYPE_ITALIC", Offset: 14, Length: 4},
+		}},
+	} {
+		content := &event.MessageEventContent{MsgType: event.MsgText, Format: event.FormatHTML, FormattedBody: tc.html}
+		text, entities, err := matrixTextToInline(content, false, nil, nil)
+		if err != nil || text != tc.want || !slices.Equal(entities, tc.entities) {
+			t.Errorf("%s => %q (want %q), entities = %+v, err=%v", tc.html, text, tc.want, entities, err)
 		}
 	}
 }

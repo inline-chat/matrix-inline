@@ -242,7 +242,8 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			return nil
 		}
 		heading := len(tag) == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6'
-		block := heading || tag == "table" || tag == "caption" || tag == "tr" || tag == "p" || tag == "div" || tag == "blockquote" || tag == "li" || tag == "pre" || tag == "ul" || tag == "ol"
+		deferNestedBreak := tag == "hr" || tag == "details" || tag == "summary"
+		block := deferNestedBreak || heading || tag == "table" || tag == "caption" || tag == "tr" || tag == "p" || tag == "div" || tag == "blockquote" || tag == "li" || tag == "pre" || tag == "ul" || tag == "ol"
 		if block {
 			newline()
 		}
@@ -255,6 +256,8 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			return ""
 		}
 		switch tag {
+		case "hr":
+			write("---")
 		case "img":
 			// Inline has no embedded Matrix images. Keep the visible label
 			// as literal text, without resolving the image URL or parsing HTML.
@@ -369,7 +372,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			}
 		}
 		if block && tag != "tr" {
-			if depth > 0 && node.NextSibling != nil {
+			if !deferNestedBreak && depth > 0 && node.NextSibling != nil {
 				newline()
 			} else {
 				pendingBreak = needsBreak()
