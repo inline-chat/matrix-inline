@@ -4402,6 +4402,9 @@ func effectiveMatrixMessageType(content *event.MessageEventContent) event.Messag
 		return ""
 	}
 	msgType := content.MsgType
+	if msgType == event.MsgEmote {
+		return event.MsgText
+	}
 	if msgType == event.MsgFile && content.Info != nil {
 		mimeType := strings.ToLower(strings.TrimSpace(content.Info.MimeType))
 		switch {
