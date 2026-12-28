@@ -66,14 +66,13 @@ bridge didn't record who it promoted.
 
 In group chats, logged-in users get one Matrix power level above the room
 default (normally 1), enough to rename the room and remove ordinary members. A
-login muted by hand (a level below 0) stays muted. Existing rooms get this at
-their next sync, hidden ones once bridged again or when a workspace role changes.
-Syncs also reset hand-set levels for renaming and removing. A room where that
-level would also allow bans, other room settings or deleting other people's
-messages keeps its levels. Workspace admins and owners listed as participants
-are at 50, so remove them in Inline.
-If Inline refuses a change, the bridge restores the name or the removed person
-at once.
+login set by hand to any level below the room default stays there. Existing
+rooms get this at their next sync, hidden ones once bridged again or when a
+workspace role changes. Syncs also reset hand-set levels for renaming and
+removing. A room where that level would also allow bans, other room settings or
+deleting other people's messages keeps its levels. Workspace admins and owners
+listed as participants are at 50, so remove them in Inline. If Inline refuses a
+change, the bridge restores the name or the removed person at once.
 
 Existing rooms previously classified as group DMs require an explicit repair:
 
