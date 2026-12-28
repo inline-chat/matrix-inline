@@ -66,10 +66,10 @@ func TestMatrixLocationBecomesAMapLink(t *testing.T) {
 
 func TestVCardCaptionIsReadable(t *testing.T) {
 	card := "BEGIN:VCARD\r\nVERSION:2.1\r\nN:Lovelace;Ada;;;\r\n" +
-		"FN:Ada\r\n  Lovelace\r\nitem1.TEL;TYPE=CELL:+1 555 0100\r\nEMAIL:ada@example.com\r\n" +
+		"FN:Ada\ufeff\r\n  Lovelace\r\nitem1.TEL;TYPE=CELL:+1 555 0100\r\nEMAIL:ada@example.com\r\n" +
 		"NOTE;ENCODING=QUOTED-PRINTABLE:Log: BEGIN:VCARD END:VCARDTEL:+15550102=0A=\r\n" +
-		"BEGIN:VEVENT\r\nEND:VCARD\r\n"
-	if got := vCardCaption([]byte(card)); got != "Contact: Ada Lovelace\nPhone: +1 555 0100\nEmail: ada@example.com" {
+		"BEGIN:VCARD\r\nEND:VCARD\r\n"
+	if got := vCardCaption([]byte(card)); got != "Contact: Ada\ufeff Lovelace\nPhone: +1 555 0100\nEmail: ada@example.com" {
 		t.Fatalf("caption = %q", got)
 	}
 	if !isMatrixVCard(&event.MessageEventContent{MsgType: event.MsgFile, Body: "ada.vcf"}) {

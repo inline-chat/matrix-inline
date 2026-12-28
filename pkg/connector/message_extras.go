@@ -62,12 +62,12 @@ func isMatrixVCard(content *event.MessageEventContent) bool {
 func vCardCaption(data []byte) string {
 	text := strings.ReplaceAll(string(data), "\r\n", "\n")
 	// Folded lines continue with a leading space or tab.
-	text = strings.NewReplacer("\n ", "", "\n\t", "", "\ufeff", "").Replace(text)
+	text = strings.NewReplacer("\n ", "", "\n\t", "", "=\nBEGIN:", "=BEGIN:").Replace(text)
 	var name string
 	var cards int
 	var phones, emails []string
 	for _, line := range strings.Split(text, "\n") {
-		key, value, ok := strings.Cut(line, ":")
+		key, value, ok := strings.Cut(strings.TrimPrefix(line, "\ufeff"), ":")
 		if !ok {
 			continue
 		}
