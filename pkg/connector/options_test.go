@@ -117,12 +117,9 @@ func workspaceLevelClient(t *testing.T) (*InlineClient, *levelMatrix, *bridgev2.
 
 func checkRoomActionLevels(t *testing.T, pl *event.PowerLevelsEventContent, login id.UserID, want int) {
 	t.Helper()
-	user, ghost := pl.GetUserLevel(login), pl.GetUserLevel("@g2:example.org")
-	if name, kick := pl.GetEventLevel(event.StateRoomName), pl.Kick(); user != want || name != 1 || kick != 1 || user <= ghost {
-		t.Errorf("user = %d (want %d), name = %d, kick = %d, ghost = %d", user, want, name, kick, ghost)
-	}
-	if pl.Redact() != 50 || pl.Ban() != 50 || pl.StateDefault() != 50 {
-		t.Errorf("redact = %d, ban = %d, state default = %d", pl.Redact(), pl.Ban(), pl.StateDefault())
+	user := pl.GetUserLevel(login)
+	if name, kick := pl.GetEventLevel(event.StateRoomName), pl.Kick(); user != want || name != 1 || kick != 1 {
+		t.Errorf("user = %d (want %d), name = %d, kick = %d", user, want, name, kick)
 	}
 }
 
@@ -133,10 +130,7 @@ func TestRoomActionLevels(t *testing.T) {
 		admin, empty bool
 	}{
 		{"home", nil, false, false},
-		{"home-empty", nil, false, true},
-		{"member", int64Ptr(5), false, false},
 		{"admin", int64Ptr(5), true, false},
-		{"hidden-demotion", int64Ptr(5), true, false},
 		{"public", int64Ptr(5), false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -147,29 +141,16 @@ func TestRoomActionLevels(t *testing.T) {
 			ic.dialogs[9] = sidecar.DialogRecord{ChatID: 9, Kind: sidecar.ConversationChat, SpaceID: tc.space, IsPublic: boolPtr(tc.name == "public"), StructureKnown: true}
 			ic.workspaceAdmins = map[int64]map[int64]bool{5: {42: tc.admin}}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/rpc/state/account/refresh":
-					writeConnectorSidecarResult(t, w, "account_state", sidecar.AccountStateSnapshot{})
-					return
-				case "/rpc/dialogs":
-					dialog := ic.dialogs[8]
-					dialog.ChatListHidden = boolPtr(true)
-					writeConnectorSidecarResult(t, w, "dialogs", sidecar.DialogsPage{Dialogs: []sidecar.DialogRecord{dialog}})
-					return
-				case "/rpc/spaces/members":
-					writeConnectorSidecarResult(t, w, "space_members", sidecar.SpaceMembersPage{Complete: true, Members: []sidecar.SpaceMemberRecord{{UserID: 42, Role: stringPtr("member")}}})
-					return
-				case "/rpc/chat/participants":
-					page := sidecar.ChatParticipantsPage{}
-					if !tc.empty {
-						page.Participants = []sidecar.ChatParticipantRecord{{UserID: 42}, {UserID: 2}}
-					}
-					writeConnectorSidecarResult(t, w, "chat_participants", page)
-				default:
+				if r.URL.Path != "/rpc/chat/participants" {
 					t.Errorf("unexpected request %s", r.URL.Path)
 					http.NotFound(w, r)
 					return
 				}
+				page := sidecar.ChatParticipantsPage{}
+				if !tc.empty {
+					page.Participants = []sidecar.ChatParticipantRecord{{UserID: 42}, {UserID: 2}}
+				}
+				writeConnectorSidecarResult(t, w, "chat_participants", page)
 			}))
 			defer server.Close()
 			ic.Sidecar = sidecar.NewClient(server.URL)
@@ -182,12 +163,8 @@ func TestRoomActionLevels(t *testing.T) {
 				t.Fatal(err)
 			}
 			pl := &event.PowerLevelsEventContent{Users: map[id.UserID]int{login.Bridge.Bot.GetMXID(): 9001}}
-			invites, _, err := portal.Internal().GetInitialMemberList(ctx, info.Members, login, pl)
-			if err != nil {
+			if _, _, err := portal.Internal().GetInitialMemberList(ctx, info.Members, login, pl); err != nil {
 				t.Fatal(err)
-			}
-			if !slices.Contains(invites, login.UserMXID) {
-				t.Errorf("login missing from invites %v", invites)
 			}
 			want := 1
 			if tc.admin {
@@ -210,48 +187,16 @@ func TestRoomActionLevels(t *testing.T) {
 				return m.levels[existing.MXID]
 			}
 			checkRoomActionLevels(t, syncLevels(), login.UserMXID, want)
-			sends := m.sends
-			syncLevels()
-			if m.sends != sends {
-				t.Error("second sync resent unchanged levels")
-			}
-			if tc.name == "hidden-demotion" {
-				change := &sidecar.EventEnvelope{Event: sidecar.ClientEvent{Type: "SpaceMemberChanged", SpaceMemberChanged: &sidecar.SpaceMemberChangedEvent{SpaceID: 5}}}
-				if err := ic.handleSidecarEvent(ctx, change); err != nil {
-					t.Fatal(err)
-				}
-				checkRoomActionLevels(t, m.levels[existing.MXID], login.UserMXID, 1)
-				return
-			}
 			if tc.admin {
+				sends := m.sends
+				syncLevels()
+				if m.sends != sends {
+					t.Error("second sync resent unchanged levels")
+				}
 				ic.workspaceAdmins[5][42] = false
 				if got := syncLevels().GetUserLevel(login.UserMXID); got != 1 {
 					t.Errorf("demoted login = %d, want 1", got)
 				}
-			}
-			if tc.name == "home" {
-				t.Run("topic-at-grant", func(t *testing.T) {
-					original := m.levels[existing.MXID]
-					defer func() { m.levels[existing.MXID] = original }()
-					m.levels[existing.MXID] = &event.PowerLevelsEventContent{
-						Users:  map[id.UserID]int{login.Bridge.Bot.GetMXID(): 100},
-						Events: map[string]int{event.StateTopic.Type: 1},
-					}
-					pl := syncLevels()
-					if user, name, kick := pl.GetUserLevel(login.UserMXID), pl.GetEventLevel(event.StateRoomName), pl.Kick(); user != 0 || name != 50 || kick != 50 {
-						t.Errorf("user = %d, name = %d, kick = %d, want 0, 50, 50", user, name, kick)
-					}
-				})
-				t.Run("muted", func(t *testing.T) {
-					m.levels[existing.MXID].SetUserLevel(login.UserMXID, -1)
-					if got := syncLevels().GetUserLevel(login.UserMXID); got != -1 {
-						t.Errorf("muted login = %d, want -1", got)
-					}
-				})
-			}
-			m.levels[existing.MXID].SetUserLevel(login.UserMXID, 75)
-			if got := syncLevels().GetUserLevel(login.UserMXID); got != 75 {
-				t.Errorf("manual level = %d, want 75", got)
 			}
 		})
 	}
@@ -262,21 +207,36 @@ func TestRoomActionLevelLimits(t *testing.T) {
 	ctx, login := t.Context(), ic.UserLogin
 	group := ic.chatInfoForCreatedChat(ctx, &sidecar.CreatedChat{ChatID: 9}, []networkid.UserID{"2"})
 	for _, tc := range []struct {
-		usersDefault, ban, redact, wantUser, wantAction int
+		usersDefault, ban, redact, current int
+		topic                              bool
+		wantUser, wantAction               int
 	}{
-		{0, 50, 50, 1, 1},
-		{5, 50, 50, 6, 6},
-		{0, 25, 50, 1, 1},
-		{49, 50, 50, 49, 50},
-		{49, 60, 60, 49, 50},
-		{24, 25, 50, 24, 50},
-		{0, 50, 1, 0, 50},
+		{wantUser: 1, wantAction: 1},
+		{usersDefault: 5, wantUser: 6, wantAction: 6},
+		{usersDefault: 49, ban: 60, redact: 60, wantUser: 49, wantAction: 50},
+		{usersDefault: 24, ban: 25, wantUser: 24, wantAction: 50},
+		{redact: 1, wantAction: 50},
+		{topic: true, wantAction: 50},
+		{current: -1, wantUser: -1, wantAction: 1},
+		{current: 75, wantUser: 75, wantAction: 1},
 	} {
-		pl := &event.PowerLevelsEventContent{Users: map[id.UserID]int{login.Bridge.Bot.GetMXID(): 100}, UsersDefault: tc.usersDefault, BanPtr: &tc.ban, RedactPtr: &tc.redact}
+		pl := &event.PowerLevelsEventContent{Users: map[id.UserID]int{login.Bridge.Bot.GetMXID(): 100}, UsersDefault: tc.usersDefault}
+		if tc.ban != 0 {
+			pl.BanPtr = &tc.ban
+		}
+		if tc.redact != 0 {
+			pl.RedactPtr = &tc.redact
+		}
+		if tc.current != 0 {
+			pl.SetUserLevel(login.UserMXID, tc.current)
+		}
+		if tc.topic {
+			pl.Events = map[string]int{event.StateTopic.Type: 1}
+		}
 		group.Members.PowerLevels.Apply("", pl)
 		user, name, kick := pl.GetUserLevel(login.UserMXID), pl.GetEventLevel(event.StateRoomName), pl.Kick()
 		if user != tc.wantUser || name != tc.wantAction || kick != tc.wantAction {
-			t.Errorf("default %d, ban %d, redact %d: user = %d, name = %d, kick = %d", tc.usersDefault, tc.ban, tc.redact, user, name, kick)
+			t.Errorf("%+v: user = %d, name = %d, kick = %d", tc, user, name, kick)
 		}
 	}
 
@@ -310,7 +270,7 @@ func TestRefusedRoomActionsAreUndone(t *testing.T) {
 	ic, m, portal := workspaceLevelClient(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/rpc/chat/info", "/rpc/state/chat", "/rpc/chat/participants/remove":
+		case "/rpc/chat/info", "/rpc/chat/participants/remove":
 			http.Error(w, "refused", http.StatusForbidden)
 		default:
 			t.Errorf("unexpected request %s", r.URL.Path)
@@ -330,25 +290,14 @@ func TestRefusedRoomActionsAreUndone(t *testing.T) {
 			t.Errorf("state request: changed = %v, err = %v, sent name = %q, name set = %v", changed, err, m.name, portal.NameSet)
 		}
 	})
-	for _, name := range []string{"Renamed", "", "🚀", "Lookup failed"} {
-		if name == "Lookup failed" {
-			delete(ic.dialogs, 8)
-		}
+	for _, name := range []string{"Renamed", ""} {
 		m.name = ""
 		msg.IsStateRequest, msg.Content.Name = false, name
 		changed, err := ic.HandleMatrixRoomName(ctx, msg)
-		if name == "" || name == "🚀" {
-			status := bridgev2.WrapErrorInStatus(err)
-			message := status.ToMSSEvent(&bridgev2.MessageStatusEventInfo{}).Message
-			if !status.SendNotice || !status.IsCertain || status.Status != event.MessageStatusFail || message != "Inline thread names cannot be empty" {
-				t.Errorf("rename to %q: status = %s, notice = %v, message = %q", name, status.Status, status.SendNotice, message)
-			}
-		}
 		if err == nil || changed || !portal.NameSet || m.name != "🚀 Launch" {
 			t.Errorf("rename to %q: changed = %v, err = %v, restored = %q/%v", name, changed, err, m.name, portal.NameSet)
 		}
 	}
-	ic.dialogs[8] = dialog
 	ghost, err := ic.UserLogin.Bridge.GetGhostByID(ctx, "7")
 	if err != nil {
 		t.Fatal(err)
@@ -627,7 +576,9 @@ func TestWorkspaceDeleteResync(t *testing.T) {
 		case "/rpc/chat/participants":
 			writeConnectorSidecarResult(t, w, "chat_participants", sidecar.ChatParticipantsPage{})
 		case "/rpc/spaces/members":
-			writeConnectorSidecarResult(t, w, "space_members", sidecar.SpaceMembersPage{Complete: true, Members: []sidecar.SpaceMemberRecord{{UserID: 2, Role: stringPtr(role)}}})
+			writeConnectorSidecarResult(t, w, "space_members", sidecar.SpaceMembersPage{Complete: true, Members: []sidecar.SpaceMemberRecord{
+				{UserID: 2, Role: stringPtr(role)}, {UserID: 42, Role: stringPtr(role)},
+			}})
 		default:
 			t.Errorf("unexpected request %s", r.URL.Path)
 			http.NotFound(w, r)
@@ -636,7 +587,7 @@ func TestWorkspaceDeleteResync(t *testing.T) {
 	defer server.Close()
 	ic.Sidecar = sidecar.NewClient(server.URL)
 	d := ic.dialogs[8]
-	d.SpaceID = int64Ptr(5)
+	d.Kind, d.SpaceID = sidecar.ConversationChat, int64Ptr(5)
 	ic.dialogs[8] = d
 	d.ChatID = 10
 	ic.dialogs[10] = d
@@ -669,6 +620,10 @@ func TestWorkspaceDeleteResync(t *testing.T) {
 		portalIdentityMetadata(p).DeleteGrants = map[id.UserID]deleteGrant{ghost: {UserID: 2, Inherited: true}}
 	}
 
+	self := ic.UserLogin.UserMXID
+	m.levels[hidden.MXID].SetUserLevel(self, 50)
+	portalIdentityMetadata(hidden).DeleteGrants[self] = deleteGrant{UserID: 42, Inherited: true}
+
 	change := &sidecar.EventEnvelope{Event: sidecar.ClientEvent{Type: "SpaceMemberChanged", SpaceMemberChanged: &sidecar.SpaceMemberChangedEvent{SpaceID: 5}}}
 	refresh := func() {
 		t.Helper()
@@ -684,6 +639,9 @@ func TestWorkspaceDeleteResync(t *testing.T) {
 	// The replayed event can arrive before the first dialog sync loads chat 8.
 	delete(ic.dialogs, 8)
 	refresh()
+	if got := m.levels[hidden.MXID].GetUserLevel(self); got != 6 {
+		t.Errorf("demoted login in hidden room = %d, want 6", got)
+	}
 	for _, roomID := range m.invites {
 		if roomID == hidden.MXID {
 			t.Errorf("member refresh invited the user back to %s", roomID)

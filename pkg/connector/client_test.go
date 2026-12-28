@@ -704,20 +704,21 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("HandleMute() error = %v", err)
 	}
+	const emptyName = "Inline thread names cannot be empty"
 	for _, test := range []struct {
 		name, cachedEmoji, input, wantName, wantTitle, wantErr string
 		failLookup                                             bool
 	}{
 		{"uncached", "", "🚀 Renamed", "🚀 Renamed", "Renamed", "", false},
 		{"lookup failure", "", "🚀 Renamed", "", "", "fetch Inline chat 7 state", true},
-		{"whitespace with lookup failure", "", " \t ", "", "", "cannot be empty", true},
+		{"whitespace with lookup failure", "", " \t ", "", "", emptyName, true},
 		{"cached", "🚀", " 🚀 Renamed ", "🚀 Renamed", "Renamed", "", false},
 		{"no prefix", "🚀", " Renamed ", "Renamed", "Renamed", "", false},
 		{"no space", "🚀", "🚀Renamed", "🚀Renamed", "Renamed", "", false},
 		{"caret after emoji", "🚀", "🚀^Renamed", "🚀^Renamed", "^Renamed", "", false},
 		{"skin tone", "👍", "👍🏽 Renamed", "👍🏽 Renamed", "👍🏽 Renamed", "", false},
 		{"joined emoji", "👨", "👨‍💻 Renamed", "👨‍💻 Renamed", "👨‍💻 Renamed", "", false},
-		{"emoji only", "🚀", "🚀", "", "", "cannot be empty", false},
+		{"emoji only", "🚀", "🚀", "", "", emptyName, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			failLookup = test.failLookup
@@ -738,6 +739,13 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 			if test.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), test.wantErr) || changed || updated.Title != nil || room.NameSet {
 					t.Fatalf("rename = %v, %v, title %v; want %q without update", changed, err, updated.Title, test.wantErr)
+				}
+				if test.wantErr == emptyName {
+					status := bridgev2.WrapErrorInStatus(err)
+					message := status.ToMSSEvent(&bridgev2.MessageStatusEventInfo{}).Message
+					if !status.SendNotice || !status.IsCertain || status.Status != event.MessageStatusFail || message != emptyName {
+						t.Errorf("status = %s, notice = %v, certain = %v, message = %q", status.Status, status.SendNotice, status.IsCertain, message)
+					}
 				}
 				return
 			}
