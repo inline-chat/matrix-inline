@@ -120,24 +120,25 @@ func wantHandled(t *testing.T, done <-chan id.EventID, want id.EventID) {
 	}
 }
 
-func TestMatrixRoomQueuesAsync(t *testing.T) {
-	mx, original := roomProcessor(t, newThreadBridge(t), true)
-	if mx.EventProcessor != original {
-		t.Fatal("replaced async processor")
-	}
-}
-
 func TestMatrixRoomQueuesTypes(t *testing.T) {
-	mx, original := roomProcessor(t, newThreadBridge(t), false)
-	handlers := func(ep *appservice.EventProcessor) reflect.Value {
-		return reflect.ValueOf(ep).Elem().FieldByName("handlers")
-	}
-	before, after := handlers(original), handlers(mx.EventProcessor)
-	for _, key := range before.MapKeys() {
-		if h := after.MapIndex(key); !h.IsValid() || h.Len() != 1 {
-			t.Errorf("expected one forwarder for %s", key.FieldByName("Type").String())
+	t.Run("Async", func(t *testing.T) {
+		mx, original := roomProcessor(t, newThreadBridge(t), true)
+		if mx.EventProcessor != original {
+			t.Fatal("replaced async processor")
 		}
-	}
+	})
+	t.Run("Sync", func(t *testing.T) {
+		mx, original := roomProcessor(t, newThreadBridge(t), false)
+		handlers := func(ep *appservice.EventProcessor) reflect.Value {
+			return reflect.ValueOf(ep).Elem().FieldByName("handlers")
+		}
+		before, after := handlers(original), handlers(mx.EventProcessor)
+		for _, key := range before.MapKeys() {
+			if h := after.MapIndex(key); !h.IsValid() || h.Len() != 1 {
+				t.Errorf("expected one forwarder for %s", key.FieldByName("Type").String())
+			}
+		}
+	})
 }
 
 type roomCrypto struct {
@@ -237,9 +238,9 @@ func TestMatrixRoomQueuesReleaseIdleRooms(t *testing.T) {
 	}
 	before := heap()
 	synctest.Test(t, func(t *testing.T) {
-		// Retaining these room IDs alone would keep 16 MiB live.
-		for i := range 4096 {
-			room := id.RoomID(fmt.Sprintf("!%04096d:example.org", i))
+		// Use 255-byte room IDs so retaining them and their channels exceeds 8 MiB.
+		for i := range 32_000 {
+			room := id.RoomID(fmt.Sprintf("!%0242d:example.org", i))
 			mx.EventProcessor.Dispatch(t.Context(), &event.Event{Type: event.StateServerACL, RoomID: room})
 		}
 		synctest.Wait()
