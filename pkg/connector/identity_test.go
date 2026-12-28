@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/bridgev2/provisionutil"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
@@ -84,9 +86,10 @@ type identityStateSend struct {
 }
 type identityMatrixAPI struct {
 	deliveryTestIntent
-	states  []identityStateSend
-	notices []string
-	failure error
+	states      []identityStateSend
+	notices     []string
+	failure     error
+	failureRoom id.RoomID
 }
 
 func (api *identityMatrixAPI) GetMXID() id.UserID { return "@bridge:example.org" }
@@ -98,7 +101,7 @@ func (api *identityMatrixAPI) SendMessage(_ context.Context, _ id.RoomID, _ even
 	return &mautrix.RespSendEvent{EventID: "$notice"}, nil
 }
 func (api *identityMatrixAPI) SendState(_ context.Context, room id.RoomID, typ event.Type, key string, content *event.Content, _ time.Time) (*mautrix.RespSendEvent, error) {
-	if api.failure != nil {
+	if api.failure != nil && (api.failureRoom == "" || api.failureRoom == room) {
 		return nil, api.failure
 	}
 	api.states = append(api.states, identityStateSend{room, typ, key, content})
@@ -495,8 +498,8 @@ func TestWorkspaceRevocationSurvivesReopenAndRetainsIndependentRoom(t *testing.T
 	}
 	client := &InlineClient{AccountID: "1", UserLogin: &bridgev2.UserLogin{UserLogin: login, Bridge: bridge}}
 	api.failure = errors.New("temporary Matrix outage")
-	if err := client.reconcileWorkspaceNavigation(t.Context(), &sidecar.AccountStateSnapshot{RemovedSpaceIDs: []int64{3}}); err == nil {
-		t.Fatal("failed navigation write hidden")
+	if err := client.reconcileWorkspaceNavigation(t.Context(), &sidecar.AccountStateSnapshot{RemovedSpaceIDs: []int64{3}}); err != nil {
+		t.Fatalf("workspace revocation blocked: %v", err)
 	}
 	db.RawDB.Close()
 	db = openTestBridgeDatabase(t, path)
@@ -540,6 +543,38 @@ func TestWorkspaceMembershipIsAccountScopedAndIncompleteRefreshRetainsStructure(
 	}
 }
 
+func TestSearchUsersPreservesInlineOrder(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rpc/users/search" {
+			t.Errorf("unexpected %s", r.URL.Path)
+		}
+		writeConnectorSidecarResult(t, w, "users", sidecar.UsersPage{Users: []sidecar.UserRecord{
+			{UserID: 9002, Username: stringPtr("ada")},
+			{UserID: 55, Username: stringPtr("ada_lovelace")},
+			{UserID: 12, Username: stringPtr("ada_b")},
+			{UserID: 9002, Username: stringPtr("ada_duplicate")},
+		}})
+	}))
+	defer server.Close()
+	client := &InlineClient{Sidecar: sidecar.NewClient(server.URL)}
+	results, err := client.SearchUsers(t.Context(), "ada")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []networkid.UserID{"9002", "55", "12"}
+	if len(results) != len(want) {
+		t.Fatalf("got %d results, want %d", len(results), len(want))
+	}
+	for i, id := range want {
+		if results[i].UserID != id {
+			t.Errorf("result %d = %s, want %s", i, results[i].UserID, id)
+		}
+	}
+	if name := optionalStringValue(results[0].UserInfo.Name); name != "ada" {
+		t.Errorf("first match = %q, want ada", name)
+	}
+}
+
 func TestSourceDirectoryRejectsCachedUsersAndAmbiguousNames(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -561,41 +596,83 @@ func TestSourceDirectoryRejectsCachedUsersAndAmbiguousNames(t *testing.T) {
 	}
 }
 
-func TestCreateChannelPreservesWorkspaceVisibilityAndValidatesBeforeMutation(t *testing.T) {
-	var requests []sidecar.CreateThreadRequest
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/rpc/chat/create-thread" {
-			t.Fatalf("unexpected %s", r.URL.Path)
-		}
-		var request sidecar.CreateThreadRequest
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-			t.Fatal(err)
-		}
-		requests = append(requests, request)
-		writeConnectorSidecarResult(t, w, "created_chat", sidecar.CreatedChat{ChatID: 7, Title: request.Title})
-	}))
-	defer server.Close()
-	client := &InlineClient{AccountID: "1", UserLogin: &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: "1"}}, Sidecar: sidecar.NewClient(server.URL)}
-	for _, kind := range []string{"public_channel", "private_channel"} {
-		response, err := client.CreateGroup(t.Context(), &bridgev2.GroupCreateParams{Type: kind, Name: &event.RoomNameEventContent{Name: "Project"}, Parent: &networkid.PortalKey{ID: client.workspacePortalID(3), Receiver: "1"}, Participants: []networkid.UserID{"2"}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if response.PortalInfo.Type == nil || *response.PortalInfo.Type != database.RoomTypeDefault || response.PortalInfo.Members.OtherUserID != "" {
-			t.Fatal("created workspace channel looks like DM")
-		}
+func TestCreateGroupParticipants(t *testing.T) {
+	for _, test := range []struct {
+		kind         string
+		participants []networkid.UserID
+		wantError    string
+	}{
+		{"thread", []networkid.UserID{"7"}, ""},
+		{"thread", nil, "at least 1 member"},
+		{"thread", []networkid.UserID{"042"}, "at least 1 member"},
+		{"private_channel", []networkid.UserID{"7"}, ""},
+		{"private_channel", nil, "at least 1 member"},
+		{"public_channel", []networkid.UserID{"7"}, "people"},
+		{"public_channel", nil, ""},
+	} {
+		t.Run(test.kind, func(t *testing.T) {
+			b := newThreadBridge(t)
+			b.setLoggedIn(true)
+			b.UserLogin.Bridge.Network = &InlineConnector{}
+			people := b.UserLogin.Bridge.Network.GetCapabilities().Provisioning.GroupCreation[test.kind].Participants
+			wantPeople := test.kind != "public_channel"
+			if people.Allowed != wantPeople || people.Required != wantPeople {
+				t.Fatalf("unexpected participant capabilities: %+v", people)
+			}
+			params := &bridgev2.GroupCreateParams{
+				Type:         test.kind,
+				Name:         &event.RoomNameEventContent{Name: "Project"},
+				Participants: test.participants,
+			}
+			if test.kind != "thread" {
+				params.Parent = &networkid.PortalKey{ID: b.workspacePortalID(3), Receiver: b.UserLogin.ID}
+			}
+			response, err := provisionutil.CreateGroup(t.Context(), b.UserLogin, params)
+			calls := b.inline.takeCalls()
+			if test.wantError == "" {
+				if err != nil || len(b.inline.createChats) != 1 {
+					t.Fatalf("create group: %v, calls: %v", err, calls)
+				}
+				if response.MXID == "" || response.MXID == b.room.MXID || response.Portal.RoomType != database.RoomTypeDefault {
+					t.Fatalf("expected a new group room, got %s (%v)", response.MXID, response.Portal.RoomType)
+				}
+				request := b.inline.createChats[0]
+				if request.Title == nil || *request.Title != "Project" {
+					t.Fatalf("wrong title: %+v", request)
+				}
+				var wantParticipants []sidecar.ChatCreateParticipant
+				if wantPeople {
+					wantParticipants = []sidecar.ChatCreateParticipant{{UserID: 7}}
+				}
+				if !slices.Equal(request.Participants, wantParticipants) {
+					t.Fatalf("participants: got %v, want %v", request.Participants, wantParticipants)
+				}
+				if request.IsPublic != (test.kind == "public_channel") {
+					t.Fatalf("wrong visibility: %+v", request)
+				}
+				if params.Parent != nil && (request.SpaceID == nil || *request.SpaceID != 3) {
+					t.Fatalf("wrong workspace: %+v", request)
+				}
+				return
+			}
+			var resp bridgev2.RespError
+			if !errors.As(err, &resp) || !strings.Contains(resp.Err, test.wantError) || len(calls) != 0 {
+				t.Fatalf("want error mentioning %q before contacting Inline, got %v, calls: %v", test.wantError, err, calls)
+			}
+		})
 	}
-	if len(requests) != 2 || !requests[0].IsPublic || requests[1].IsPublic || requests[0].SpaceID == nil || *requests[0].SpaceID != 3 || requests[1].SpaceID == nil || *requests[1].SpaceID != 3 {
-		t.Fatalf("wrong creation payload: %+v", requests)
-	}
+}
+
+func TestCreateGroupValidatesParentBeforeMutation(t *testing.T) {
+	client := newThreadBridge(t)
 	if _, err := client.CreateGroup(t.Context(), &bridgev2.GroupCreateParams{Type: "thread", Name: &event.RoomNameEventContent{Name: "Child"}, Parent: &networkid.PortalKey{ID: "7"}}); err == nil {
 		t.Fatal("native child creation flattened into ordinary chat")
 	}
 	if _, err := client.CreateGroup(t.Context(), &bridgev2.GroupCreateParams{Type: "public_channel", Name: &event.RoomNameEventContent{Name: "No workspace"}}); err == nil {
 		t.Fatal("public workspace channel accepted without workspace")
 	}
-	if len(requests) != 2 {
-		t.Fatal("invalid shape reached source mutation")
+	if calls := client.inline.takeCalls(); len(calls) != 0 {
+		t.Fatalf("invalid shape reached Inline: %v", calls)
 	}
 }
 

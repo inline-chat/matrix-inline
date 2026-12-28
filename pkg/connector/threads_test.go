@@ -1,15 +1,20 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,11 +78,12 @@ func (*threadIntent) DeleteRoom(context.Context, id.RoomID, bool) error         
 func (*threadIntent) MarkUnread(context.Context, id.RoomID, bool) error                { return nil }
 
 type sentEvent struct {
-	id      id.EventID
-	room    id.RoomID
-	kind    event.Type
-	message *event.MessageEventContent
-	redacts id.EventID
+	id       id.EventID
+	room     id.RoomID
+	kind     event.Type
+	message  *event.MessageEventContent
+	reaction *event.ReactionEventContent
+	redacts  id.EventID
 }
 
 type threadIntent struct {
@@ -92,6 +98,9 @@ type threadIntent struct {
 	createErr       error
 	onCreate        func()
 	failRoom        id.RoomID
+	failEdit        id.EventID
+	afterEdit       func()
+	onRedact        func()
 	invitedRoom     id.RoomID
 	invitedUser     id.UserID
 	commandSender   id.UserID
@@ -106,8 +115,14 @@ func (i *threadIntent) GetEvent(_ context.Context, room id.RoomID, eventID id.Ev
 }
 
 func (i *threadIntent) SendMessage(_ context.Context, room id.RoomID, kind event.Type, content *event.Content, _ *bridgev2.MatrixSendExtra) (*mautrix.RespSendEvent, error) {
+	if kind == event.EventRedaction && i.onRedact != nil {
+		i.onRedact()
+	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if i.failEdit != "" && kind == event.EventMessage && content.AsMessage().RelatesTo.GetReplaceID() == i.failEdit {
+		return nil, errors.New("edit failed")
+	}
 	if room == i.failRoom && room != "" {
 		return nil, errors.New("delivery failed")
 	}
@@ -116,10 +131,15 @@ func (i *threadIntent) SendMessage(_ context.Context, room id.RoomID, kind event
 	switch parsed := content.Parsed.(type) {
 	case *event.MessageEventContent:
 		sent.message = parsed
+	case *event.ReactionEventContent:
+		sent.reaction = parsed
 	case *event.RedactionEventContent:
 		sent.redacts = parsed.Redacts
 	}
 	i.sent = append(i.sent, sent)
+	if i.afterEdit != nil && sent.message != nil && sent.message.NewContent != nil {
+		i.afterEdit()
+	}
 	return &mautrix.RespSendEvent{EventID: sent.id}, nil
 }
 
@@ -133,6 +153,7 @@ func (i *threadIntent) take() []sentEvent {
 
 // fakeInline is an adapter with a few chats in it.
 type fakeInline struct {
+	ack         atomic.Uint64
 	pinRequests []sidecar.PinMessageRequest
 	pins        map[int64][]int64
 	pinError    string
@@ -140,6 +161,8 @@ type fakeInline struct {
 	mu          sync.Mutex
 	dialogs     map[int64]sidecar.DialogRecord
 	messages    map[int64][]sidecar.MessageRecord
+	cached      map[int64][]sidecar.MessageRecord
+	chatStates  map[int64]sidecar.ChatStateSnapshot
 	anchors     map[int64]sidecar.ReplyThreadAnchor
 	deleted     map[int64]bool
 
@@ -159,7 +182,9 @@ type fakeInline struct {
 	calls        []string
 	sends        []sidecar.SendTextRequest
 	edits        []sidecar.EditMessageRequest
+	reacts       []sidecar.ReactRequest
 	reads        []sidecar.ReadRequest
+	createChats  []sidecar.CreateThreadRequest
 	creates      int
 	failChat     int64
 
@@ -176,6 +201,16 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	switch r.URL.Path {
+	case "/rpc/chat/create-thread":
+		var request sidecar.CreateThreadRequest
+		decode(&request)
+		f.createChats = append(f.createChats, request)
+		writeConnectorSidecarResult(f.t, w, "created_chat", sidecar.CreatedChat{ChatID: 8, Title: request.Title})
+	case "/rpc/events/ack":
+		var req sidecar.EventAckRequest
+		decode(&req)
+		f.ack.Store(req.Sequence)
+		json.NewEncoder(w).Encode(sidecar.EventAckResponse{Generation: "test", AcknowledgedSequence: req.Sequence})
 	case "/rpc/chat/participants":
 		var request sidecar.ChatParticipantsRequest
 		decode(&request)
@@ -242,6 +277,14 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeConnectorSidecarResult(f.t, w, "empty", nil)
+	case "/rpc/state/account":
+		var account sidecar.AccountStateSnapshot
+		for chatID, deleted := range f.deleted {
+			if deleted {
+				account.DeletedChatIDs = append(account.DeletedChatIDs, chatID)
+			}
+		}
+		writeConnectorSidecarResult(f.t, w, "account_state", account)
 	case "/rpc/state/chat":
 		var request sidecar.ChatStateRequest
 		decode(&request)
@@ -250,15 +293,39 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeConnectorSidecarError(f.t, w, "Unavailable", "chat state unavailable")
 			return
 		}
-		state := sidecar.ChatStateSnapshot{ChatID: request.ChatID, Deleted: f.deleted[request.ChatID]}
+		state := f.chatStates[request.ChatID]
+		state.ChatID, state.Deleted = request.ChatID, f.deleted[request.ChatID]
 		if dialog, ok := f.dialogs[request.ChatID]; ok {
 			state.Dialog = &dialog
 		}
 		writeConnectorSidecarResult(f.t, w, "chat_state", state)
 	case "/rpc/state/dialogs", "/rpc/dialogs":
+		var req sidecar.DialogsRequest
+		decode(&req)
+		var after int64
+		if req.Cursor != "" {
+			var err error
+			after, err = strconv.ParseInt(req.Cursor, 10, 64)
+			if err != nil {
+				f.t.Error(err)
+				return
+			}
+		}
+		limit := len(f.dialogs)
+		if req.Limit != nil {
+			limit = int(*req.Limit)
+		}
 		page := sidecar.DialogsPage{}
-		for _, dialog := range f.dialogs {
-			page.Dialogs = append(page.Dialogs, dialog)
+		for _, id := range slices.Sorted(maps.Keys(f.dialogs)) {
+			if id <= after {
+				continue
+			}
+			if len(page.Dialogs) == limit {
+				page.NextCursor = strconv.FormatInt(after, 10)
+				break
+			}
+			page.Dialogs = append(page.Dialogs, f.dialogs[id])
+			after = id
 		}
 		writeConnectorSidecarResult(f.t, w, "dialogs", page)
 	case "/rpc/chats/summaries":
@@ -296,7 +363,7 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		writeConnectorSidecarResult(f.t, w, "history", f.history(request))
+		writeConnectorSidecarResult(f.t, w, "history", f.history(request, r.URL.Path == "/rpc/state/chat/history"))
 	case "/rpc/chat/reply-thread-anchor":
 		var request sidecar.ReplyThreadAnchorRequest
 		decode(&request)
@@ -319,6 +386,11 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			mutation.MessageID = &messageID
 		}
 		writeConnectorSidecarResult(f.t, w, "message", mutation)
+	case "/rpc/react":
+		var request sidecar.ReactRequest
+		decode(&request)
+		f.reacts = append(f.reacts, request)
+		writeConnectorSidecarResult(f.t, w, "empty", nil)
 	case "/rpc/edit":
 		var request sidecar.EditMessageRequest
 		decode(&request)
@@ -339,13 +411,17 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (f *fakeInline) history(request sidecar.HistoryRequest) sidecar.HistoryPage {
+func (f *fakeInline) history(request sidecar.HistoryRequest, cached bool) sidecar.HistoryPage {
 	limit := 50
 	if request.Limit != nil {
 		limit = int(*request.Limit)
 	}
 	var matches []sidecar.MessageRecord
-	for _, message := range f.messages[request.ChatID] {
+	messages := f.messages[request.ChatID]
+	if stored, ok := f.cached[request.ChatID]; cached && ok {
+		messages = stored
+	}
+	for _, message := range messages {
 		if (request.BeforeMessageID == nil || message.MessageID < *request.BeforeMessageID) && (request.AfterMessageID == nil || message.MessageID > *request.AfterMessageID) {
 			matches = append(matches, message)
 		}
@@ -355,6 +431,18 @@ func (f *fakeInline) history(request sidecar.HistoryRequest) sidecar.HistoryPage
 		page.Messages = matches[:limit]
 	} else if page.HasMore {
 		page.Messages = matches[len(matches)-limit:]
+	}
+	// Live reads upsert returned messages but leave missing rows in the store.
+	if stored, ok := f.cached[request.ChatID]; ok && !cached {
+		for _, msg := range page.Messages {
+			i, found := slices.BinarySearchFunc(stored, msg.MessageID, func(m sidecar.MessageRecord, id int64) int { return cmp.Compare(m.MessageID, id) })
+			if found {
+				stored[i] = msg
+			} else {
+				stored = slices.Insert(stored, i, msg)
+			}
+		}
+		f.cached[request.ChatID] = stored
 	}
 	return page
 }
@@ -428,8 +516,8 @@ func (b *threadBridge) createParentRoom(roomID id.RoomID) {
 	t, br := b.t, b.UserLogin.Bridge
 	db, must := br.DB, mustNoError(t)
 	key := b.portalKeyForChat(7)
-	must(db.Portal.Insert(t.Context(), &database.Portal{PortalKey: key, MXID: roomID, Metadata: &PortalMetadata{HistoryCheckpoint: 11, HistoryCoverageVersion: 1}}))
-	must(db.Message.Insert(t.Context(), &database.Message{ID: makeMessageID(7, 11), Room: key, SenderID: "7", SenderMXID: "@inline_7:example.org", MXID: "$root", Timestamp: time.Unix(100, 0), Metadata: &MessageMetadata{InlineFingerprint: inlineMessageFingerprint(textMessage(7, 11, 100))}}))
+	must(db.Portal.Insert(t.Context(), &database.Portal{PortalKey: key, MXID: roomID, Metadata: &PortalMetadata{HistoryCheckpoint: 11, HistoryCoverageVersion: 1, EditsCurrent: true}}))
+	must(db.Message.Insert(t.Context(), &database.Message{ID: makeMessageID(7, 11), Room: key, SenderID: "7", SenderMXID: b.matrix.out.GetMXID(), MXID: "$root", Timestamp: time.Unix(100, 0), Metadata: &MessageMetadata{InlineFingerprint: inlineMessageFingerprint(textMessage(7, 11, 100))}}))
 	room, err := br.GetExistingPortalByKey(t.Context(), key)
 	must(err)
 	b.room = room
@@ -693,6 +781,280 @@ func loadedThread(t *testing.T, count int64) (*threadBridge, []int64) {
 	b.wantReplies(ids...)
 	b.wantCheckpoint(count)
 	return b, ids
+}
+
+func TestRecoverUnfollowedThread(t *testing.T) {
+	for _, row := range []string{"absent", "known", "hidden parent"} {
+		t.Run(row, func(t *testing.T) {
+			b, _ := loadedThread(t, 3)
+			b.restart()
+			if row == "known" {
+				b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70, LastMessageID: int64Ptr(3), StructureKnown: true, ParentChatID: int64Ptr(7), ParentMessageID: int64Ptr(11)}
+			}
+			b.changeReplies()
+			b.reply(4, 504)
+
+			ctx, must := t.Context(), mustNoError(t)
+			if row == "hidden parent" {
+				parent := b.inline.dialogs[7]
+				parent.ChatListHidden = boolPtr(true)
+				b.inline.dialogs[7] = parent
+				must(b.reconcileSidecarState(ctx))
+				if got := b.matrix.out.take(); len(got) != 1 || got[0].redacts != "$sent2" {
+					t.Fatalf("sent %+v, want only a redaction of $sent2", got)
+				}
+				return
+			}
+			must(b.reconcileSidecarState(ctx))
+			b.wantRecoveredReplies(b.room.MXID)
+			must(b.reconcileSidecarState(ctx))
+			b.wantReplies()
+			must(b.syncDialogs(ctx, true))
+			must(b.syncDialogs(ctx, false))
+			b.wantReplies(4)
+		})
+	}
+}
+
+// Edit the first reply and delete the second only in live history.
+func (b *threadBridge) changeReplies() {
+	old := b.inline.messages[70]
+	b.inline.cached = map[int64][]sidecar.MessageRecord{70: old}
+	edited := old[0]
+	edited.Content.Text, edited.Metadata.Revision = "changed", int64Ptr(2)
+	b.inline.messages[70] = append([]sidecar.MessageRecord{edited}, old[2:]...)
+}
+
+func (b *threadBridge) wantRecoveredReplies(room id.RoomID) {
+	b.t.Helper()
+	sent := b.matrix.out.take()
+	if len(sent) != 2 || sent[0].room != room || sent[1].room != room || sent[0].message == nil ||
+		sent[0].message.NewContent == nil || sent[0].message.NewContent.Body != "changed" ||
+		sent[0].message.RelatesTo.GetReplaceID() != "$sent1" || sent[1].redacts != "$sent2" {
+		b.t.Fatalf("sent %+v, want edit of $sent1 and redaction of $sent2 in %s", sent, room)
+	}
+}
+
+// Only the first three and last two replies made it to Matrix.
+func sparseThread(t *testing.T) *threadBridge {
+	t.Helper()
+	b, _ := loadedThread(t, 3)
+	b.stored(b.reply(600, 1100))
+	b.stored(b.reply(601, 1101))
+	b.wantReplies(600, 601)
+	b.inline.messages[70] = nil
+	b.reply(2, 502)
+	for id := int64(4); id <= 600; id++ {
+		b.reply(id, 500+id)
+	}
+	return b
+}
+
+func TestRecoverUnfollowedThreadHistoryError(t *testing.T) {
+	for _, category := range []string{"none", "NotFound", "InvalidInput", "Internal", "Network"} {
+		t.Run(category, func(t *testing.T) {
+			b := sparseThread(t)
+			var paged bool
+			b.inline.historyError = func(req sidecar.HistoryRequest) string {
+				if req.ChatID == 70 && req.BeforeMessageID != nil && *req.BeforeMessageID == 4 {
+					paged = true
+					if category != "none" {
+						return category
+					}
+				}
+				return ""
+			}
+			err := b.reconcileSidecarState(t.Context())
+			var sourceErr *sidecar.Error
+			if category != "Network" { // One broken thread must not block the account.
+				mustNoError(t)(err)
+			} else if !errors.As(err, &sourceErr) || sourceErr.Category != category {
+				t.Fatalf("recovery returned %v, want %s", err, category)
+			}
+			if !paged {
+				t.Fatal("no second history request")
+			}
+			want := []id.EventID{"$sent5"}
+			if category == "none" {
+				want = []id.EventID{"$sent1", "$sent3", "$sent5"}
+			}
+			var got []id.EventID
+			for _, sent := range b.matrix.out.take() {
+				got = append(got, sent.redacts)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Fatalf("redacted %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestRecoverUnfollowedThreadLostAccess(t *testing.T) {
+	b, ids := loadedThread(t, 3)
+	b.inline.calls = nil
+	b.inline.deleted[70] = true
+	b.inline.chatStates = map[int64]sidecar.ChatStateSnapshot{70: {DeletedMessageIDs: ids}}
+	mustNoError(t)(b.reconcileSidecarState(t.Context()))
+	b.wantReplies()
+	if !slices.Contains(b.inline.calls, "/rpc/history") {
+		t.Fatal("did not exercise refused live history")
+	}
+}
+
+func TestRecoverUnfollowedThreadNotLoaded(t *testing.T) {
+	b := newThreadBridge(t)
+	ctx, must := t.Context(), mustNoError(t)
+	must(b.rememberReplyThread(ctx, b.inline.anchors[70]))
+	must(b.UserLogin.Bridge.DB.Message.DeleteAllParts(ctx, b.room.Receiver, makeMessageID(7, 11)))
+	b.inline.messages[7] = []sidecar.MessageRecord{b.original()}
+	b.inline.cached = map[int64][]sidecar.MessageRecord{7: nil}
+	must(b.reconcileSidecarState(ctx))
+	b.wantReplies()
+	b.restart()
+	b.inline.failChat = 70
+	must(b.reconcileSidecarState(ctx))
+	if b.inline.failChat == 0 {
+		t.Fatal("looked up a thread with no replies in Matrix")
+	}
+	b.wantReplies()
+}
+
+func (b *threadBridge) followThread() {
+	b.inline.dialogs[70] = sidecar.DialogRecord{
+		ChatID: 70, StructureKnown: true, ParentChatID: int64Ptr(7), ParentMessageID: int64Ptr(11),
+		Archived: boolPtr(false), Pinned: boolPtr(false),
+	}
+}
+
+func TestRecoverUnfollowedThreadStaysDeleted(t *testing.T) {
+	t.Run("live", func(t *testing.T) {
+		b, _ := loadedThread(t, 3)
+		ctx, must := t.Context(), mustNoError(t)
+		b.stored(b.reply(4, 504))
+		b.wantReplies(4)
+		b.wantCheckpoint(3)
+
+		// The deletion was missed. Only live history has dropped reply 4.
+		b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70}
+		b.inline.cached = map[int64][]sidecar.MessageRecord{70: b.inline.messages[70]}
+		b.inline.messages[70] = b.inline.messages[70][:3]
+		must(b.reconcileSidecarState(ctx))
+		if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].redacts != "$sent4" {
+			t.Fatalf("sent %+v, want redaction of $sent4", sent)
+		}
+		must(b.reconcileSidecarState(ctx))
+		b.wantReplies()
+		b.followThread()
+		must(b.reconcileSidecarState(ctx))
+		b.wantReplies()
+	})
+
+	t.Run("missed", func(t *testing.T) {
+		b, _ := loadedThread(t, 3)
+		ctx, must := t.Context(), mustNoError(t)
+		// Reply 4 never arrived. Reply 5 did, but its deletion was missed.
+		b.reply(4, 504)
+		b.stored(b.reply(5, 505))
+		b.wantReplies(5)
+
+		b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70}
+		b.inline.cached = map[int64][]sidecar.MessageRecord{70: slices.Delete(slices.Clone(b.inline.messages[70]), 3, 4)}
+		b.inline.messages[70] = b.inline.messages[70][:4]
+		must(b.reconcileSidecarState(ctx))
+		if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].redacts != "$sent4" {
+			t.Fatalf("sent %+v, want redaction of $sent4", sent)
+		}
+		b.inline.chatStates = map[int64]sidecar.ChatStateSnapshot{70: {
+			ReactionSnapshotMessageIDs: []int64{4},
+			Reactions:                  []sidecar.ReactionRecord{{ChatID: 70, MessageID: 4, UserID: 7, Reaction: "👍"}},
+		}}
+		b.followThread()
+		must(b.reconcileSidecarState(ctx))
+		sent := b.matrix.out.take()
+		if len(sent) != 2 || sent[0].room != b.room.MXID || sent[0].message == nil || sent[0].message.Body != "70/4" ||
+			sent[0].message.RelatesTo.GetThreadParent() != "$root" ||
+			sent[1].kind != event.EventReaction || sent[1].reaction == nil ||
+			sent[1].reaction.RelatesTo.EventID != sent[0].id || strings.TrimSuffix(sent[1].reaction.RelatesTo.Key, "\ufe0f") != "👍" {
+			t.Fatalf("sent %+v, want reply 4 and its reaction", sent)
+		}
+	})
+
+	t.Run("upgrade", func(t *testing.T) {
+		b, _ := loadedThread(t, 3)
+		b.changeReplies()
+		ctx, must := t.Context(), mustNoError(t)
+		must(b.reconcileSidecarState(ctx))
+		b.wantRecoveredReplies(b.room.MXID)
+		b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70}
+		done, err := b.reconcileBridgeStateSlice(ctx, 0, bridgeRecoveryRPCBudget)
+		must(err)
+		if !done {
+			t.Fatal("incomplete upgrade recovery")
+		}
+		b.wantReplies()
+	})
+}
+
+func TestRecoverFollowedThreadMissedReplies(t *testing.T) {
+	b, _ := loadedThread(t, 3)
+	var missed []int64
+	for id := int64(4); id <= 40; id++ {
+		b.reply(id, 500+id)
+		if id != 10 {
+			missed = append(missed, id)
+		}
+	}
+	b.inline.cached = map[int64][]sidecar.MessageRecord{70: b.inline.messages[70]}
+	b.inline.messages[70] = slices.DeleteFunc(slices.Clone(b.inline.messages[70]), func(m sidecar.MessageRecord) bool { return m.MessageID == 10 })
+	b.followThread()
+	b.inline.takeCalls()
+	mustNoError(t)(b.reconcileSidecarState(t.Context()))
+	b.wantReplies(missed...)
+	calls := slices.DeleteFunc(b.inline.takeCalls(), func(call string) bool { return call != "/rpc/history" })
+	if len(calls) != 1 {
+		t.Fatalf("made %d history requests, want 1", len(calls))
+	}
+}
+
+func TestRecoverUnfollowedThreadOwnRoom(t *testing.T) {
+	for _, row := range []string{"listed", "legacy"} {
+		t.Run(row, func(t *testing.T) {
+			b := newThreadBridge(t)
+			const room = "!thread:example.org"
+			ctx, must := t.Context(), mustNoError(t)
+			meta := &PortalMetadata{}
+			if row != "legacy" {
+				meta.InlineParentChatID, meta.InlineParentMessageID = int64Ptr(7), int64Ptr(11)
+			}
+			must(b.UserLogin.Bridge.DB.Portal.Insert(ctx, &database.Portal{PortalKey: b.portalKeyForChat(70), MXID: room, Metadata: meta}))
+			b.stored(b.reply(1, 501))
+			b.stored(b.reply(2, 502))
+			b.matrix.out.take()
+			b.restart()
+			b.changeReplies()
+			if row == "listed" {
+				b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70, Title: optionalString("Replies")}
+			} else {
+				// Only the adapter's cache saw reply 3 before it was deleted.
+				b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70}
+				b.inline.cached[70] = append(b.inline.cached[70], textMessage(70, 3, 503))
+			}
+			must(b.reconcileSidecarState(ctx))
+			b.wantRecoveredReplies(room)
+			if row == "listed" {
+				portal, err := b.UserLogin.Bridge.GetExistingPortalByKey(ctx, b.portalKeyForChat(70))
+				must(err)
+				if portal.Name != "Replies" {
+					t.Fatalf("room name %q, want Replies", portal.Name)
+				}
+			}
+			b.restart()
+			b.followThread()
+			must(b.reconcileSidecarState(ctx))
+			b.wantReplies()
+		})
+	}
 }
 
 func TestRecreatedParentRoomRestoresThreadOnOriginalSync(t *testing.T) {
@@ -1182,6 +1544,13 @@ func TestMatrixReplyAfterTheThreadIsDeletedStartsANewOne(t *testing.T) {
 	}
 }
 
+func (b *threadBridge) wantEdit(sent []sentEvent, target id.EventID, body string) {
+	b.t.Helper()
+	if len(sent) != 1 || sent[0].room != b.room.MXID || sent[0].message == nil || sent[0].message.NewContent == nil || sent[0].message.NewContent.Body != body || sent[0].message.RelatesTo.GetReplaceID() != target {
+		b.t.Fatalf("sent %+v, want an edit of %s to %q", sent, target, body)
+	}
+}
+
 func TestEditsAndReactionsInAThread(t *testing.T) {
 	b := newThreadBridge(t)
 	b.reply(71, 2000)
@@ -1191,12 +1560,9 @@ func TestEditsAndReactionsInAThread(t *testing.T) {
 	text, revision := "changed", int64(2)
 	edited.Content.Text, edited.Metadata.Revision = text, &revision
 	b.stored(edited)
-	sent := b.matrix.out.take()
-	if len(sent) != 1 || sent[0].message == nil || sent[0].message.NewContent == nil || sent[0].message.NewContent.Body != "changed" || sent[0].message.RelatesTo.GetReplaceID() != "$sent1" {
-		t.Fatalf("sent %+v, want an edit of $sent1", sent)
-	}
+	b.wantEdit(b.matrix.out.take(), "$sent1", text)
 	b.handle(sidecar.ClientEvent{Type: "ReactionChanged", ReactionChanged: &sidecar.ReactionChangedEvent{ChatID: 70, MessageID: 71, UserID: 7, Reaction: "👍"}})
-	sent = b.matrix.out.take()
+	sent := b.matrix.out.take()
 	if len(sent) != 1 || sent[0].kind != event.EventReaction || sent[0].room != "!room:example.org" {
 		t.Fatalf("sent %+v, want a reaction in the parent room", sent)
 	}
@@ -1386,7 +1752,31 @@ func TestThreadMessageLinks(t *testing.T) {
 	if text != prefix+"$a" || len(entities) != 1 || entities[0].Kind != "TYPE_CODE" {
 		t.Fatalf("code = %q with %+v", text, entities)
 	}
-	for _, link := range []string{prefix + "$missing", prefix + "$other", "https://matrix.to/#/!other:example.org/$a"} {
+	const roomLink = "https://matrix.to/#/!room:example.org"
+	if got := resolve(roomLink); got != "inline://chat/7" {
+		t.Errorf("%s resolved to %q, want inline://chat/7", roomLink, got)
+	}
+	msg := textMessage(7, 11, 100)
+	msg.Content.Text = "See Design by Friday"
+	msg.Metadata.Entities = []sidecar.MessageEntityRecord{{Kind: "TYPE_THREAD", Offset: 4, Length: 6, ChatID: fidelityInt(9)}}
+	converted, err := convertInlineMessage(ctx, b.room, nil, msg)
+	must(err)
+	text, entities, err = matrixTextToInline(converted.Parts[0].Content, false, nil, resolve)
+	must(err)
+	if text != msg.Content.Text || len(entities) != 1 || entities[0].Kind != "TYPE_TEXT_URL" {
+		t.Fatalf("chat link = %q with %+v", text, entities)
+	}
+	if got := optionalStringValue(entities[0].Value); got != "inline://chat/9" {
+		t.Errorf("Design links to %q, want inline://chat/9", got)
+	}
+
+	space := networkid.PortalKey{ID: b.workspacePortalID(3), Receiver: b.UserLogin.ID}
+	must(db.Portal.Insert(ctx, &database.Portal{PortalKey: space, MXID: "!space:example.org", Metadata: &PortalMetadata{}}))
+	for _, link := range []string{
+		prefix + "$missing", prefix + "$other", "https://matrix.to/#/!other:example.org/$a",
+		roomLink + "?via=example.org", "https://matrix.to/#/!space:example.org",
+		"https://examplematrix.to/#/!other:example.org",
+	} {
 		if got := resolve(link); got != "" {
 			t.Errorf("%s resolved to %s", link, got)
 		}
@@ -1401,6 +1791,9 @@ func TestThreadMessageLinks(t *testing.T) {
 	edit.ThreadRoot.Metadata = &MessageMetadata{MatrixContent: &event.MessageEventContent{MsgType: event.MsgText, Body: "old"}}
 	must(b.HandleMatrixEdit(ctx, &bridgev2.MatrixEdit{MatrixEventBase: edit.MatrixEventBase, EditTarget: edit.ThreadRoot}))
 	if len(b.inline.edits) != 1 || b.inline.edits[0].Text != second {
+		t.Fatalf("edits = %+v", b.inline.edits)
+	}
+	if links := b.inline.edits[0].Entities; len(links) != 1 || optionalStringValue(links[0].Value) != second {
 		t.Fatalf("edits = %+v", b.inline.edits)
 	}
 
@@ -1454,6 +1847,9 @@ func TestThreadMessageLinks(t *testing.T) {
 	must(db.Portal.Insert(ctx, &database.Portal{PortalKey: key, MXID: "!second:example.org", Metadata: &PortalMetadata{}}))
 	room, err := b.room.Bridge.GetExistingPortalByKey(ctx, key)
 	must(err)
+	if got := resolve("https://matrix.to/#/!second:example.org"); got != "" {
+		t.Errorf("resolved another login's room to %s", got)
+	}
 	const link = "https://matrix.to/#/!second:example.org/$a"
 	if got := client.matrixMessageLinkResolver(ctx, room)(link); got != "" {
 		t.Errorf("second login resolved %s to %s", link, got)
@@ -1859,5 +2255,35 @@ func TestFirstThreadSendWithIDOnlyConfirmation(t *testing.T) {
 	row, err := b.UserLogin.Bridge.DB.Message.GetFirstPartByID(t.Context(), "42", makeMessageID(70, 71))
 	if err != nil || row == nil || row.MXID != "$pending" || row.ThreadRoot != makeMessageID(7, 11) {
 		t.Fatalf("reply lost its link to the original event, %v", err)
+	}
+}
+
+func TestRefusedThreadDoesNotStarveOtherThreads(t *testing.T) {
+	b := newRefusalBridge(t, event.MembershipJoin)
+	ctx, must, db := t.Context(), mustNoError(t), b.UserLogin.Bridge.DB
+	dialog := sidecar.DialogRecord{ChatID: 8, StructureKnown: true}
+	b.inline.dialogs[8], b.dialogs[8] = dialog, dialog
+	key := b.portalKeyForChat(8)
+	must(db.Portal.Insert(ctx, &database.Portal{PortalKey: key, MXID: "!other:example.org", Metadata: &PortalMetadata{}}))
+	must(db.Message.Insert(ctx, &database.Message{ID: makeMessageID(8, 11), Room: key, SenderID: "7", MXID: "$other", Timestamp: time.Unix(100, 0)}))
+	b.inline.anchors[80] = sidecar.ReplyThreadAnchor{ChatID: 80, ParentChatID: 8, ParentMessageID: 11}
+	b.inline.messages[80] = []sidecar.MessageRecord{textMessage(80, 1, 500)}
+	b.markThread(80, makeMessageID(8, 11))
+	// The first page holds one reply, so this many take every page of a pass.
+	b.replies((threadCatchupPages-2)*threadHistoryPage + 2)
+
+	for range 3 {
+		// A new refused reply rewinds the thread and queues it again.
+		must(b.resetThreadCheckpoint(ctx, 70))
+		b.markThread(70, makeMessageID(7, 11))
+		must(b.drainReplyThreads(ctx))
+	}
+	select {
+	case body := <-b.sent:
+		if body != "80/1" {
+			t.Fatalf("sent %q, want 80/1", body)
+		}
+	default:
+		t.Fatal("the other room's thread never caught up")
 	}
 }

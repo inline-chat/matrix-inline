@@ -12,10 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 )
@@ -578,6 +581,48 @@ func TestDialogSyncUsesOneLiveSnapshotThenCachedPages(t *testing.T) {
 	}
 }
 
+func TestDialogSyncDeliversMissedMessageWith4445Chats(t *testing.T) {
+	b := newThreadBridge(t)
+	// Keep all 45 thread lookups on the last page so the next scan starts at chat 7.
+	dialog := b.inline.dialogs[7]
+	dialog.LastMessageID = int64Ptr(12)
+	b.inline.messages[7] = []sidecar.MessageRecord{textMessage(7, 12, 200)}
+	b.inline.dialogs[7] = dialog
+	for chatID := int64(8); chatID <= 4451; chatID++ {
+		d := sidecar.DialogRecord{ChatID: chatID}
+		if chatID <= 4451-dialogSyncRPCBudget {
+			d.StructureKnown = true
+			d.PeerUserID = &chatID
+		}
+		b.rememberDialog(d)
+		b.inline.dialogs[chatID] = d
+	}
+
+	must := mustNoError(t)
+	syncAndCountLookups := func() int {
+		must(b.syncDialogs(t.Context(), true))
+		lookups := 0
+		for _, call := range b.inline.takeCalls() {
+			if call == "/rpc/chat/reply-thread-anchor" {
+				lookups++
+			}
+		}
+		return lookups
+	}
+	if got := syncAndCountLookups(); got != dialogSyncRPCBudget-1 {
+		t.Errorf("first sync made %d thread lookups, want %d after one live refresh", got, dialogSyncRPCBudget-1)
+	}
+	if sent := b.matrix.out.take(); len(sent) != 0 {
+		t.Errorf("got %v with no requests left for history", sent)
+	}
+	if got := syncAndCountLookups(); got != 1 {
+		t.Errorf("second sync made %d thread lookups, want 1", got)
+	}
+	if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].message == nil || sent[0].message.Body != "7/12" {
+		t.Errorf("got %v, want missed message 7/12", sent)
+	}
+}
+
 func TestReplayReconciliationUsesOneLiveSnapshotThenCachedPages(t *testing.T) {
 	liveCalls := 0
 	cachedCalls := 0
@@ -621,9 +666,103 @@ func TestRateLimitRetryDelayUsesTypedHint(t *testing.T) {
 	}
 }
 
+type membershipIntent struct {
+	bridgev2.MatrixAPI
+	rooms []id.RoomID
+	err   error
+}
+
+func (i *membershipIntent) EnsureJoined(_ context.Context, room id.RoomID, _ ...bridgev2.EnsureJoinedParams) error {
+	i.rooms = append(i.rooms, room)
+	return i.err
+}
+
+func TestMatrixGroupMemberRemoval(t *testing.T) {
+	const stillIn = "Ava is still in this chat because they belong to a group that's in it. Remove them from the group in Inline."
+	for _, tc := range []struct {
+		name      string
+		refusal   string // error category of the removal
+		home      bool
+		remaining []int64 // people in the chat afterwards
+		listFails bool
+		joinErr   error
+		want      string
+		rejoins   int
+	}{
+		{name: "own access", remaining: []int64{1}},
+		{name: "own access and a group", remaining: []int64{1, 42}, want: stillIn, rejoins: 1},
+		{name: "group only", refusal: "NotFound", remaining: []int64{1, 42}, want: stillIn, rejoins: 1},
+		{name: "rejoin fails", refusal: "NotFound", remaining: []int64{1, 42}, joinErr: errors.New("join refused"), want: stillIn, rejoins: 1},
+		{name: "home chat of someone else", refusal: "NotFound", home: true, remaining: []int64{1, 42}, want: "Inline couldn't make this change. The chat or person may be unavailable, or you may not have permission.", rejoins: 1},
+		{name: "not allowed", refusal: "PermissionDenied", remaining: []int64{1, 42}, want: "You don't have permission to do that in this Inline chat.", rejoins: 1},
+		{name: "check fails", listFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var removals int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/rpc/chat/participants/remove":
+					var request sidecar.RemoveChatParticipantRequest
+					if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.ChatID != 7 || request.UserID != 42 {
+						t.Errorf("remove request = %+v, %v, want chat 7 user 42", request, err)
+					}
+					removals++
+					if tc.refusal != "" {
+						writeConnectorSidecarError(t, w, tc.refusal, "refused")
+						return
+					}
+					writeConnectorSidecarResult(t, w, "empty", struct{}{})
+				case "/rpc/chat/participants":
+					if tc.listFails {
+						writeConnectorSidecarError(t, w, "Network", "unavailable")
+						return
+					}
+					var page sidecar.ChatParticipantsPage
+					for _, userID := range tc.remaining {
+						page.Participants = append(page.Participants, sidecar.ChatParticipantRecord{UserID: userID})
+					}
+					writeConnectorSidecarResult(t, w, "chat_participants", page)
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+
+			b := newThreadBridge(t)
+			b.Sidecar = sidecar.NewClient(server.URL)
+			dialog := sidecar.DialogRecord{ChatID: 7, Kind: "chat", StructureKnown: true}
+			if !tc.home {
+				dialog.SpaceID = int64Ptr(3)
+			}
+			b.rememberDialog(dialog)
+			intent := &membershipIntent{err: tc.joinErr}
+			_, err := b.HandleMatrixMembership(t.Context(), &bridgev2.MatrixMembershipChange{
+				MatrixRoomMeta: bridgev2.MatrixRoomMeta[*event.MemberEventContent]{
+					MatrixEventBase: bridgev2.MatrixEventBase[*event.MemberEventContent]{Portal: b.room},
+				},
+				Target: &bridgev2.Ghost{Ghost: &database.Ghost{ID: makeUserID("42"), Name: "Ava"}, Intent: intent},
+				Type:   bridgev2.Kick,
+			})
+			if removals != 1 {
+				t.Errorf("removals = %d, want 1", removals)
+			}
+			if tc.want == "" {
+				if err != nil {
+					t.Errorf("removal: %v", err)
+				}
+			} else if status := (bridgev2.MessageStatus{}); !errors.As(err, &status) || status.Status != event.MessageStatusFail || !status.IsCertain || !status.SendNotice || status.Message != tc.want {
+				t.Errorf("error = %v, notice = %q, want %q", err, status.Message, tc.want)
+			}
+			if len(intent.rooms) != tc.rejoins || (tc.rejoins > 0 && intent.rooms[0] != b.room.MXID) {
+				t.Errorf("rejoined %v, want %d in %s", intent.rooms, tc.rejoins, b.room.MXID)
+			}
+		})
+	}
+}
+
 func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 	dialog := sidecar.DialogRecord{ChatID: 7, Emoji: stringPtr("🚀")}
-	inline := &fakeInline{t: t, dialogs: map[int64]sidecar.DialogRecord{7: dialog}}
+	inline := &fakeInline{t: t, dialogs: make(map[int64]sidecar.DialogRecord)}
 	var failLookup bool
 	var updated sidecar.UpdateChatInfoRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -663,14 +802,6 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 			if request.ChatID != 7 || request.UserID != 42 {
 				t.Fatalf("add participant request = %#v, want chat 7 user 42", request)
 			}
-		case "/rpc/chat/participants/remove":
-			var request sidecar.RemoveChatParticipantRequest
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				t.Fatalf("decode remove participant request: %v", err)
-			}
-			if request.ChatID != 7 || request.UserID != 42 {
-				t.Fatalf("remove participant request = %#v, want chat 7 user 42", request)
-			}
 		case "/rpc/chat/delete":
 			var request sidecar.DeleteChatRequest
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -704,65 +835,134 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("HandleMute() error = %v", err)
 	}
+	type setup struct {
+		failLookup                              bool
+		firstRename, chatTemplate, adapterEmoji string
+	}
+	const emptyName = "Inline thread names cannot be empty"
 	for _, test := range []struct {
-		name, cachedEmoji, input, wantName, wantTitle, wantErr string
-		failLookup                                             bool
+		name, cachedEmoji, oldTitle, input, wantTitle, wantEmoji, wantErr string
+		setup
 	}{
-		{"uncached", "", "🚀 Renamed", "🚀 Renamed", "Renamed", "", false},
-		{"lookup failure", "", "🚀 Renamed", "", "", "fetch Inline chat 7 state", true},
-		{"whitespace with lookup failure", "", " \t ", "", "", "cannot be empty", true},
-		{"cached", "🚀", " 🚀 Renamed ", "🚀 Renamed", "Renamed", "", false},
-		{"no prefix", "🚀", " Renamed ", "Renamed", "Renamed", "", false},
-		{"no space", "🚀", "🚀Renamed", "🚀Renamed", "Renamed", "", false},
-		{"caret after emoji", "🚀", "🚀^Renamed", "🚀^Renamed", "^Renamed", "", false},
-		{"skin tone", "👍", "👍🏽 Renamed", "👍🏽 Renamed", "👍🏽 Renamed", "", false},
-		{"joined emoji", "👨", "👨‍💻 Renamed", "👨‍💻 Renamed", "👨‍💻 Renamed", "", false},
-		{"emoji only", "🚀", "🚀", "", "", "cannot be empty", false},
+		{"uncached", "", "Launch", "🚀 Renamed", "Renamed", "", "", setup{}},
+		{"lookup failure", "", "Launch", "🚀 Renamed", "", "", "fetch Inline chat 7 state", setup{failLookup: true}},
+		{"whitespace with lookup failure", "", "Launch", " \t ", "", "", emptyName, setup{failLookup: true}},
+		{"cached", "🚀", "Launch", " 🚀 Renamed ", "Renamed", "", "", setup{}},
+		{"no prefix", "🚀", "Launch", " Renamed ", "Renamed", "", "", setup{}},
+		{"no space", "🚀", "Launch", "🚀Renamed", "Renamed", "", "", setup{}},
+		{"caret after emoji", "🚀", "Launch", "🚀^Renamed", "^Renamed", "", "", setup{}},
+		{"emoji only", "🚀", "Launch", "🚀", "", "", emptyName, setup{}},
+		{"unchanged prefix", "🚀", "🔥 Hotfix", "🔥 Hotfix done", "🔥 Hotfix done", "", "", setup{chatTemplate: "{{.Title}}"}},
+		{"stored pair", "🌲🚀", "Launch", "🌲🚀 Roadmap", "Roadmap", "", "", setup{}},
+		{"change emoji", "🚀", "Launch", "🌲 Launch", "Launch", "🌲", "", setup{}},
+		{"rename before refresh", "🚀", "Launch", "🌲 Roadmap", "Roadmap", "", "", setup{firstRename: "🌲 Launch"}},
+		{"title only template", "🚀", "Launch", "✅ Launch", "✅ Launch", "", "", setup{chatTemplate: "{{.Title}}"}},
+		{"hidden icon", "🚀", "🔥 Hotfix", "✅ Hotfix", "✅ Hotfix", "", "", setup{chatTemplate: "{{.Title}}"}},
+		{"template prefix", "", "general", "#news", "news", "", "", setup{chatTemplate: "#{{.Title}}"}},
+		{"template suffix", "🚀", "general", "🚀 news (Inline)", "news", "", "", setup{chatTemplate: "{{.Name}} (Inline)"}},
+		{"template suffix and new emoji", "🚀", "general", "🌲 news (Inline)", "news", "🌲", "", setup{chatTemplate: "{{.Name}} (Inline)"}},
+		{"template emoji last", "🚀", "general", "news 🚀", "news", "", "", setup{chatTemplate: "{{.Title}} {{.Emoji}}"}},
+		{"template new emoji last", "🚀", "general", "news 🌲", "news", "🌲", "", setup{chatTemplate: "{{.Title}} {{.Emoji}}"}},
+		{"template separator", "🚀", "general", "🌲 | news", "news", "🌲", "", setup{chatTemplate: "{{.Emoji}} | {{.Title}}"}},
+		{"template with a dotted title", "", "general", "Inline: v1.2 (beta)", "v1.2 (beta)", "", "", setup{chatTemplate: "Inline: {{.Title}}"}},
+		{"stored heart without VS16", "❤", "Launch", "🌲 Launch", "Launch", "🌲", "", setup{}},
+		{"newer adapter icon", "🚀", "Launch", "🚀 Roadmap", "Roadmap", "", "", setup{adapterEmoji: "⭐"}},
+		{"change back", "🌲", "Launch", "🚀 Launch", "Launch", "🚀", "", setup{}},
+		{"skin tone", "👍", "Launch", "👍🏽 Renamed", "Renamed", "👍🏽", "", setup{}},
+		{"joined emoji", "👨", "Launch", "👨‍💻 Renamed", "Renamed", "👨‍💻", "", setup{}},
+		{"heart without VS16", "🚀", "Launch", "❤‍🔥 Launch", "Launch", "❤‍🔥", "", setup{}},
+		{"rainbow without VS16", "🚀", "Launch", "🏳‍🌈 Launch", "Launch", "🏳‍🌈", "", setup{}},
+		{"flag", "🚀", "Launch", "🇨🇦 Launch", "Launch", "🇨🇦", "", setup{}},
+		{"keycap", "🚀", "Launch", "1️⃣ Launch", "Launch", "1️⃣", "", setup{}},
+		{"unqualified keycap", "🚀", "Launch", "1⃣ Launch", "Launch", "1⃣", "", setup{}},
+		{"copyright emoji", "🚀", "Launch", "©️ Launch", "Launch", "©️", "", setup{}},
+		{"text symbol", "🚀", "Launch", "ℹ Help", "ℹ Help", "", "", setup{}},
+		{"number", "🚀", "Launch", "1 Launch", "1 Launch", "", "", setup{}},
+		{"joiner", "🚀", "Launch", "\u200dLaunch", "\u200dLaunch", "", "", setup{}},
+		{"two emoji", "🚀", "Launch", "🌲🚀 Launch", "🚀 Launch", "🌲", "", setup{}},
+		{"emoji title", "🚀", "🎉", "🔥", "🔥", "", "", setup{chatTemplate: "{{.Title}}"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			failLookup = test.failLookup
-			client := &InlineClient{Sidecar: ic.Sidecar}
+			wantName := strings.TrimSpace(test.input)
+			names, err := parseNameTemplates(Config{ChatNameTemplate: test.chatTemplate})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &InlineClient{Sidecar: ic.Sidecar, names: names}
 			synced := dialog
+			synced.Title = stringPtr(test.oldTitle)
 			if test.cachedEmoji != "" {
 				synced.Emoji = stringPtr(test.cachedEmoji)
 				client.rememberDialog(synced)
 			}
-			updated = sidecar.UpdateChatInfoRequest{}
 			room := testPortal("7")
-			changed, err := client.HandleMatrixRoomName(context.Background(), &bridgev2.MatrixRoomName{
-				MatrixEventBase: bridgev2.MatrixEventBase[*event.RoomNameEventContent]{
-					Portal:  room,
-					Content: &event.RoomNameEventContent{Name: test.input},
-				},
-			})
+			room.Name = names.chatName(synced)
+			if test.adapterEmoji != "" {
+				synced.Emoji = stringPtr(test.adapterEmoji)
+			}
+			inline.dialogs[7] = synced
+			rename := func(name string) (bool, error) {
+				updated = sidecar.UpdateChatInfoRequest{}
+				return client.HandleMatrixRoomName(context.Background(), &bridgev2.MatrixRoomName{
+					MatrixEventBase: bridgev2.MatrixEventBase[*event.RoomNameEventContent]{
+						Portal:  room,
+						Content: &event.RoomNameEventContent{Name: name},
+					},
+				})
+			}
+			if test.firstRename != "" {
+				if changed, err := rename(test.firstRename); err != nil || !changed {
+					t.Fatalf("first rename = %v, %v", changed, err)
+				}
+				synced.Emoji = updated.Emoji
+			}
+			changed, err := rename(test.input)
 			if test.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), test.wantErr) || changed || updated.Title != nil || room.NameSet {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) || changed || updated.ChatID != 0 || room.NameSet {
 					t.Fatalf("rename = %v, %v, title %v; want %q without update", changed, err, updated.Title, test.wantErr)
+				}
+				if test.wantErr == emptyName {
+					status := bridgev2.WrapErrorInStatus(err)
+					message := status.ToMSSEvent(&bridgev2.MessageStatusEventInfo{}).Message
+					if !status.SendNotice || !status.IsCertain || status.Status != event.MessageStatusFail || message != emptyName {
+						t.Errorf("status = %s, notice = %v, certain = %v, message = %q", status.Status, status.SendNotice, status.IsCertain, message)
+					}
 				}
 				return
 			}
-			if err != nil || !changed || room.Name != test.wantName || !room.NameSet {
-				t.Fatalf("rename = %v, %v, name %q/%v; want %q set", changed, err, room.Name, room.NameSet, test.wantName)
+			if err != nil || !changed || room.Name != wantName || !room.NameSet {
+				t.Fatalf("rename = %v, %v, name %q/%v; want %q set", changed, err, room.Name, room.NameSet, wantName)
 			}
 			synced.Title = updated.Title
-			wantSync := optionalStringValue(synced.Emoji) + " " + test.wantTitle
-			if updated.ChatID != 7 || optionalStringValue(updated.Title) != test.wantTitle || client.names.chatName(synced) != wantSync {
-				t.Errorf("updated chat %d title %q, want chat 7 title %q syncing as %q", updated.ChatID, optionalStringValue(updated.Title), test.wantTitle, wantSync)
+			wantIcon := optionalStringValue(synced.Emoji)
+			if test.wantEmoji != "" {
+				wantIcon = test.wantEmoji
+			}
+			if updated.Emoji != nil {
+				synced.Emoji = updated.Emoji
+			}
+			wantSync := wantIcon + " " + test.wantTitle
+			if test.chatTemplate != "" {
+				wantSync = wantName
+			}
+			gotSync := names.chatName(synced)
+			title, emoji := optionalStringValue(updated.Title), optionalStringValue(updated.Emoji)
+			if updated.ChatID != 7 || title != test.wantTitle || emoji != test.wantEmoji || gotSync != wantSync {
+				t.Errorf("updated chat %d title %q emoji %q syncing as %q, want chat 7 title %q emoji %q syncing as %q", updated.ChatID, title, emoji, gotSync, test.wantTitle, test.wantEmoji, wantSync)
 			}
 		})
 	}
 
 	ghost := &bridgev2.Ghost{Ghost: &database.Ghost{ID: makeUserID("42")}}
-	for _, change := range []bridgev2.MembershipChangeType{bridgev2.Invite, bridgev2.Kick} {
-		if _, err := ic.HandleMatrixMembership(context.Background(), &bridgev2.MatrixMembershipChange{
-			MatrixRoomMeta: bridgev2.MatrixRoomMeta[*event.MemberEventContent]{
-				MatrixEventBase: bridgev2.MatrixEventBase[*event.MemberEventContent]{Portal: portal},
-			},
-			Target: ghost,
-			Type:   change,
-		}); err != nil {
-			t.Fatalf("HandleMatrixMembership(%v) error = %v", change, err)
-		}
+	if _, err := ic.HandleMatrixMembership(context.Background(), &bridgev2.MatrixMembershipChange{
+		MatrixRoomMeta: bridgev2.MatrixRoomMeta[*event.MemberEventContent]{
+			MatrixEventBase: bridgev2.MatrixEventBase[*event.MemberEventContent]{Portal: portal},
+		},
+		Target: ghost,
+		Type:   bridgev2.Invite,
+	}); err != nil {
+		t.Fatalf("HandleMatrixMembership(Invite) error = %v", err)
 	}
 	if err := ic.HandleMatrixDeleteChat(context.Background(), &bridgev2.MatrixDeleteChat{
 		Portal:  portal,
@@ -875,6 +1075,53 @@ func TestInlineMediaMessageType(t *testing.T) {
 	}
 }
 
+func TestMatrixVideoUpload(t *testing.T) {
+	for _, test := range []struct {
+		name, fileName, mimeType, wantKind, wantMime, wantName string
+	}{
+		{"MP4", "clip.MP4", "video/mp4", "video", "video/mp4", "clip.MP4"},
+		{"MOV", "IMG_0001.MOV", "video/quicktime", "document", "video/quicktime", "IMG_0001.MOV"},
+		{"M4V", "clip.m4v", "video/x-m4v", "document", "video/x-m4v", "clip.m4v"},
+		{"MP4_with_codecs", "clip.mp4", `video/mp4; codecs="avc1.64001f"`, "video", "video/mp4", "clip.mp4"},
+		{"MP4_without_extension", "clip", "video/mp4", "video", "video/mp4", "clip.mp4"},
+		{"MP4_with_a_dotted_name", "Trip 12.05", "video/mp4", "video", "video/mp4", "Trip 12.05.mp4"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b := newThreadBridge(t)
+			must := mustNoError(t)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/_matrix/client/v1/media/download/test/file" {
+					_, _ = w.Write([]byte("video"))
+					return
+				}
+				var upload sidecar.UploadRequest
+				if err := json.Unmarshal([]byte(r.FormValue("metadata")), &upload); err != nil {
+					t.Error(err)
+					return
+				}
+				name, mime := optionalStringValue(upload.FileName), optionalStringValue(upload.MimeType)
+				if upload.Kind != test.wantKind || name != test.wantName || mime != test.wantMime {
+					t.Errorf("upload = %q %q %q, want %q %q %q", upload.Kind, name, mime, test.wantKind, test.wantName, test.wantMime)
+				}
+				writeConnectorSidecarResult(t, w, "message", sidecar.MessageMutation{State: sidecar.TransactionCompleted, MessageID: int64Ptr(42)})
+			}))
+			t.Cleanup(server.Close)
+			mx, err := mautrix.NewClient(server.URL, "@bridge:test", "test-token")
+			must(err)
+			b.room.Bridge.Bot = &fakeAppserviceIntent{MatrixAPI: b.room.Bridge.Bot, api: &appservice.IntentAPI{Client: mx}}
+			b.Sidecar = sidecar.NewClient(server.URL)
+			msg := b.matrixReply("$video", nil)
+			msg.ThreadRoot = nil
+			msg.Content = &event.MessageEventContent{
+				MsgType: event.MsgVideo, Body: test.fileName, URL: "mxc://test/file",
+				Info: &event.FileInfo{MimeType: test.mimeType, Width: 640, Height: 480, Duration: 1000, Size: 5},
+			}
+			_, err = b.HandleMatrixMessage(t.Context(), msg)
+			must(err)
+		})
+	}
+}
+
 func TestEffectiveMatrixMessageTypeInfersMediaFromFileMime(t *testing.T) {
 	cases := map[string]struct {
 		mime string
@@ -890,6 +1137,7 @@ func TestEffectiveMatrixMessageTypeInfersMediaFromFileMime(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			content := &event.MessageEventContent{
 				MsgType: event.MsgFile,
+				Body:    "clip.mp4",
 				Info:    &event.FileInfo{MimeType: tt.mime},
 			}
 			if got := effectiveMatrixMessageType(content); got != tt.want {
@@ -1456,6 +1704,7 @@ func TestInlineMutationErrorsAreClassifiedWithFixedMessages(t *testing.T) {
 		"child threads":  {actionChat, &sidecar.Error{Category: "InvalidInput", Reason: "ChildThreads", Message: "raw"}, event.MessageStatusFail, event.MessageStatusUnsupported, true, "This chat still has child threads. Nothing was deleted. Review them in Inline before deleting this chat."},
 		"invalid":        {actionReact, &sidecar.Error{Category: "InvalidInput", Message: "raw"}, event.MessageStatusFail, event.MessageStatusUnsupported, true, "Inline doesn't accept this reaction."},
 		"gone":           {actionEdit, &sidecar.Error{Category: "NotFound", Message: "raw"}, event.MessageStatusFail, event.MessageStatusGenericError, true, "That message no longer exists in Inline."},
+		"chat change":    {actionChat, &sidecar.Error{Category: "NotFound", Message: "raw"}, event.MessageStatusFail, event.MessageStatusGenericError, true, "Inline couldn't make this change. The chat or person may be unavailable, or you may not have permission."},
 		"session":        {actionSend, &sidecar.Error{Category: "AuthExpired", Message: "raw"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "Your Inline session expired. Log in to the bridge again."},
 		"rate limited":   {actionSend, &sidecar.Error{Category: "RateLimited", Message: "raw", RetryAfterSeconds: &retryAfter}, event.MessageStatusRetriable, event.MessageStatusNetworkError, true, "Inline is limiting requests. Try again in 7 seconds."},
 		"timeout":        {actionSend, &sidecar.Error{Category: "Timeout", Message: "raw"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Couldn't reach Inline. Try again."},

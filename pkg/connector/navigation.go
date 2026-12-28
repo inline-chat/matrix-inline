@@ -31,8 +31,9 @@ type WorkspaceNavigation struct {
 }
 
 type WorkspaceRoomLink struct {
-	RoomID   id.RoomID `json:"room_id"`
-	Attached bool      `json:"attached"`
+	RoomID         id.RoomID `json:"room_id"`
+	Attached       bool      `json:"attached"`
+	PendingRemoval bool      `json:"pending_removal,omitempty"`
 }
 
 func (ic *InlineClient) workspacePortalID(spaceID int64) networkid.PortalID {
@@ -262,40 +263,17 @@ func (ic *InlineClient) reconcileWorkspaceNavigation(ctx context.Context, snapsh
 			}
 		}
 		for chatID, link := range space.Links {
+			if link.PendingRemoval {
+				continue
+			}
 			remove := !space.Active
 			if parsed, err := strconv.ParseInt(chatID, 10, 64); err == nil {
 				if dialog, ok := ic.cachedDialog(parsed); ok {
 					remove = remove || !ic.shouldProjectDialog(ctx, dialog) || (dialog.StructureKnown && (dialog.SpaceID == nil || *dialog.SpaceID != space.SpaceID))
 				}
 			}
-			if remove || !link.Attached {
-				if !remove {
-					parsed, err := strconv.ParseInt(chatID, 10, 64)
-					if err != nil || parsed <= 0 || ic.Sidecar == nil {
-						if firstErr == nil {
-							firstErr = fmt.Errorf("pending Inline navigation has no verifiable source chat")
-						}
-						continue
-					}
-					if _, err := ic.Sidecar.ChatParticipants(ctx, sidecar.ChatParticipantsRequest{ChatID: parsed}); err != nil {
-						if firstErr == nil {
-							firstErr = err
-						}
-						continue
-					}
-				}
-				if err := ic.sendWorkspaceLink(ctx, space.RoomID, link.RoomID, remove); err != nil {
-					if firstErr == nil {
-						firstErr = err
-					}
-					continue
-				}
-				if remove {
-					delete(space.Links, chatID)
-				} else {
-					link.Attached = true
-					space.Links[chatID] = link
-				}
+			if remove {
+				ic.applyWorkspaceLink(ctx, space, chatID, true)
 			}
 		}
 	}
@@ -360,7 +338,7 @@ func (ic *InlineClient) syncDialogWorkspaceLink(ctx context.Context, portal *bri
 }
 
 // A source chat deletion revokes its navigation independently of workspace
-// membership. Persisted source deletion events keep this cleanup retryable.
+// membership. Keep refused removals on the login so the event can advance.
 func (ic *InlineClient) removeChatWorkspaceLinks(ctx context.Context, chatID int64) error {
 	if ic.UserLogin == nil || ic.UserLogin.Bridge == nil {
 		return nil
@@ -371,14 +349,10 @@ func (ic *InlineClient) removeChatWorkspaceLinks(ctx context.Context, chatID int
 	chatKey := strconv.FormatInt(chatID, 10)
 	changed := false
 	for _, space := range spaces {
-		link, exists := space.Links[chatKey]
-		if !exists {
+		if _, exists := space.Links[chatKey]; !exists {
 			continue
 		}
-		if err := ic.sendWorkspaceLink(ctx, space.RoomID, link.RoomID, true); err != nil {
-			return err
-		}
-		delete(space.Links, chatKey)
+		ic.applyWorkspaceLink(ctx, space, chatKey, true)
 		changed = true
 	}
 	if changed {
@@ -401,17 +375,21 @@ func (ic *InlineClient) syncDialogWorkspaceLinkLocked(ctx context.Context, porta
 	}
 	for _, space := range spaces {
 		link, exists := space.Links[chatKey]
-		if exists && (space != desired || link.RoomID != portal.MXID) {
-			if err := ic.sendWorkspaceLink(ctx, space.RoomID, link.RoomID, true); err != nil {
-				return err
-			}
-			delete(space.Links, chatKey)
+		if !exists || link.PendingRemoval {
+			continue
+		}
+		if space != desired || link.RoomID != portal.MXID {
+			ic.applyWorkspaceLink(ctx, space, chatKey, true)
 			if err := ic.saveWorkspaceNavigation(ctx, spaces); err != nil {
 				return err
 			}
 		}
 	}
 	if desired == nil {
+		return nil
+	}
+	// Leave saved links to retry unless this room has returned before removal.
+	if link, exists := desired.Links[chatKey]; exists && (!link.PendingRemoval || link.RoomID != portal.MXID) {
 		return nil
 	}
 	if desired.RoomID == "" {
@@ -422,26 +400,42 @@ func (ic *InlineClient) syncDialogWorkspaceLinkLocked(ctx context.Context, porta
 	if desired.Links == nil {
 		desired.Links = make(map[string]WorkspaceRoomLink)
 	}
-	if link, exists := desired.Links[chatKey]; exists && link.RoomID == portal.MXID && link.Attached {
-		return nil
-	}
-	// Workspace membership alone does not grant access to a private chat.
-	// Only create a new navigation entry after this login can inspect its source audience.
 	if ic.Sidecar == nil {
 		return fmt.Errorf("Inline source access check is unavailable")
-	}
-	if _, err := ic.Sidecar.ChatParticipants(ctx, sidecar.ChatParticipantsRequest{ChatID: dialog.ChatID}); err != nil {
-		return fmt.Errorf("verify Inline chat access before adding workspace navigation: %w", err)
 	}
 	desired.Links[chatKey] = WorkspaceRoomLink{RoomID: portal.MXID}
 	if err := ic.saveWorkspaceNavigation(ctx, spaces); err != nil {
 		return err
 	}
-	if err := ic.sendWorkspaceLink(ctx, desired.RoomID, portal.MXID, false); err != nil {
-		return err
+	// Workspace membership alone does not grant access to a private chat.
+	if _, err := ic.Sidecar.ChatParticipants(ctx, sidecar.ChatParticipantsRequest{ChatID: dialog.ChatID}); err != nil {
+		ic.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_id", chatKey).Msg("Failed to verify Inline chat access for workspace link")
+		return nil
 	}
-	desired.Links[chatKey] = WorkspaceRoomLink{RoomID: portal.MXID, Attached: true}
+	if !ic.applyWorkspaceLink(ctx, desired, chatKey, false) {
+		return nil
+	}
 	return ic.saveWorkspaceNavigation(ctx, spaces)
+}
+
+// applyWorkspaceLink records the outcome for the caller to persist. A failed
+// add stays unattached. A failed removal needs an explicit marker because the
+// dialog that prompted it may no longer be cached after a restart.
+func (ic *InlineClient) applyWorkspaceLink(ctx context.Context, space *WorkspaceNavigation, chatID string, remove bool) bool {
+	link := space.Links[chatID]
+	if err := ic.sendWorkspaceLink(ctx, space.RoomID, link.RoomID, remove); err != nil {
+		ic.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_id", chatID).Bool("remove", remove).Msg("Failed to update Inline workspace link")
+		link.PendingRemoval = remove
+		space.Links[chatID] = link
+		return false
+	}
+	if remove {
+		delete(space.Links, chatID)
+	} else {
+		link.Attached = true
+		space.Links[chatID] = link
+	}
+	return true
 }
 
 func (ic *InlineClient) sendWorkspaceLink(ctx context.Context, spaceID, roomID id.RoomID, remove bool) error {

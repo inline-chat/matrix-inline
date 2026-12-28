@@ -3,16 +3,24 @@ package connector
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 
+	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 	"golang.org/x/image/bmp"
 	"golang.org/x/image/tiff"
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/event"
 )
 
@@ -73,19 +81,20 @@ func TestStripJPEGFromImageIOKeepsPixelsOrientationAndProfile(t *testing.T) {
 	}
 }
 
+func jpegSegment(marker byte, payload string) []byte {
+	out := []byte{0xFF, marker, 0, 0}
+	binary.BigEndian.PutUint16(out[2:], uint16(len(payload)+2))
+	return append(out, payload...)
+}
+
 func TestStripJPEGDropsTrailersAndNeedsNoExifWhenUpright(t *testing.T) {
 	var encoded bytes.Buffer
 	if err := jpeg.Encode(&encoded, image.NewGray(image.Rect(0, 0, 16, 8)), nil); err != nil {
 		t.Fatal(err)
 	}
-	segment := func(marker byte, payload string) []byte {
-		out := []byte{0xFF, marker, 0, 0}
-		binary.BigEndian.PutUint16(out[2:], uint16(len(payload)+2))
-		return append(out, payload...)
-	}
-	data := append([]byte{0xFF, 0xD8}, segment(0xE1, "http://ns.adobe.com/xap/1.0/\x00<GPSLatitude/>")...)
-	data = append(data, segment(0xFE, "secret comment")...)
-	data = append(data, segment(0xE2, "MPF\x00gain map")...)
+	data := append([]byte{0xFF, 0xD8}, jpegSegment(0xE1, "http://ns.adobe.com/xap/1.0/\x00<exif:GPSLatitude>12,34N</exif:GPSLatitude>")...)
+	data = append(data, jpegSegment(0xFE, "secret comment")...)
+	data = append(data, jpegSegment(0xE2, "MPF\x00gain map")...)
 	data = append(data, encoded.Bytes()[2:]...)
 	data = append(data, "trailing gain map"...)
 
@@ -106,6 +115,17 @@ func TestStripJPEGDropsTrailersAndNeedsNoExifWhenUpright(t *testing.T) {
 	if _, err := stripJPEG(data[:len(data)/2]); err == nil {
 		t.Fatal("truncated JPEG accepted")
 	}
+
+	t.Run("zero height", func(t *testing.T) {
+		// The baseline frame header stores the height after the sample precision.
+		frame := jpegSegments(t, data)[0xC0][0]
+		binary.BigEndian.PutUint16(frame[1:], 0)
+		photo, ok := preparePhoto(data, "zero.jpg")
+		if !ok {
+			t.Fatal("zero-height JPEG would be sent with its location intact")
+		}
+		assertNoMetadata(t, photo.Data, "GPSLatitude")
+	})
 }
 
 func TestStripPNGKeepsProfileAndOrientation(t *testing.T) {
@@ -123,6 +143,9 @@ func TestStripPNGKeepsProfileAndOrientation(t *testing.T) {
 	photo, ok := preparePhoto(data, "shot.png")
 	if !ok || photo.MimeType != "image/png" || photo.FileName != "shot.png" {
 		t.Fatalf("preparePhoto() = %q %q %v", photo.MimeType, photo.FileName, ok)
+	}
+	if photo.Width != 4 || photo.Height != 2 {
+		t.Fatalf("size = %dx%d, want 4x2", photo.Width, photo.Height)
 	}
 	assertNoMetadata(t, photo.Data, "secret", "Canon", "tIME")
 	if !bytes.Contains(photo.Data, []byte("iCCP")) {
@@ -191,6 +214,73 @@ func TestConvertTransparentImageToPNG(t *testing.T) {
 	}
 }
 
+func TestPhotoSizeLimit(t *testing.T) {
+	for size, want := range map[int]bool{maxPhotoBytes: true, maxPhotoBytes + 1: false} {
+		if got := (preparedPhoto{Data: make([]byte, size), Width: 100, Height: 100}).fitsInline(); got != want {
+			t.Errorf("%d bytes fit = %v, want %v", size, got, want)
+		}
+	}
+}
+
+func TestMatrixImageUploadDimensions(t *testing.T) {
+	for _, test := range []struct {
+		width, height int
+		msgType       event.MessageType
+		want          string
+	}{
+		{14285, 715, event.MsgImage, "photo"},
+		{14286, 715, event.MsgImage, "document"},
+		{14286, 715, event.MsgFile, "document"},
+		{20, 1, event.MsgImage, "photo"},
+		{1, 21, event.MsgImage, "document"},
+	} {
+		t.Run(fmt.Sprintf("%dx%d/%s", test.width, test.height, test.msgType), func(t *testing.T) {
+			b := newThreadBridge(t)
+			must := mustNoError(t)
+			var data bytes.Buffer
+			must(jpeg.Encode(&data, image.NewGray(image.Rect(0, 0, test.width, test.height)), nil))
+			gps := jpegSegment(0xE1, "http://ns.adobe.com/xap/1.0/\x00<exif:GPSLatitude>12,34N</exif:GPSLatitude>")
+			original := append([]byte{0xFF, 0xD8}, gps...)
+			original = append(original, data.Bytes()[2:]...)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/_matrix/client/v1/media/download/test/file" {
+					_, _ = w.Write(original)
+					return
+				}
+				var upload sidecar.UploadRequest
+				if err := json.Unmarshal([]byte(r.FormValue("metadata")), &upload); err != nil {
+					t.Error(err)
+				} else if upload.Kind != test.want {
+					t.Errorf("upload kind = %q, want %q", upload.Kind, test.want)
+				}
+				file, _, err := r.FormFile("file")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer file.Close()
+				got, err := io.ReadAll(file)
+				if err != nil {
+					t.Error(err)
+				} else if !bytes.Equal(got, data.Bytes()) {
+					t.Error("expected the JPEG without its GPS tag")
+				}
+				writeConnectorSidecarResult(t, w, "message", sidecar.MessageMutation{State: sidecar.TransactionCompleted, MessageID: int64Ptr(42)})
+			}))
+			t.Cleanup(server.Close)
+			mx, err := mautrix.NewClient(server.URL, "@bridge:test", "test-token")
+			must(err)
+			b.room.Bridge.Bot = &fakeAppserviceIntent{MatrixAPI: b.room.Bridge.Bot, api: &appservice.IntentAPI{Client: mx}}
+			b.Sidecar = sidecar.NewClient(server.URL)
+			msg := b.matrixReply("$image", nil)
+			msg.ThreadRoot = nil
+			msg.Content = &event.MessageEventContent{MsgType: test.msgType, Body: "image.jpg", URL: "mxc://test/file", Info: &event.FileInfo{MimeType: "image/jpeg"}}
+			_, err = b.HandleMatrixMessage(t.Context(), msg)
+			must(err)
+		})
+	}
+}
+
 func TestImagesThatCantBePhotosGoAsFiles(t *testing.T) {
 	var animated bytes.Buffer
 	if err := gif.Encode(&animated, image.NewPaletted(image.Rect(0, 0, 2, 2), color.Palette{color.Black, color.White}), nil); err != nil {
@@ -234,10 +324,17 @@ func TestWebPProfileIsFound(t *testing.T) {
 }
 
 func TestUnplayableVideoGoesAsFile(t *testing.T) {
-	for mime, want := range map[string]string{"video/mp4": "video", "video/quicktime": "video", "video/webm": "document", "": "video"} {
-		content := &event.MessageEventContent{MsgType: event.MsgVideo, Info: &event.FileInfo{MimeType: mime}}
-		if got := sidecarUploadKindForMatrix(content); got != want {
-			t.Fatalf("kind for %q = %q, want %q", mime, got, want)
+	for _, test := range []struct{ name, mime, want string }{
+		{"clip.MP4", "video/mp4", "video"},
+		{"clip.mp4", "video/quicktime", "document"},
+		{"clip.mp4", "video/webm", "document"},
+		{"clip.mp4", "", "video"},
+		{"clip.mov", "video/mp4", "video"},
+		{"clip", "video/mp4", "video"},
+	} {
+		content := &event.MessageEventContent{MsgType: event.MsgVideo, FileName: test.name, Info: &event.FileInfo{MimeType: test.mime}}
+		if got := sidecarUploadKindForMatrix(content); got != test.want {
+			t.Errorf("kind for %q (%q) = %q, want %q", test.name, test.mime, got, test.want)
 		}
 	}
 }

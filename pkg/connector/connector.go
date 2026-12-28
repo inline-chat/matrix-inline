@@ -95,6 +95,7 @@ type MessageMetadata struct {
 	SourceRevision      *int64                     `json:"source_revision,omitempty"`
 	SourceEditTimestamp *int64                     `json:"source_edit_timestamp,omitempty"`
 	MatrixContent       *event.MessageEventContent `json:"matrix_content,omitempty"`
+	MatrixBodyCut       *bool                      `json:"matrix_body_cut,omitempty"`
 	MediaIdentity       string                     `json:"media_identity,omitempty"`
 	// MatrixSentTextDigest identifies the text last sent to Inline from Matrix
 	// for this message. Inline's copy of that text is not an edit.
@@ -104,6 +105,8 @@ type MessageMetadata struct {
 }
 
 type PortalMetadata struct {
+	// An unset value means compare saved edits when the chat is next visible.
+	EditsCurrent           bool                      `json:"edits_current,omitempty"`
 	DeleteGrants           map[id.UserID]deleteGrant `json:"delete_grants,omitempty"`
 	Opened                 bool                      `json:"opened,omitempty"`
 	PendingPins            *[]id.EventID             `json:"pending_pins,omitempty"`
@@ -152,6 +155,10 @@ func (ic *InlineConnector) Init(bridge *bridgev2.Bridge) {
 	if bridge.Config != nil {
 		bridge.Config.PortalEventBuffer = 0
 	}
+	// Queue Matrix events by room while keeping Inline delivery synchronous.
+	if mx, ok := bridge.Matrix.(*matrix.Connector); ok {
+		queueMatrixRooms(mx)
+	}
 	registerInlineCommands(bridge)
 }
 
@@ -187,7 +194,7 @@ func validatePortalEventDelivery(cfg *bridgeconfig.BridgeConfig) error {
 }
 
 func (ic *InlineConnector) GetBridgeInfoVersion() (info, capabilities int) {
-	return 2, 2
+	return 2, 3
 }
 
 func (ic *InlineConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilities {
@@ -214,8 +221,13 @@ func (ic *InlineConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilitie
 }
 
 func (ic *InlineConnector) GetName() bridgev2.BridgeName {
+	// Before Init, mautrix inserts the display name into unquoted example YAML.
+	displayName := defaultDisplayName
+	if ic.br != nil {
+		displayName = configString(ic.Config.DisplayName, defaultDisplayName)
+	}
 	return bridgev2.BridgeName{
-		DisplayName:          configString(ic.Config.DisplayName, defaultDisplayName),
+		DisplayName:          displayName,
 		NetworkURL:           configString(ic.Config.NetworkURL, defaultNetworkURL),
 		NetworkIcon:          id.ContentURIString(configString(ic.Config.NetworkIcon, defaultNetworkIcon)),
 		NetworkID:            defaultNetworkID,
@@ -261,7 +273,20 @@ displayname_template: "{{.Name}}"
 chat_name_template: "{{.Name}}"
 # Workspace Spaces: .Name, .ID
 workspace_name_template: "{{.Name}}"
-`, &ic.Config, nil
+`, &ic.Config, configupgrade.SimpleUpgrader(upgradeNetworkConfig)
+}
+
+func upgradeNetworkConfig(helper configupgrade.Helper) {
+	// Let the YAML decoder interpret each scalar using the destination field's type.
+	const scalar = configupgrade.Str | configupgrade.Int | configupgrade.Float | configupgrade.Bool | configupgrade.Timestamp
+	for _, key := range []string{
+		"displayname", "network_url", "network_icon", "sidecar_url",
+		"hidden_dialogs", "bridge_presence", "emoji_avatar_dir", "workspace_avatar_in_rooms",
+		"dm_only", "mute_channels_by_default", "archive_to_low_priority",
+		"displayname_template", "chat_name_template", "workspace_name_template",
+	} {
+		helper.Copy(scalar, key)
+	}
 }
 
 func (ic *InlineConnector) GetDBMetaTypes() database.MetaTypes {

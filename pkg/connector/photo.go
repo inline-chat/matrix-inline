@@ -38,11 +38,24 @@ type preparedPhoto struct {
 	Data          []byte
 	MimeType      string
 	FileName      string
-	Width, Height int // set when the image was re-encoded
+	Width, Height int
 }
 
-// maxConvertPixels bounds decoding memory; 50 MP covers 48 MP phone photos.
-const maxConvertPixels = 50_000_000
+const (
+	// Inline's photo upload limits.
+	maxPhotoBytes        = 40_000_000
+	maxPhotoDimensionSum = 15_000
+	maxPhotoAspectRatio  = 20
+
+	// maxConvertPixels bounds decoding memory; 50 MP covers 48 MP phone photos.
+	maxConvertPixels = 50_000_000
+)
+
+// fitsInline reports whether Inline takes this as a photo rather than a file.
+func (p preparedPhoto) fitsInline() bool {
+	long, short := max(p.Width, p.Height), min(p.Width, p.Height)
+	return len(p.Data) <= maxPhotoBytes && long+short <= maxPhotoDimensionSum && long <= maxPhotoAspectRatio*short
+}
 
 // One conversion at a time keeps peak memory to a single decoded image.
 var convertMu sync.Mutex
@@ -58,13 +71,13 @@ func preparePhoto(data []byte, fileName string) (preparedPhoto, bool) {
 		if err != nil {
 			return preparedPhoto{}, false
 		}
-		return preparedPhoto{Data: out, MimeType: "image/jpeg", FileName: photoFileName(fileName, ".jpg")}, true
+		return preparedPhoto{Data: out, MimeType: "image/jpeg", FileName: photoFileName(fileName, ".jpg"), Width: cfg.Width, Height: cfg.Height}, true
 	case "png":
 		out, err := stripPNG(data)
 		if err != nil {
 			return preparedPhoto{}, false
 		}
-		return preparedPhoto{Data: out, MimeType: "image/png", FileName: photoFileName(fileName, ".png")}, true
+		return preparedPhoto{Data: out, MimeType: "image/png", FileName: photoFileName(fileName, ".png"), Width: cfg.Width, Height: cfg.Height}, true
 	case "heic", "avif", "webp", "bmp", "tiff":
 		if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width*cfg.Height > maxConvertPixels {
 			return preparedPhoto{}, false

@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 )
@@ -17,11 +18,12 @@ func inlineGroupCreationCapabilities() map[string]bridgev2.GroupTypeCapabilities
 		TypeDescription: "Private Inline chat",
 		Name:            bridgev2.GroupFieldCapability{Allowed: true, Required: true, MinLength: 1, MaxLength: 256},
 		Topic:           bridgev2.GroupFieldCapability{Allowed: true, MaxLength: 4096},
-		Participants:    bridgev2.GroupFieldCapability{Allowed: true},
+		Participants:    bridgev2.GroupFieldCapability{Allowed: true, Required: true, MinLength: 1},
 		Parent:          bridgev2.GroupFieldCapability{Allowed: true},
 	}
 	public := capability
 	public.TypeDescription = "Public Inline workspace channel"
+	public.Participants = bridgev2.GroupFieldCapability{}
 	public.Parent.Required = true
 	private := capability
 	private.TypeDescription = "Private Inline workspace channel"
@@ -57,6 +59,9 @@ func (ic *InlineClient) inlineGroupRequest(params *bridgev2.GroupCreateParams) (
 	switch kind {
 	case "", "thread", "private_channel":
 	case "public_channel":
+		if len(params.Participants) > 0 {
+			return request, nil, bridgev2.RespError(mautrix.MInvalidParam.WithMessage("Remove all people before creating a public channel. Everyone in the workspace can join."))
+		}
 		request.IsPublic = true
 	default:
 		return request, nil, fmt.Errorf("unsupported Inline creation type %q; native child conversations and group DMs cannot be created from Matrix", kind)

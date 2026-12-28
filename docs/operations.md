@@ -98,6 +98,11 @@ authoritative reconciliation and atomically replaces its saved cursor before
 resuming replay. Protocol v8 requires the Go bridge and Rust sidecar to be
 upgraded together. Stored events replay under the current version.
 
+Reconciliation also corrects replies already in Matrix for threads the account
+never opened. If Inline refuses or can't load part of a thread's history,
+earlier corrections stay and the rest is unchanged. The bridge logs
+`Skipping reply thread history that Inline can't load` and goes on.
+
 The adapter and bridge allow 8 MiB per live or replayed WebSocket event,
 including JSON escaping and metadata. For a larger message the adapter sends
 its chat and message IDs at the same sequence. The bridge fetches the message
@@ -106,12 +111,15 @@ The bridge only acknowledges the sequence after successful recovery. Matrix
 event size limits still apply to the displayed text.
 
 Dialog reconciliation uses stable chat-ID keyset pagination and persists its
-next cursor in login metadata. Activity reordering cannot skip rows, and large
-accounts resume from the last completed page after restart or RPC-budget yield.
+next cursor in login metadata. Activity reordering cannot skip rows. Only the
+live refresh counts against the Inline request budget when listing chats.
+Cached pages are local. After a restart or RPC-budget yield, the scan resumes
+from the last completed page.
 History coverage advances only after every message in a source-ID page has a
-durable Matrix mapping. Live arrivals do not advance this frontier. On the first
-upgrade, legacy greatest-ID checkpoints are rechecked from the oldest source
-page; existing mappings retain their room/event IDs.
+durable Matrix mapping or was permanently refused by Matrix. Live arrivals do
+not advance this frontier. On the first upgrade, legacy greatest-ID checkpoints
+are rechecked from the oldest source page; existing mappings retain their
+room/event IDs.
 
 When copying a file to Matrix, the bridge uses the smaller of 100 MiB and
 the homeserver's advertised upload limit. It checks the declared size before
@@ -152,8 +160,8 @@ reconciled. Excluding a dialog is non-destructive: an existing Matrix room is
 not left or deleted automatically, but new Inline events for the hidden dialog
 are no longer projected. The exception is removals: deleted messages, cleared
 history and removed reactions still reach a room that already exists, including
-deletions missed while the bridge was offline. If the Inline dialog later becomes visible, normal
-reconciliation resumes and fills its missing history from durable state.
+deletions missed while the bridge was offline. Once the dialog is visible, missing history
+arrives. The next dialog sync applies missed edits. While visible, each later sync retries failures.
 
 To open replies to one message, send `inline-open-replies <message link>`
 in your private management room. You can also choose **Reply** on the exact
@@ -204,8 +212,9 @@ Templates can use `.Name`, `.DisplayName`, `.FirstName`, `.LastName`,
 `.IsPublic` and `.ID` for chats; `.Name` and `.ID` for workspaces. DM rooms take
 the other person's name. A template that doesn't parse, or names a field that
 doesn't exist, stops the bridge at startup. A template that renders blank falls
-back to the built-in name. Existing rooms and ghosts pick up a change on their
-next info refresh.
+back to the built-in name. When someone renames a room in Matrix, the bridge
+leaves out what the chat template added. Existing rooms and ghosts pick up a
+change on their next info refresh.
 
 ### Room avatars
 
@@ -280,10 +289,28 @@ backups encrypted and restrict access to the bridge operator.
 7. Run `inline-status`.
 8. Run the checklist in [smoke-test.md](smoke-test.md).
 
+When upgrading from 0.3.1 or earlier, check `network` in `config.yaml` before
+starting the bridge. Those versions replaced the settings there with defaults
+at every start, so a recent backup may hold only defaults too. Enter your
+values again. Rooms bridged while `dm_only` was ignored stay in Matrix. With it
+on, they get no new Inline messages, but what you send there still reaches
+Inline. Don't delete the chat for everyone: that deletes it in Inline too.
+
+The settings that now take effect can also stop the bridge at startup: a
+template or `hidden_dialogs` value that isn't valid, `direct_media.enabled`
+without a `server_name`, or an `emoji_avatar_dir` that can't be read. In Docker,
+`MATRIX_INLINE_NETWORK_DISPLAYNAME`, `MATRIX_INLINE_NETWORK_URL` and
+`MATRIX_INLINE_NETWORK_ICON` used to be lost too, so check for old values. The
+bot's avatar was reset to the Inline icon at every start. Set it again if you
+want another one.
+
 When upgrading from 0.3.1 or earlier, the adapter copies each
 `<name>.sqlite3` client store into a new `<name>.v1.sqlite` beside it. Logins
-stay signed in. The old file stays, so an older release still starts on it, but
-it doesn't get anything that happened after the upgrade. Upgrade the bridge and
+stay signed in. Leave room on the disk for the second copy. The old file stays
+and still holds a session credential. An older release starts on it, but
+it doesn't get anything that happened after the upgrade. If you go back and then
+upgrade again, restore your backup first, as the adapter keeps using the copy
+from the first time. Upgrade the bridge and
 the adapter together: they refuse to talk to each other across this version.
 
 When upgrading from the initial PoC release, do not remove
@@ -356,6 +383,10 @@ down:
 
 ### Messages Do Not Send
 
+A slow message doesn't hold up messages sent from Matrix in other rooms, but a
+file may wait while two others are being sent. A large backlog can delay all
+rooms. If the bridge stops, you may need to resend messages still waiting.
+
 - Confirm adapter status is `Connected`.
 - Check adapter logs for send or upload errors.
 - Check whether the message contains unsupported media.
@@ -363,14 +394,20 @@ down:
 
 ### Messages Stop Arriving From Inline
 
-Events from Inline are delivered in order and never skipped. If one keeps
-failing, the bridge replays it with backoff (3 seconds up to 1 minute) and logs
+Events from Inline are delivered in order. If one keeps failing, the bridge
+replays it with backoff (3 seconds up to 1 minute) and logs
 `Inline event stream interrupted` with the event type, sequence, chat and
 message, so later messages wait behind it.
 
 - Search the bridge log for that line to find the stuck event.
 - Check the homeserver is reachable and accepting events from the bridge.
 - Check adapter logs for errors on the same chat or message.
+
+If Matrix permanently refuses a message or edit, the bridge skips it and logs
+`Skipping Inline message refused by Matrix`. Causes include a banned sender, a
+raised send level, an oversized message and, for senders not already in the
+room, a removed bridge bot. The bot sends one notice per room to your management
+room, and can repeat it after a restart.
 
 ### Rooms Have Missing Members
 

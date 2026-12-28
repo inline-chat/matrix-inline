@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
@@ -44,6 +45,17 @@ func (ic *InlineClient) validatedTarget(portal *bridgev2.Portal, target *databas
 	}
 	return targetChatID, messageID, nil
 }
+
+// addedMentions returns the people an edit mentions who weren't mentioned in the
+// saved version. Without a saved version nobody is notified again.
+func addedMentions(saved *MessageMetadata, current *event.Mentions) *event.Mentions {
+	if saved == nil || saved.MatrixContent == nil || current == nil {
+		return nil
+	}
+	users := slices.Clone(current.UserIDs)
+	return &event.Mentions{UserIDs: slices.DeleteFunc(users, saved.MatrixContent.Mentions.Has)}
+}
+
 func cloneMatrixContent(content *event.MessageEventContent) *event.MessageEventContent {
 	if content == nil {
 		return nil

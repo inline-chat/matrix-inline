@@ -139,6 +139,8 @@ Important files:
 /data/inline-client/accounts/<session-namespace>.sqlite3-wal
 ```
 
+The client keeps its own data in `<name>.v1.sqlite` beside each `.sqlite3` file.
+
 The base Inline client SQLite file contains the durable adapter event log and
 may retain a legacy session during migration. Per-account files under
 `accounts/` contain active session credentials. The adapter creates account
@@ -175,8 +177,8 @@ RUST_LOG=info
 ## Bridge Profile
 
 matrix-inline ships with the official Inline display name, URL, and bridge icon.
-Docker deployments also apply the same icon to the appservice bot profile by
-default.
+The generated config uses the Inline icon for the appservice bot. Docker keeps
+the configured icon and bot avatar unless you set an override.
 
 ```yaml
 appservice:

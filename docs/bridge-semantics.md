@@ -2,7 +2,8 @@
 
 ## Upgrading
 
-Upgrade the **Go bridge and Rust adapter together** from protocol 7 to **8**.
+Upgrade the **Go bridge and Rust adapter together** to protocol **8**. Release
+0.3.1 uses 6.
 Use the [pinned Inline client revision](../.github/workflows/ci.yml). The local
 adapter accepts `X-Inline-Protocol-Version: 8` on bare `/rpc/*` requests and
 checks the versioned envelope on `/rpc`. Use `/health` to check the process.
@@ -33,17 +34,31 @@ This cleanup does not invite the user back. Hidden dialogs remain excluded
 by default.
 
 User-authored Matrix topics are preserved. An [auto-delete](#auto-delete)
-change in these rooms appears in a separate notice. Pending child context and workspace
-links retry in bounded passes even when the room is idle. Workspace Spaces are
-scoped to the source account. Confirmed workspace removal removes navigation;
-a temporary refresh failure retains known navigation. Neither cached membership
-nor a Matrix Space grants source permissions or causes independently accessible
-chat history to be deleted.
+change in these rooms appears in a separate notice. Pending child context and
+workspace links retry in bounded passes even when the room is idle. If Matrix
+refuses to add a chat to a workspace Space or remove it, the bridge saves the
+pending change and continues processing live events. The link may be missing
+or stale until a retry succeeds, even across restarts. If the bridge cannot
+verify Inline chat access, it logs a warning and keeps the add pending.
+Pending adds wait for a bounded retry pass, which checks access again.
+When a chat moves, the bridge can link it in the new Space while removal from
+the old Space is pending. If the same room returns to the old Space before
+removal succeeds, the bridge cancels that removal and checks access again.
+
+Workspace Spaces are scoped to the source account. Confirmed workspace
+removal schedules navigation cleanup. A temporary refresh failure retains
+known navigation. Neither cached membership nor a Matrix Space grants source
+permissions or causes independently accessible chat history to be deleted.
 
 Workspace detail refreshes rotate through at most eight workspaces per pass
 within a ten-second budget. Partial successes are retained, and an incomplete
 pass does not erase previously proven membership. Larger accounts may need
 multiple passes before every workspace has current detail.
+
+If an Inline chat's icon is 🚀, renaming its Matrix room from "🚀 Launch" to
+"🌲 Launch" changes the icon to 🌲 and keeps the title "Launch". The icon changes
+only when the new name replaces that icon at the start of the old name with a
+different emoji followed by text.
 
 Resyncs and participant refreshes respect a Matrix leave. Ordinary bridged
 chats can invite you again on a new message. For an explicitly opened hidden
@@ -63,6 +78,18 @@ grants and changes to other levels alone. This includes separate reply rooms
 and existing hidden rooms. An incomplete list or unknown role cannot confirm
 a demotion. A room admin must review grants made before this upgrade, when the
 bridge didn't record who it promoted.
+
+In group chats, logged-in users get one Matrix power level above the room
+default (normally 1), enough to rename the room and remove ordinary members. A
+login set by hand to any level below the room default stays there. Existing
+rooms get this at their next sync, hidden ones once bridged again or when a
+workspace role changes. Syncs also reset hand-set levels for renaming and
+removing. A room keeps its levels if that one would also allow bans, other room
+settings, deleting other people's messages, or posting or inviting that an admin
+had limited. It also keeps them if someone else has a level in between, as they
+would gain the same rights. Workspace admins and owners listed as participants
+are at 50, so remove them in Inline. If Inline refuses a change, the bridge
+restores the name or the removed person at once.
 
 Existing rooms previously classified as group DMs require an explicit repair:
 
@@ -97,6 +124,12 @@ and reading a thread the account never opened changes nothing in Inline.
   and aren't posted again. Clearing or deleting the thread later removes them
   there too. Losing access to a thread does not authorize redacting its
   replies from the shared parent timeline.
+- If Matrix refuses a thread's original message, the thread can't appear under
+  it. A thread never opened in Inline then isn't shown when hidden chats are
+  excluded, even replies from other people.
+- If Matrix has refused every reply in a thread and there are more than about
+  50, another person's reply there can arrive late. With several hundred, it
+  may not arrive while refused replies keep coming.
 - A quiet thread loads once its original message is in Matrix. The bridge looks
   for these during paginated dialog scans. Large accounts may need several passes.
 - In a new room, a thread starts with its first replies, up to
@@ -176,8 +209,14 @@ email directory searches are not supported.
 
 Creation types are `thread` (ordinary private chat), `private_channel`, and
 `public_channel`. Workspace channel types require this login's Inline workspace
-as the parent. Source permissions decide creation and participant access.
+as the parent. For `thread` or `private_channel`, add at least one other person.
+For `public_channel`, leave the list empty because everyone in the workspace
+can join. Source permissions decide creation and participant access.
 Native child creation and true group-DM creation are not advertised.
+
+Removing someone in Matrix removes their own access to the chat. If a workspace
+group in that chat still lets them in, the bridge says so and adds them back to
+the Matrix room. Change the group in Inline.
 
 Deleting a thread or channel room from Matrix deletes it in Inline for every
 participant, so rooms offer only "delete for everyone". A "delete for me"
@@ -211,20 +250,33 @@ cannot clear its parent room.
 
 ## Rich messages, edits and media
 
+Matrix `/me` messages and edits arrive in Inline as normal text.
+
 Supported formatting includes bold, italic, underline, strikethrough, code,
 preformatted text and safe links. Supported user mentions retain verified
 identity; unknown identities remain readable text. When Inline says a message
 mentions the logged-in user (a group mention, for one), the Matrix event
-mentions them too, never `@room`. A link to another Inline chat links to its
-room when that chat is bridged for the login. A link to an already bridged
+mentions them too, never `@room`. An edit that adds a mention can notify only
+users not mentioned in the version the bridge last saved. A link to another
+Inline chat links to its room when that chat is bridged for the login. In new
+messages and edits from Matrix, formatted links to those rooms open their Inline
+chats only when the URL has no query string. A link to an already bridged
 message in the same room opens it on the other side, keeping its label. Other
-Matrix message links are sent unchanged. Other `inline://` message links show as
-text, including those to the same batch of imported history and those the sending
-app didn't mark as links. Unicode ranges use checked UTF-16 coordinates.
+Matrix room and message links are sent unchanged. Other `inline://` message
+links show as text, including those to the same batch of imported history and
+those the sending app didn't mark as links. Unicode ranges use checked UTF-16
+coordinates.
+
+Matrix horizontal rules appear as `---` on their own line in Inline. Collapsible
+sections appear expanded, with the summary and body on separate lines.
 
 Text and captions from Matrix are accepted up to Inline's 100,000 UTF-16 unit
 limit. Inline text that would not fit in a Matrix event first loses its
-formatting, then is cut with a notice pointing to Inline for the rest.
+formatting, then is cut with a notice pointing to Inline for the rest. Any
+buttons stay below the notice. If their list is too long to fit, its web links
+show as `Only in Inline: <label>`, without their addresses, one at a time from
+the end, only until the list fits. Editing a cut message or caption in Matrix
+fails with a status that says to edit it in Inline.
 Custom-emoji reactions and polls fail with an explicit status instead of being
 dropped.
 
@@ -235,10 +287,16 @@ Blockquotes bridge both ways. Matrix lists become written markers (`•`, `1.`)
 indented by nesting, and headings become bold lines. Matrix tables become text
 with tabs between cells and line breaks between rows. Custom emoji keep their
 text label. The bridge never downloads an inline image to read its label.
+Matrix superscripts keep their whitespace and use raised digits and signs
+(`10⁻³`) or a caret (`2^n`, `2^(n+1)`, `note^[1]`).
+The bridge leaves `th`, `TM`, `SM`, ™, ®, ℠ and © as written, and does the
+same for `st`, `nd`, `rd`, `er`, `re`, `ère` and `ème` after a digit, regardless
+of letter case.
 A Matrix location is sent
 as an Apple Maps link with its description; a contact card keeps its file and
-gets a caption with the name, phone numbers and emails. Reactions use the
-fully-qualified emoji form. A bot message's buttons are listed under its text;
+gets a caption with the name, phone numbers and emails, or only the count
+("2 contacts") if it holds more than one. Reactions use the fully-qualified
+emoji form. A bot message's buttons are listed under its text;
 [bot buttons](#bot-buttons) covers pressing them.
 A forwarded Inline message starts with "↷ Forwarded from <name>" (marked
 `data-mx-forwarded-notice`, linked to the original when it is bridged), and the
@@ -283,11 +341,16 @@ pixels and colour profile and lose EXIF, GPS, XMP, IPTC, comments and text
 chunks. A rotated photo keeps an orientation-only EXIF block, which Inline
 applies. HEIC, AVIF, WebP, BMP and TIFF are converted to JPEG (PNG when
 transparent), upright and with the source's colour profile, by decoders built
-into the bridge (WebAssembly; no system libraries needed). GIFs, SVGs, images over
-50 megapixels and anything that fails to decode go as files with their
-original bytes. Videos other than MP4 and QuickTime also go as files, since
-Inline's apps can't play them. As before, a Matrix file with an image type is
-sent as a photo.
+into the bridge (WebAssembly; no system libraries needed). Matrix images and
+files with an image type go as photos unless they are over 40 MB, their width
+and height add up to more than 15,000 pixels, or one side is more than 20 times
+the other. In those cases the bridge sends the stripped or converted image as a
+file. GIFs, SVGs, images that need conversion and exceed 50 megapixels, and anything that fails
+to decode go as files unchanged.
+
+Inline only takes MP4 videos. A Matrix video with the type `video/mp4`, or with
+no type, goes as a video when it has a width, height and duration, and its name
+gets a `.mp4` ending if it lacks one. MOV, M4V and other videos arrive as files.
 
 A workspace Space shows the workspace photo, which is uploaded once per photo
 and removed when the photo is cleared. The connected account shows the user's
@@ -333,8 +396,8 @@ ID and label. It cannot grant access. The bridge looks up the current message
 in Inline and accepts only one matching callback.
 
 - Destructive actions, buttons asking for confirmation, forms and widgets
-  require Inline. Web buttons can appear as links. Sticker events, truncated
-  messages or messages bridged before this version may lack codes.
+  require Inline. Web buttons can appear as links. Sticker events or messages
+  bridged before this version may lack codes.
 - A successful press means Inline accepted the interaction. The bridge cannot
   safely attribute a bot's toast or alert to a message because interaction IDs
   are scoped to each bot. Check Inline for the bot's answer.
@@ -361,11 +424,15 @@ by transaction or confirmed Inline ID. Incoming messages still arrive.
 Inline’s copy of text sent or edited from Matrix sets the baseline. Only
 later changes in Inline appear as edits.
 
-A failing source event is replayed with backoff rather than skipped. An update
-for a message that is no longer in history, or a profile update for a user not
-in durable state, has nothing to project and is acknowledged. So is an event
-type from a newer adapter that this connector doesn't know; it is logged once
-per type. Malformed events still stall the stream.
+A failing source event is replayed with backoff rather than skipped, unless
+Matrix permanently refuses the message or edit. Lifting the block doesn't
+normally bring a skipped message back, but a later history sync or resync can.
+A later read can cover a skipped message.
+
+An update for a message that is no longer in history, or a profile update for a
+user not in durable state, has nothing to project and is acknowledged. So is an
+event type from a newer adapter that this connector doesn't know; it is logged
+once per type. Malformed events still stall the stream.
 
 Source read intents are stored durably per login and account namespace. With the
 supported double-puppet transport, the bridge sends private read/fully-read

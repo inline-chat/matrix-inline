@@ -229,7 +229,7 @@ func (target *commandTarget) reply(ce *commands.Event, text string) {
 		return
 	}
 	content := &event.MessageEventContent{MsgType: event.MsgNotice, Body: text}
-	fitMatrixContentText(content)
+	fitMatrixContentText(content, "")
 	if ce.Portal != nil {
 		content.RelatesTo = (&event.RelatesTo{}).SetReplyTo(target.row.MXID)
 		if target.row.ThreadRoot != "" {

@@ -1,13 +1,21 @@
 package connector
 
 import (
+	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"go.mau.fi/util/configupgrade"
+	"gopkg.in/yaml.v3"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/bridgev2/matrix"
+	"maunium.net/go/mautrix/bridgev2/matrix/mxmain"
 	"maunium.net/go/mautrix/id"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
@@ -38,7 +46,7 @@ func TestGetNameUsesProductionDefaults(t *testing.T) {
 
 func TestGetNameUsesConfiguredBridgeProfile(t *testing.T) {
 	icon := id.ContentURIString("mxc://example.org/inline")
-	connector := &InlineConnector{Config: Config{
+	connector := &InlineConnector{br: &bridgev2.Bridge{}, Config: Config{
 		DisplayName: "Inline Beta",
 		NetworkURL:  "https://inline.chat/docs",
 		NetworkIcon: string(icon),
@@ -89,6 +97,97 @@ func TestValidateConfigRejectsInvalidHiddenDialogsPolicy(t *testing.T) {
 	connector := &InlineConnector{Config: Config{HiddenDialogs: "sometimes"}}
 	if err := connector.validateConfig(); err == nil || !strings.Contains(err.Error(), "hidden_dialogs") {
 		t.Fatalf("validateConfig() error = %v, want hidden_dialogs rejection", err)
+	}
+}
+
+type rawNetworkConnector struct{ *InlineConnector }
+
+func (ic rawNetworkConnector) GetConfig() (string, any, configupgrade.Upgrader) {
+	example, _, upgrader := ic.InlineConnector.GetConfig()
+	// Defer decoding so LoadConfig doesn't exit on an invalid boolean.
+	return example, nil, upgrader
+}
+
+func TestLoadConfigReloadsQuotedDisplayName(t *testing.T) {
+	ic := &InlineConnector{}
+	br := mxmain.BridgeMain{Connector: ic, ConfigPath: filepath.Join(t.TempDir(), "config.yaml"), SaveConfig: true}
+	if err := os.WriteFile(br.ConfigPath, []byte("network:\n    displayname: \"Team: West\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	br.LoadConfig()
+	// Registration rebuilds the example config after loading the network settings.
+	br.LoadConfig()
+	if ic.Config.DisplayName != "Team: West" {
+		t.Fatalf("reloaded displayname = %q, want Team: West", ic.Config.DisplayName)
+	}
+}
+
+func TestLoadConfigPreservesNetworkSettings(t *testing.T) {
+	dir := t.TempDir()
+	ic := &InlineConnector{}
+	br := mxmain.BridgeMain{Connector: ic, ConfigPath: filepath.Join(dir, "config.yaml"), SaveConfig: true}
+	want := Config{
+		DisplayName:            "1234",
+		NetworkURL:             "https://test.invalid",
+		NetworkIcon:            "mxc://test.invalid/inline",
+		SidecarURL:             "http://127.0.0.1:29352",
+		HiddenDialogs:          "include",
+		EmojiAvatarDir:         dir,
+		WorkspaceAvatarInRooms: true,
+		BridgePresence:         true,
+		DMOnly:                 true,
+		MuteChannelsByDefault:  true,
+		ArchiveToLowPriority:   true,
+		DisplaynameTemplate:    "User {{.Name}}",
+		ChatNameTemplate:       "Inline {{.Name}}",
+		WorkspaceNameTemplate:  "Space {{.Name}}",
+	}
+	example, _, _ := ic.GetConfig()
+	var defaults Config
+	if err := yaml.Unmarshal([]byte(example), &defaults); err != nil {
+		t.Fatal(err)
+	}
+	// A default value would hide a missing copy in the upgrader.
+	values, base := reflect.ValueOf(want), reflect.ValueOf(defaults)
+	for i := range values.NumField() {
+		if values.Field(i).Equal(base.Field(i)) {
+			t.Fatalf("set a non-default value for %s", values.Type().Field(i).Name)
+		}
+	}
+
+	data, err := yaml.Marshal(map[string]Config{"network": want})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// yaml.v3 accepts an integer as text and yes as a boolean.
+	data = bytes.Replace(data, []byte(`displayname: "1234"`), []byte("displayname: 1234"), 1)
+	data = bytes.Replace(data, []byte("dm_only: true"), []byte("dm_only: yes"), 1)
+	if err := os.WriteFile(br.ConfigPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	br.LoadConfig()
+	if ic.Config != want {
+		t.Errorf("loaded network = %+v, want %+v", ic.Config, want)
+	}
+	data, err = os.ReadFile(br.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved struct{ Network Config }
+	if err := yaml.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Network != want {
+		t.Errorf("saved network = %+v, want %+v", saved.Network, want)
+	}
+
+	if err := os.WriteFile(br.ConfigPath, []byte("network:\n    dm_only: 1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	br.Connector = rawNetworkConnector{ic}
+	br.LoadConfig()
+	if err := br.Config.Network.Decode(&Config{}); err == nil || !strings.Contains(err.Error(), "!!int `1` into bool") {
+		t.Errorf("decoding dm_only: 1 returned %v, want invalid boolean", err)
 	}
 }
 

@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridgev2"
@@ -271,33 +273,58 @@ func TestReadTraversalOnlyTreatsVerifiedPlaintextEditsAsTransparent(t *testing.T
 }
 
 func TestPendingWorkspaceLinkRetryRechecksPrivateChatAccess(t *testing.T) {
-	db := testBridgeDatabase(t)
-	bridge, api := identityTestBridge(t, db)
-	login := &database.UserLogin{ID: "1", UserMXID: "@owner:example.org", Metadata: &UserLoginMetadata{WorkspaceNavigation: map[string]*WorkspaceNavigation{"3": {SpaceID: 3, Active: true, RoomID: "!space:example.org", Links: map[string]WorkspaceRoomLink{"7": {RoomID: "!private:example.org"}}}}}}
-	if err := db.User.Insert(t.Context(), &database.User{MXID: login.UserMXID}); err != nil {
-		t.Fatal(err)
+	b := newThreadBridge(t)
+	b.seedWorkspace(WorkspaceRoomLink{}, false)
+	var logs bytes.Buffer
+	b.UserLogin.Bridge.Log = zerolog.New(&logs)
+	b.inline.refuseParticipants = 7
+	dialog := sidecar.DialogRecord{Kind: "chat", ChatID: 7, StructureKnown: true, SpaceID: int64Ptr(3)}
+	b.rememberDialog(dialog)
+	mustNoError(t)(b.syncDialogWorkspaceLink(t.Context(), b.room, dialog))
+	if !bytes.Contains(logs.Bytes(), []byte(`"chat_id":"7"`)) || !bytes.Contains(logs.Bytes(), []byte("no access")) {
+		t.Errorf("missing access warning: %s", logs.String())
 	}
-	if err := db.UserLogin.Insert(t.Context(), login); err != nil {
-		t.Fatal(err)
+	if link := b.workspaceNavigationSnapshot()["3"].Links["7"]; link.RoomID != b.room.MXID || link.Attached {
+		t.Errorf("expected pending add after failed access check, got %+v", link)
 	}
-	var allowed atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !allowed.Load() {
-			http.Error(w, "private access removed", http.StatusForbidden)
-			return
-		}
-		writeConnectorSidecarResult(t, w, "chat_participants", sidecar.ChatParticipantsPage{})
-	}))
-	defer server.Close()
-	client := &InlineClient{UserLogin: &bridgev2.UserLogin{UserLogin: login, Bridge: bridge}, Sidecar: sidecar.NewClient(server.URL)}
-	client.retryWorkspaceLinks(t.Context())
-	if len(api.states) != 0 || client.workspaceNavigationSnapshot()["3"].Links["7"].Attached {
+	b.retryWorkspaceLinks(t.Context())
+	if len(b.matrix.out.state.states) != 0 || b.workspaceNavigationSnapshot()["3"].Links["7"].Attached {
 		t.Fatal("retry advertised a private chat after source access failed")
 	}
-	allowed.Store(true)
-	client.retryWorkspaceLinks(t.Context())
-	if len(api.states) != 1 || !client.workspaceNavigationSnapshot()["3"].Links["7"].Attached {
+	b.inline.refuseParticipants = 0
+	b.retryWorkspaceLinks(t.Context())
+	if len(b.matrix.out.state.states) != 1 || !b.workspaceNavigationSnapshot()["3"].Links["7"].Attached {
 		t.Fatal("verified pending navigation failed to recover")
+	}
+}
+
+func TestChatDeleteSpaceRefusalDoesNotBlockLiveReaction(t *testing.T) {
+	b := newThreadBridge(t)
+	b.stored(textMessage(7, 11, 2000))
+	b.matrix.out.take()
+	b.storeNamespace, b.sidecarEventGeneration = "fixture", "test"
+	b.Sidecar = b.Sidecar.WithSessionNamespace("fixture")
+	mustNoError(t)(b.saveWorkspaceNavigation(t.Context(), map[string]*WorkspaceNavigation{
+		"3": {SpaceID: 3, Active: true, RoomID: "!space:example.org", Links: map[string]WorkspaceRoomLink{
+			"8": {RoomID: "!deleted:example.org", Attached: true},
+		}},
+	}))
+	b.matrix.out.state.failure = errors.New("Matrix refused Space change")
+	for i, evt := range []sidecar.ClientEvent{
+		{Type: "ChatDeleted", ChatDeleted: &sidecar.ChatIDEvent{ChatID: 8}},
+		{Type: "ReactionChanged", ReactionChanged: &sidecar.ReactionChangedEvent{ChatID: 7, MessageID: 11, UserID: 7, Reaction: "👍"}},
+	} {
+		seq := uint64(i + 1)
+		err := b.handleSequencedSidecarEvent(t.Context(), &sidecar.EventEnvelope{
+			SessionNamespace: "fixture", Generation: "test", Reliability: sidecar.EventLossless, Sequence: &seq, Event: evt,
+		})
+		if err != nil {
+			t.Fatalf("%s blocked live events at ack %d: %v", evt.Type, b.inline.ack.Load(), err)
+		}
+	}
+	sent := b.matrix.out.take()
+	if b.inline.ack.Load() != 2 || len(sent) != 1 || sent[0].kind != event.EventReaction || sent[0].room != b.room.MXID {
+		t.Fatalf("ack %d, Matrix events %+v", b.inline.ack.Load(), sent)
 	}
 }
 
@@ -312,17 +339,32 @@ func TestDeletedChatNavigationCleanupRetriesAndPreservesOtherRooms(t *testing.T)
 		t.Fatal(err)
 	}
 	client := &InlineClient{UserLogin: &bridgev2.UserLogin{UserLogin: login, Bridge: bridge}}
+	var logs bytes.Buffer
+	bridge.Log = zerolog.New(&logs)
 	api.failure = errors.New("Matrix unavailable")
+	_, err := db.Exec(t.Context(), "CREATE TRIGGER fail_save BEFORE UPDATE ON user_login BEGIN SELECT RAISE(FAIL, 'save failed'); END")
+	mustNoError(t)(err)
 	if err := client.removeChatWorkspaceLinks(t.Context(), 7); err == nil {
-		t.Fatal("failed link removal was accepted")
+		t.Fatal("accepted deletion without saving the pending removal")
 	}
-	if len(client.workspaceNavigationSnapshot()["3"].Links) != 2 {
-		t.Fatal("failed cleanup discarded its retry state")
+	_, err = db.Exec(t.Context(), "DROP TRIGGER fail_save")
+	mustNoError(t)(err)
+	logs.Reset()
+	mustNoError(t)(client.removeChatWorkspaceLinks(t.Context(), 7))
+	if !bytes.Contains(logs.Bytes(), []byte(`"chat_id":"7"`)) || !bytes.Contains(logs.Bytes(), []byte("Matrix unavailable")) {
+		t.Fatalf("missing chat ID or refusal in log: %s", logs.String())
 	}
+	restored, err := db.UserLogin.GetByID(t.Context(), "1")
+	mustNoError(t)(err)
+	client = &InlineClient{AccountID: "1", UserLogin: &bridgev2.UserLogin{UserLogin: restored, Bridge: bridge}}
+	if !client.workspaceNavigationSnapshot()["3"].Links["7"].PendingRemoval {
+		t.Fatal("failed cleanup lost its retry state on reload")
+	}
+	// Keep the existing Space without creating or updating its portal.
+	client.dmOnly = true
+	mustNoError(t)(client.reconcileWorkspaceNavigation(t.Context(), &sidecar.AccountStateSnapshot{}))
 	api.failure = nil
-	if err := client.removeChatWorkspaceLinks(t.Context(), 7); err != nil {
-		t.Fatal(err)
-	}
+	client.retryWorkspaceLinks(t.Context())
 	stored, err := db.UserLogin.GetByID(t.Context(), "1")
 	if err != nil {
 		t.Fatal(err)
@@ -385,7 +427,10 @@ func TestCachedHistoryRejectsForeignChatBeforeQueueing(t *testing.T) {
 	}))
 	defer server.Close()
 	client := &InlineClient{Sidecar: sidecar.NewClient(server.URL)}
-	if err := client.reconcileCachedHistory(t.Context(), 7); err == nil {
+	if err := client.reconcileCachedHistory(t.Context(), 7, func([]sidecar.MessageRecord) error {
+		t.Fatal("foreign cached row queued")
+		return nil
+	}); err == nil {
 		t.Fatal("foreign cached row accepted")
 	}
 	if err := client.syncMessageUpsert(t.Context(), 7, 11); err == nil {
@@ -586,5 +631,173 @@ func TestWithholdingClearResultDoesNotAllowReplay(t *testing.T) {
 	b.tryClear(ce, confirm)
 	if b.pendingClear != nil || len(b.inline.clears) != 1 {
 		t.Fatal("withheld result did not consume the confirmation exactly once")
+	}
+}
+
+func (b *threadBridge) seedWorkspace(link WorkspaceRoomLink, refresh bool) {
+	b.t.Helper()
+	space := &WorkspaceNavigation{SpaceID: 3, Active: true, RoomID: "!space:example.org"}
+	if link.RoomID != "" {
+		space.Links = map[string]WorkspaceRoomLink{"7": link}
+	}
+	mustNoError(b.t)(b.saveWorkspaceNavigation(b.t.Context(), map[string]*WorkspaceNavigation{"3": space}))
+	if !refresh {
+		return
+	}
+	key := networkid.PortalKey{ID: b.workspacePortalID(space.SpaceID), Receiver: b.UserLogin.ID}
+	mustNoError(b.t)(b.UserLogin.Bridge.DB.Portal.Insert(b.t.Context(), &database.Portal{PortalKey: key, MXID: space.RoomID, RoomType: database.RoomTypeSpace, Metadata: &PortalMetadata{}}))
+}
+
+func TestMovedChatWithRefusedRemoval(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pending=%t", pending), func(t *testing.T) {
+			b := newThreadBridge(t)
+			ctx, must := t.Context(), mustNoError(t)
+			must(b.saveWorkspaceNavigation(ctx, map[string]*WorkspaceNavigation{
+				"3": {SpaceID: 3, Active: true, RoomID: "!old:example.org"},
+				"4": {SpaceID: 4, Active: true, RoomID: "!new:example.org"},
+			}))
+			dialog := sidecar.DialogRecord{Kind: "chat", ChatID: 7, StructureKnown: true, SpaceID: int64Ptr(3)}
+			b.rememberDialog(dialog)
+			must(b.syncDialogWorkspaceLink(ctx, b.room, dialog))
+			api := &b.matrix.out.state
+			api.failureRoom, api.failure = "!old:example.org", errors.New("Matrix refused removal")
+			if pending {
+				dialog.SpaceID = nil
+				b.rememberDialog(dialog)
+				must(b.syncDialogWorkspaceLink(ctx, b.room, dialog))
+			}
+			dialog.SpaceID = int64Ptr(4)
+			b.rememberDialog(dialog)
+			must(b.syncDialogWorkspaceLink(ctx, b.room, dialog))
+			spaces := b.workspaceNavigationSnapshot()
+			if !spaces["3"].Links["7"].PendingRemoval || !spaces["4"].Links["7"].Attached {
+				t.Fatalf("after move: old=%+v new=%+v", spaces["3"].Links, spaces["4"].Links)
+			}
+			dialog.SpaceID = int64Ptr(3)
+			b.rememberDialog(dialog)
+			must(b.syncDialogWorkspaceLink(ctx, b.room, dialog))
+			api.failure = nil
+			b.retryWorkspaceLinks(ctx)
+			if link := b.workspaceNavigationSnapshot()["3"].Links["7"]; link.RoomID != b.room.MXID || !link.Attached {
+				t.Fatalf("retry lost returning chat: %+v", link)
+			}
+		})
+	}
+}
+
+func TestReplayGapAfterRefusedWorkspaceAdd(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cached=%t", cached), func(t *testing.T) {
+			b := newThreadBridge(t)
+			ctx, must := t.Context(), mustNoError(t)
+			b.seedWorkspace(WorkspaceRoomLink{}, true)
+			dialog := sidecar.DialogRecord{Kind: "chat", ChatID: 7, StructureKnown: true, SpaceID: int64Ptr(3)}
+			b.rememberDialog(dialog)
+			b.matrix.out.state.failure = errors.New("Matrix refused add")
+			must(b.syncDialogWorkspaceLink(ctx, b.room, dialog))
+			if link := b.workspaceNavigationSnapshot()["3"].Links["7"]; link.RoomID != b.room.MXID || link.Attached {
+				t.Fatalf("expected pending add, got %+v", link)
+			}
+			b.matrix.out.state.failure = nil
+			b.inline.deleted[7] = true
+			delete(b.inline.dialogs, 7)
+			if !cached {
+				b.forgetDialog(7)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/rpc/state/account":
+					writeConnectorSidecarResult(t, w, "account_state", sidecar.AccountStateSnapshot{DeletedChatIDs: []int64{7}})
+				default:
+					b.inline.ServeHTTP(w, r)
+				}
+			}))
+			defer server.Close()
+			b.storeNamespace = "fixture"
+			b.Sidecar = sidecar.NewClient(server.URL).WithSessionNamespace("fixture")
+			latest := uint64(12)
+			must(b.recoverSidecarReplayGap(ctx, &sidecar.EventReplayUnavailableError{EventGeneration: "test", LatestSequence: &latest}))
+			if _, exists := b.workspaceNavigationSnapshot()["3"].Links["7"]; exists || b.inline.ack.Load() != latest {
+				t.Fatalf("link remains=%t, ack=%d", exists, b.inline.ack.Load())
+			}
+		})
+	}
+}
+
+func TestWorkspaceLinkRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		link    WorkspaceRoomLink
+		refresh bool
+		remove  bool
+		spaceID *int64
+	}{
+		{"first add", WorkspaceRoomLink{}, false, false, int64Ptr(3)},
+		{"refresh add", WorkspaceRoomLink{}, true, false, int64Ptr(3)},
+		{"returning chat", WorkspaceRoomLink{RoomID: "!old:example.org", Attached: true, PendingRemoval: true}, true, true, int64Ptr(3)},
+		{"replacement", WorkspaceRoomLink{RoomID: "!old:example.org", Attached: true}, false, true, int64Ptr(3)},
+		{"left space", WorkspaceRoomLink{RoomID: "!room:example.org", Attached: true}, true, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newThreadBridge(t)
+			ctx, must := t.Context(), mustNoError(t)
+			db := b.UserLogin.Bridge.DB
+			b.seedWorkspace(tc.link, tc.refresh)
+			dialog := sidecar.DialogRecord{Kind: "chat", ChatID: 7, StructureKnown: true, SpaceID: tc.spaceID}
+			b.rememberDialog(dialog)
+			b.matrix.out.state.failure = errors.New("Matrix refused Space change")
+			if tc.refresh {
+				if !tc.remove {
+					must(b.syncDialogWorkspaceLink(ctx, b.room, dialog))
+					b.inline.takeCalls()
+				}
+				must(b.reconcileWorkspaceNavigation(ctx, &sidecar.AccountStateSnapshot{}))
+				if calls := b.inline.takeCalls(); !tc.remove && len(calls) != 0 {
+					t.Fatalf("refresh retried pending add: %v", calls)
+				}
+			} else {
+				must(b.syncDialogWorkspaceLink(ctx, b.room, dialog))
+			}
+			// Restart without the cached dialog that prompted the write.
+			login, err := db.UserLogin.GetByID(ctx, b.UserLogin.ID)
+			must(err)
+			bridge, api := identityTestBridge(t, db)
+			client := &InlineClient{UserLogin: &bridgev2.UserLogin{UserLogin: login, Bridge: bridge}, Sidecar: b.Sidecar}
+			client.retryWorkspaceLinks(ctx)
+			want := b.room.MXID
+			if tc.remove {
+				want = tc.link.RoomID
+			}
+			if len(api.states) != 1 || api.states[0].key != string(want) || (len(api.states[0].content.Parsed.(*event.SpaceChildEventContent).Via) == 0) != tc.remove {
+				t.Fatalf("retry for %s (remove %t) wrote %+v", want, tc.remove, api.states)
+			}
+			if tc.link.PendingRemoval {
+				must(client.syncDialogWorkspaceLink(ctx, b.room, dialog))
+				if len(api.states) != 2 || api.states[1].key != string(b.room.MXID) || len(api.states[1].content.Parsed.(*event.SpaceChildEventContent).Via) == 0 {
+					t.Fatalf("returning chat was not linked after cleanup: %+v", api.states)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkspaceRefreshLeavesPendingRemovalsForRetry(t *testing.T) {
+	b := newThreadBridge(t)
+	b.dmOnly = true
+	links := map[string]WorkspaceRoomLink{}
+	for i := 1; i <= identityProjectionRetryLimit+1; i++ {
+		links[fmt.Sprint(i)] = WorkspaceRoomLink{RoomID: id.RoomID(fmt.Sprintf("!room%d:example.org", i)), PendingRemoval: true}
+	}
+	mustNoError(t)(b.saveWorkspaceNavigation(t.Context(), map[string]*WorkspaceNavigation{
+		"3": {SpaceID: 3, Active: true, RoomID: "!space:example.org", Links: links},
+	}))
+	mustNoError(t)(b.reconcileWorkspaceNavigation(t.Context(), &sidecar.AccountStateSnapshot{}))
+	if n := len(b.matrix.out.state.states); n != 0 {
+		t.Fatalf("refresh retried %d pending removals", n)
+	}
+	b.retryWorkspaceLinks(t.Context())
+	if n := len(b.matrix.out.state.states); n != identityProjectionRetryLimit {
+		t.Fatalf("retry wrote %d links, want %d", n, identityProjectionRetryLimit)
 	}
 }

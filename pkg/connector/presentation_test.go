@@ -97,7 +97,7 @@ func TestMatrixStickersGIFsAndVoiceCarryTheirFlags(t *testing.T) {
 		t.Fatal("a sticker sent as a file kept the sticker flag")
 	}
 
-	gif := &event.MessageEventContent{MsgType: event.MsgVideo, Info: &event.FileInfo{MimeType: "video/mp4", MauGIF: true}}
+	gif := &event.MessageEventContent{MsgType: event.MsgVideo, Body: "animation.mp4", Info: &event.FileInfo{MimeType: "video/mp4", MauGIF: true}}
 	request = sidecar.UploadRequest{Kind: sidecarUploadKindForMatrix(gif)}
 	applyMatrixMediaPresentation(&request, gif)
 	if request.Kind != "video" || !request.IsAnimated {
@@ -228,6 +228,38 @@ func TestURLButtonsBecomeLinks(t *testing.T) {
 	appendInlineActionsNotice(links, nil, 7, 11, nil, []sidecar.MessageActionRecord{{Label: "Docs", URL: stringPtr("https://inline.chat/docs")}})
 	if links.Parts[0].Content.Body != "Ready\n\nLinks: Docs (https://inline.chat/docs)" {
 		t.Fatalf("links-only body = %q", links.Parts[0].Content.Body)
+	}
+
+	const baseURL = "https://example.org/"
+	url := baseURL + strings.Repeat("x", 1989-len(baseURL))
+	actions := make([]sidecar.MessageActionRecord, 14)
+	for i := range actions {
+		actions[i] = sidecar.MessageActionRecord{Kind: "open_url", Label: "Docs", URL: &url}
+	}
+	*content = event.MessageEventContent{MsgType: event.MsgText, Body: "Ready"}
+	linksNotice := appendInlineActionsNotice(converted, nil, 7, 11, nil, actions)
+	fitInlineTextForMatrix(content, linksNotice)
+	if got := strings.Count(content.Body, "Docs ("+url+")"); got != 14 {
+		t.Fatalf("got %d Docs links, want 14 when the whole message fits", got)
+	}
+
+	url = baseURL + strings.Repeat("x", 2000)
+	actions = append([]sidecar.MessageActionRecord{{Kind: "open_url", Label: "Home", URL: stringPtr(baseURL)}}, actions...)
+	actions = append(actions,
+		sidecar.MessageActionRecord{Kind: "callback", ActionID: "approve", Label: "Approve"},
+		sidecar.MessageActionRecord{Kind: "callback", ActionID: "deny", Label: "Deny"},
+	)
+	*content = event.MessageEventContent{MsgType: event.MsgText, Body: strings.Repeat("x", 30_000)}
+	notice := appendInlineActionsNotice(converted, nil, 7, 11, nil, actions)
+	fitInlineTextForMatrix(content, notice)
+	want := matrixTextCutOffNotice + "\n\nButtons (reply with !inline inline-press <code>):\n" +
+		"Link: Home (" + baseURL + ")\n" + strings.Repeat("Link: Docs ("+url+")\n", 13) +
+		"Only in Inline: Docs\n[5153c944] Approve\n[d1aebbce] Deny"
+	if !strings.HasSuffix(content.Body, want) {
+		t.Fatalf("expected only the last link to lose its address and both press lines to remain, got %d links with addresses", strings.Count(content.Body, "Link: "))
+	}
+	if len(mustConnectorJSON(t, content.Body)) > maxMatrixTextBytes+2 {
+		t.Fatal("cut body with buttons exceeds the Matrix limit")
 	}
 }
 

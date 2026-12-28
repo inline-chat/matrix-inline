@@ -4,9 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.mau.fi/util/variationselector"
 	"maunium.net/go/mautrix/bridgev2"
@@ -24,23 +27,73 @@ func normalizeReaction(reaction string) string {
 // matrixLocationText turns an m.location event into a description and an
 // Apple Maps link, which opens in Maps on Apple devices and on the web
 // elsewhere.
-func matrixLocationText(content *event.MessageEventContent) (string, error) {
+func matrixLocationText(content *event.MessageEventContent, source event.Content, relayed bool) (string, error) {
 	geo := strings.TrimPrefix(strings.TrimSpace(content.GeoURI), "geo:")
-	coords := strings.Split(strings.SplitN(geo, ";", 2)[0], ",")
+	coordinates, _, _ := strings.Cut(geo, ";")
+	coords := strings.Split(coordinates, ",")
 	if len(coords) < 2 {
 		return "", errors.New("This location has no coordinates")
 	}
 	lat, latErr := strconv.ParseFloat(strings.TrimSpace(coords[0]), 64)
 	lon, lonErr := strconv.ParseFloat(strings.TrimSpace(coords[1]), 64)
-	if latErr != nil || lonErr != nil || lat < -90 || lat > 90 || lon < -180 || lon > 180 {
+	if latErr != nil || lonErr != nil || !(math.Abs(lat) <= 90 && math.Abs(lon) <= 180) { // Also refuses NaN.
 		return "", errors.New("This location has invalid coordinates")
 	}
-	link := fmt.Sprintf("https://maps.apple.com/?ll=%.6f,%.6f", lat, lon)
-	description := strings.TrimSpace(content.Body)
-	if description == "" || strings.Contains(description, "geo:") {
-		return link, nil
+	text := fmt.Sprintf("https://maps.apple.com/?ll=%.6f,%.6f", lat, lon)
+	uri := "geo:" + coordinates
+	body, relayLine := content.Body, ""
+	if relayed {
+		original := source.AsMessage().Body
+		relayLine = strings.TrimSpace(strings.ReplaceAll(body, original, locationBodyDescription(original, uri)))
+		body = ""
 	}
-	return description + "\n" + link, nil
+	if desc := locationDescription(source.Raw, body, uri); desc != "" {
+		text = desc + "\n" + text
+	}
+	if relayLine != "" {
+		text = relayLine + "\n" + text
+	}
+	return text, nil
+}
+
+func locationDescription(raw map[string]any, body, uri string) string {
+	for _, key := range []string{"m.location", "org.matrix.msc3488.location"} {
+		location, _ := raw[key].(map[string]any)
+		description, _ := location["description"].(string)
+		if desc := locationBodyDescription(description, uri); desc != "" {
+			return desc
+		}
+	}
+	return locationBodyDescription(body, uri)
+}
+
+// Match complete coordinates and parameters without swallowing adjacent prose.
+const geoToken = `\bgeo:-?\d+(?:\.\d+)?(?:,-?\d+(?:\.\d+)?){1,2}(?:;[A-Za-z0-9-]+=[\w%+-]+(?:\.[\w%+-]+)*)*`
+const locationToken = `(?:\(` + geoToken + `\)|` + geoToken + `)`
+
+var locationURI = regexp.MustCompile(`(?m)^[ \t]*` + locationToken + `[ \t]*(?:\r?\n)?|[ \t]*` + locationToken)
+
+// The Matrix JS SDK wraps the description in quotes and adds a timestamp.
+var locationStandardBody = regexp.MustCompile(`^(?:(?:User )?Location(?: "((?s:.*))")?|Location was shared at)\s+(` + locationToken + `)(?: at (\S+))?$`)
+
+func locationBodyDescription(body, uri string) string {
+	matches := func(token string) bool {
+		coordinates, _, _ := strings.Cut(strings.Trim(token, " \t\r\n()"), ";")
+		return coordinates == uri
+	}
+	body = strings.TrimSpace(body)
+	if m := locationStandardBody.FindStringSubmatch(body); m != nil && matches(m[2]) {
+		if _, err := time.Parse(time.RFC3339, m[3]); m[3] == "" || err == nil {
+			body = m[1]
+		}
+	}
+	body = locationURI.ReplaceAllStringFunc(body, func(token string) string {
+		if matches(token) {
+			return ""
+		}
+		return token
+	})
+	return strings.TrimSpace(body)
 }
 
 func isMatrixVCard(content *event.MessageEventContent) bool {
@@ -48,7 +101,7 @@ func isMatrixVCard(content *event.MessageEventContent) bool {
 		return false
 	}
 	if content.Info != nil {
-		switch strings.ToLower(strings.TrimSpace(strings.SplitN(content.Info.MimeType, ";", 2)[0])) {
+		switch baseMediaType(content.Info.MimeType) {
 		case "text/vcard", "text/x-vcard", "text/directory":
 			return true
 		}
@@ -58,14 +111,16 @@ func isMatrixVCard(content *event.MessageEventContent) bool {
 
 // vCardCaption summarizes a contact card as a few readable lines: the name,
 // phone numbers and email addresses. Other fields stay in the attached file.
+// A file with several contacts gets only their count.
 func vCardCaption(data []byte) string {
 	text := strings.ReplaceAll(string(data), "\r\n", "\n")
 	// Folded lines continue with a leading space or tab.
-	text = strings.NewReplacer("\n ", "", "\n\t", "").Replace(text)
+	text = strings.NewReplacer("\n ", "", "\n\t", "", "=\nBEGIN:", "=BEGIN:").Replace(text)
 	var name string
+	var cards int
 	var phones, emails []string
 	for _, line := range strings.Split(text, "\n") {
-		key, value, ok := strings.Cut(line, ":")
+		key, value, ok := strings.Cut(strings.TrimPrefix(line, "\ufeff"), ":")
 		if !ok {
 			continue
 		}
@@ -74,10 +129,12 @@ func vCardCaption(data []byte) string {
 			key = key[dot+1:] // grouped property, e.g. item1.TEL
 		}
 		value = strings.TrimSpace(strings.NewReplacer(`\n`, " ", `\N`, " ", `\,`, ",", `\;`, ";", `\\`, `\`).Replace(value))
-		if value == "" {
+		if value == "" || key == "BEGIN" && !strings.EqualFold(value, "VCARD") {
 			continue
 		}
 		switch key {
+		case "BEGIN": // each contact starts with BEGIN:VCARD
+			cards++
 		case "FN":
 			if name == "" {
 				name = value
@@ -91,6 +148,9 @@ func vCardCaption(data []byte) string {
 				emails = append(emails, value)
 			}
 		}
+	}
+	if cards > 1 {
+		return fmt.Sprintf("%d contacts", cards)
 	}
 	lines := []string{"Contact: " + name}
 	if name == "" {
@@ -111,11 +171,12 @@ func vCardCaption(data []byte) string {
 
 // appendInlineActionsNotice lists a bot message's buttons and explains how
 // to press callbacks. Buttons that open a web page become links.
-func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, portal *bridgev2.Portal, chatID, messageID int64, revision *int64, actions []sidecar.MessageActionRecord) {
+func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, portal *bridgev2.Portal, chatID, messageID int64, revision *int64, actions []sidecar.MessageActionRecord) string {
 	if converted == nil || len(converted.Parts) == 0 || converted.Parts[0].Content == nil {
-		return
+		return ""
 	}
 	plain := make([]string, 0, len(actions))
+	compact := make([]string, 0, len(actions))
 	rich := make([]string, 0, len(actions))
 	callback := slices.ContainsFunc(actions, func(a sidecar.MessageActionRecord) bool {
 		return a.Kind == "callback" && a.ActionID != "" && strings.TrimSpace(a.Label) != ""
@@ -144,21 +205,23 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, portal *bri
 			}
 			pressable = true
 			plain = append(plain, label)
+			compact = append(compact, label)
 			rich = append(rich, html.EscapeString(label))
 			continue
 		}
 		linked = true
 		plain = append(plain, linkPrefix+label+" ("+href+")")
+		compact = append(compact, "Only in Inline: "+label)
 		rich = append(rich, linkPrefix+`<a href="`+html.EscapeString(href)+`">`+html.EscapeString(label)+`</a>`)
 	}
 	content := converted.Parts[0].Content
 	if len(plain) == 0 {
-		return
+		return ""
 	}
 	switch content.MsgType {
 	case event.MsgText, event.MsgNotice, event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile:
 	default:
-		return
+		return ""
 	}
 	if (content.URL != "" || content.File != nil) && content.Body == content.FileName {
 		content.Body, content.Format, content.FormattedBody = "", "", ""
@@ -187,7 +250,13 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, portal *bri
 		content.FormattedBody += "<em>" + strings.ReplaceAll(notice, "\n", "<br>") + "</em>"
 	}
 	if content.Body != "" {
-		content.Body += "\n\n"
+		prefix = "\n\n" + prefix
 	}
-	content.Body += prefix + strings.Join(plain, sep) + suffix
+	notice := prefix + strings.Join(plain, sep) + suffix
+	for i := len(plain) - 1; i >= 0 && jsonStringLen(notice) > maxMatrixTextBytes-jsonStringLen(matrixTextCutOffNotice) && jsonStringLen(content.Body+notice) > maxMatrixTextBytes; i-- {
+		plain[i] = compact[i]
+		notice = prefix + strings.Join(plain, sep) + suffix
+	}
+	content.Body += notice
+	return notice
 }

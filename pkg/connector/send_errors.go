@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/http"
@@ -80,7 +81,10 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 		if action == actionPin {
 			return final(event.MessageStatusGenericError, "This message or chat is no longer available to you in Inline.")
 		}
-		if action == actionSend || action == actionChat || action == actionClear {
+		if action == actionChat {
+			return final(event.MessageStatusGenericError, "Inline couldn't make this change. The chat or person may be unavailable, or you may not have permission.")
+		}
+		if action == actionSend || action == actionClear {
 			return final(event.MessageStatusGenericError, "This chat is no longer available in Inline.")
 		}
 		if action == actionAck {
@@ -173,6 +177,14 @@ func inlineRespError(err error) error {
 
 var errInlineUnavailable = bridgev2.RespError{ErrCode: "FI.MAU.INLINE.SIDECAR_UNAVAILABLE", StatusCode: http.StatusInternalServerError,
 	Err: "The bridge can't reach Inline right now. Try again later."}
+
+// groupMemberError is for removing someone a group still lets in.
+func groupMemberError(name string) error {
+	message := fmt.Sprintf("%s is still in this chat because they belong to a group that's in it. Remove them from the group in Inline.", cmp.Or(name, "This person"))
+	return bridgev2.WrapErrorInStatus(errors.New("Inline group membership grants chat access")).
+		WithStatus(event.MessageStatusFail).WithIsCertain(true).WithSendNotice(true).
+		WithErrorReason(event.MessageStatusUnsupported).WithMessage(message)
+}
 
 // missingReplyTarget refuses a reply whose original the bridge can't find.
 // Without the quote the same words can mean something else to everyone in Inline.

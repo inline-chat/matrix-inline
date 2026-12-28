@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -104,6 +105,80 @@ func TestInlineMentionsDoNotEscalateBroadcastOrUnknownIdentities(t *testing.T) {
 	}
 	if strings.Count(content.FormattedBody, "<a ") != 1 || !strings.Contains(content.FormattedBody, "Unknown") {
 		t.Fatalf("HTML = %q", content.FormattedBody)
+	}
+}
+
+func TestInlineEditOnlyNotifiesNewMentions(t *testing.T) {
+	target := textMessage(7, 12, 101)
+	target.SenderID = 8
+	plain := textMessage(7, 13, 102)
+	mentioned := plain
+	mentioned.Content.Text = "Alice"
+	mentioned.Metadata.Entities = []sidecar.MessageEntityRecord{{Kind: "TYPE_MENTION", Length: 5, UserID: fidelityInt(8)}}
+	reply := plain
+	reply.ReplyToMessageID = &target.MessageID
+	mentionedReply := mentioned
+	mentionedReply.ReplyToMessageID = &target.MessageID
+	retained := mentioned
+	retained.Content.Text = "Alice!"
+	self := plain
+	self.Content.Text = "Me"
+	self.Metadata.Entities = []sidecar.MessageEntityRecord{{Kind: "TYPE_MENTION", Length: 2, UserID: fidelityInt(42)}}
+	both := self
+	both.Content.Text = "Me Alice"
+	both.Metadata.Entities = []sidecar.MessageEntityRecord{
+		self.Metadata.Entities[0],
+		{Kind: "TYPE_MENTION", Offset: 3, Length: 5, UserID: fidelityInt(8)},
+	}
+
+	for _, test := range []struct {
+		name   string
+		before []sidecar.MessageRecord
+		edit   sidecar.MessageRecord
+		notify bool
+	}{
+		{"added", []sidecar.MessageRecord{plain}, mentioned, true},
+		{"retained", []sidecar.MessageRecord{mentioned}, retained, false},
+		{"retained and added", []sidecar.MessageRecord{self}, both, true},
+		{"no saved content", nil, mentioned, false},
+		{"reply to mentioned person", []sidecar.MessageRecord{target, reply}, mentionedReply, false},
+		{"removed then re-added", []sidecar.MessageRecord{target, mentionedReply, reply}, mentionedReply, true},
+		{"reply bridged before its target", []sidecar.MessageRecord{reply, target}, mentionedReply, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b := newThreadBridge(t)
+			b.users = map[int64]sidecar.UserRecord{8: {UserID: 8}}
+			for _, msg := range test.before {
+				b.stored(msg)
+			}
+			if test.before == nil {
+				b.stored(plain)
+				messages := b.UserLogin.Bridge.DB.Message
+				row, err := messages.GetFirstPartByID(t.Context(), b.UserLogin.ID, makeMessageID(7, 13))
+				mustNoError(t)(err)
+				row.Metadata.(*MessageMetadata).MatrixContent = nil
+				mustNoError(t)(messages.Update(t.Context(), row))
+			}
+			b.matrix.out.take()
+			b.stored(test.edit)
+			sent := b.matrix.out.take()
+			if len(sent) != 1 || sent[0].message == nil || sent[0].message.NewContent == nil {
+				t.Fatalf("want one edit, got %+v", sent)
+			}
+			edit := sent[0].message
+			alice := []id.UserID{b.matrix.GhostIntent("8").GetMXID()}
+			var wantTop []id.UserID
+			if test.notify {
+				wantTop = alice
+			}
+			wantInner := alice
+			if len(test.edit.Metadata.Entities) == 2 {
+				wantInner = []id.UserID{b.UserLogin.UserMXID, alice[0]}
+			}
+			if !slices.Equal(edit.Mentions.UserIDs, wantTop) || !slices.Equal(edit.NewContent.Mentions.UserIDs, wantInner) {
+				t.Fatalf("top %v, inner %v, want top %v, inner %v", edit.Mentions.UserIDs, edit.NewContent.Mentions.UserIDs, wantTop, wantInner)
+			}
+		})
 	}
 }
 
@@ -329,6 +404,96 @@ func TestBoundedMatrixMediaNetworkFailureIsRetryable(t *testing.T) {
 	}
 }
 
+type matrixEditCase struct {
+	name, text string
+	before     string
+	fromMatrix bool
+	stored     *event.MessageEventContent
+	refuse     bool
+}
+
+func (test matrixEditCase) target(t *testing.T, client *InlineClient, portal *bridgev2.Portal) *database.Message {
+	t.Helper()
+	target := &database.Message{ID: makeMessageID(7, 11), Room: portal.PortalKey}
+	if test.stored != nil {
+		target.Metadata = &MessageMetadata{MatrixContent: test.stored, MediaHandled: true}
+		return target
+	}
+	if test.fromMatrix {
+		msg := &bridgev2.MatrixMessage{}
+		msg.Content = &event.MessageEventContent{MsgType: event.MsgText, Body: "1" + test.text}
+		sent, err := client.matrixSendResponse(msg, 7, &sidecar.MessageMutation{State: sidecar.TransactionCompleted, MessageID: fidelityInt(11)}, msg.Content.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sent.DB.Room = portal.PortalKey
+		return sent.DB
+	}
+	source := sidecar.MessageRecord{ChatID: 7, MessageID: 11, SenderID: 1, Content: sidecar.MessageContent{Type: "text", Text: "1" + test.text}}
+	if test.before != "" {
+		source.Content.Text = "1" + test.before
+	}
+	if test.name == "formatting dropped" {
+		source.Metadata.Entities = []sidecar.MessageEntityRecord{{Kind: "TYPE_BOLD", Offset: 0, Length: 1}}
+	}
+	converted, err := convertInlineMessage(t.Context(), portal, nil, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.Metadata = converted.Parts[0].DBMetadata
+	if test.before != "" {
+		source.Content.Text = "1" + test.text
+		if _, err := convertInlineMessageEdit(t.Context(), portal, nil, []*database.Message{target}, source); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return target
+}
+
+func TestMatrixEditOfConvertedInlineText(t *testing.T) {
+	const literal = " copied text\n\n… (message cut off, open Inline to read the rest)"
+	long := strings.Repeat("x", 36_840)
+	for _, test := range []matrixEditCase{
+		{name: "plain", text: long, refuse: true},
+		{name: "escaped", text: strings.Repeat("<tag>", 3_848), refuse: true},
+		{name: "formatting dropped", text: strings.Repeat("x", 19_240)},
+		{name: "literal notice from Inline", text: literal},
+		{name: "literal notice from Matrix", text: literal, fromMatrix: true},
+		{name: "Inline edit grows", before: literal, text: long, refuse: true},
+		{name: "Inline edit shrinks", before: long, text: literal},
+		{name: "cut caption stored before upgrade", stored: &event.MessageEventContent{
+			MsgType: event.MsgImage, FileName: "photo.jpg", URL: "mxc://test/photo",
+			Body: "1 visible caption\n\n… (message cut off, open Inline to read the rest)",
+		}, refuse: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := optionsTestClient()
+			adapter, paths, bodies := countingSidecar(t)
+			client.Sidecar = adapter
+			portal := testPortal("7")
+			portal.Receiver = client.UserLogin.ID
+			target := test.target(t, client, portal)
+			original := target.Metadata.(*MessageMetadata).MatrixContent
+			replacement := cloneMatrixContent(original)
+			replacement.Body = "2" + original.Body[1:]
+			err := client.HandleMatrixEdit(t.Context(), &bridgev2.MatrixEdit{MatrixEventBase: bridgev2.MatrixEventBase[*event.MessageEventContent]{Portal: portal, Content: replacement}, EditTarget: target})
+			calls := paths()
+			if test.refuse {
+				if err == nil || !strings.Contains(err.Error(), "edit it in Inline") || len(calls) != 0 {
+					t.Fatalf("edit = %v, adapter calls = %v, want refusal directing user to Inline and no calls", err, calls)
+				}
+				return
+			}
+			if err != nil || len(calls) != 1 || calls[0] != "/rpc/edit" {
+				t.Fatalf("edit = %v, adapter calls = %v, want one successful edit", err, calls)
+			}
+			if got, _ := bodies()[0]["text"].(string); got != "2"+test.text {
+				t.Fatalf("adapter did not receive the complete replacement (%d bytes sent, want %d)", len(got), 1+len(test.text))
+			}
+		})
+	}
+}
+
 func TestMatrixEditRejectsAttachmentReplacementBeforeSourceMutation(t *testing.T) {
 	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -387,10 +552,12 @@ func TestMatrixTableCellsAndEmojiRetainTextAndOffsets(t *testing.T) {
 func TestMatrixEmojiCaptionAndTableSections(t *testing.T) {
 	for html, want := range map[string]string{
 		`12<table><tr><td>34</td></tr></table>56`:                        "12\n34\n56",
+		"<table><tr><td>1</td></tr></table>\t<b>2</b>":                   "1\n\t2",
 		`<img data-mx-emoticon src="mxc://example/one">`:                 ":unnamed-emoji:",
 		`<img data-mx-emoticon src="mxc://example/one" alt=":success:">`: ":success:",
 		`<img data-mx-emoticon title=":retry:" src="mxc://example/one">`: ":retry:",
 		`<img alt="&lt;img&gt;" src="https://invalid.example/photo">`:    "<img>",
+		`<table><tr><td><p>1</p></td><td> <b>2</b></td></tr></table>`:    "1\t 2",
 		`<table><caption>Amounts</caption><tr><td><p>1</p></td><td><p>2</p></td><td></td></tr><tfoot><tr><td>Total</td><td>3</td></tr></tfoot></table>`: "Amounts\n1\t2\t\nTotal\t3",
 		`<mx-reply><img data-mx-emoticon alt=":quoted:"></mx-reply><b>hello</b> <img data-mx-emoticon alt=":new:">`:                                     "hello :new:",
 	} {
@@ -398,6 +565,44 @@ func TestMatrixEmojiCaptionAndTableSections(t *testing.T) {
 		text, _, err := matrixTextToInline(content, true, nil, nil)
 		if err != nil || text != want {
 			t.Errorf("%s => %q (want %q), err=%v", html, text, want, err)
+		}
+	}
+}
+
+func TestMatrixSuperscriptsReachInline(t *testing.T) {
+	for _, tc := range []struct{ html, body, want string }{
+		{`2<sup>10</sup> rows`, "2^10 rows", "2¹⁰ rows"},
+		{`10<sup>-3</sup> g`, "10^-3 g", "10⁻³ g"},
+		{`4 m<sup>2</sup>`, "4 m²", "4 m²"},
+		{`CO<sub>2</sub>`, "CO2", "CO2"},
+		{`2<sup>n</sup>`, "2^n", "2^n"},
+		{`2<sup><b>1</b>0</sup>`, "2^10", "2¹⁰"},
+		{`2<sup>2<i>n</i></sup>`, "2^2n", "2^(2n)"},
+		{`2<sup>n+1</sup>`, "2^(n+1)", "2^(n+1)"},
+		{`2<sup>(n+1)/2</sup>`, "2^((n+1)/2)", "2^((n+1)/2)"},
+		{`2<sup>(n+1)</sup>`, "2^(n+1)", "2^(n+1)"},
+		{`note<sup>[1]</sup>`, "note[1]", "note^[1]"},
+		{`m<sup>²</sup> Acme<sup>™</sup>`, "m² Acme™", "m² Acme™"},
+		{`1<sup>º</sup> 2<sup>ⁿ</sup> 1<sup>ˢᵗ</sup>`, "1º 2ⁿ 1ˢᵗ", "1º 2ⁿ 1ˢᵗ"},
+		{`1<sup>ST</sup> 2<sup>nd</sup> 3<sup>rd</sup> n<sup>th</sup>`, "1ST 2nd 3rd nth", "1ST 2nd 3rd nth"},
+		{`<b>1</b><sup>st</sup>`, "1st", "1st"},
+		{`1<sup>er</sup> 1<sup>re</sup> 1<sup>ère</sup> 2<sup>ÈME</sup>`, "1er 1re 1ère 2ÈME", "1er 1re 1ère 2ÈME"},
+		{`e<sup>st</sup>`, "e^st", "e^(st)"},
+		{`Acme<sup>TM</sup> Acme<sup>℠</sup> Acme<sup>SM</sup> Acme<sup>©</sup>`, "AcmeTM Acme℠ AcmeSM Acme©", "AcmeTM Acme℠ AcmeSM Acme©"},
+		{`2<sup>2<sup>3</sup></sup>`, "2^(2^3)", "2^(2³)"},
+		{`2<sup>1<img alt="0"></sup>`, "2^10", "2^(10)"},
+		{`2<sup>3&nbsp;</sup>rows`, "2³ rows", "2³\u00a0rows"},
+		{"10<sup>\n-3\n</sup>g", "10^-3 g", "10\n⁻³\ng"},
+		{"2<sup>\n</sup>rows", "2 rows", "2\nrows"},
+		{`2<sup> 1 0 </sup>rows`, "2 1 0 rows", "2 ¹ ⁰ rows"},
+	} {
+		content := &event.MessageEventContent{MsgType: event.MsgText, Body: tc.body, Format: event.FormatHTML, FormattedBody: tc.html}
+		text, entities, err := matrixTextToInline(content, false, nil, nil)
+		if err != nil || text != tc.want {
+			t.Errorf("%s => %q (want %q), err=%v", tc.html, text, tc.want, err)
+		}
+		if strings.Contains(tc.html, "<sup><b>") && (len(entities) != 1 || entities[0].Kind != "TYPE_BOLD" || entities[0].Offset != 1 || entities[0].Length != 1) {
+			t.Errorf("bold exponent digit: %+v", entities)
 		}
 	}
 }
@@ -413,5 +618,33 @@ func TestMatrixTableAndEmojiSentToInline(t *testing.T) {
 	mustNoError(t)(err)
 	if len(b.inline.sends) != 1 || b.inline.sends[0].Text != "Build :failed:\nMon\tTue\n1\t20" {
 		t.Fatalf("sent %+v", b.inline.sends)
+	}
+}
+
+func TestMatrixEmotesSentToInline(t *testing.T) {
+	b := newThreadBridge(t)
+	msg := b.matrixReply("$wave", nil)
+	msg.ThreadRoot, msg.Content.RelatesTo = nil, nil
+	msg.Content.MsgType, msg.Content.Body = event.MsgEmote, "👋 waves @alice"
+	msg.Content.Format, msg.Content.FormattedBody = event.FormatHTML, "👋 <b>waves</b> @alice"
+	resp, err := b.HandleMatrixMessage(t.Context(), msg)
+	mustNoError(t)(err)
+	want := []sidecar.MessageEntityRecord{{Kind: "TYPE_BOLD", Offset: 3, Length: 5}}
+	if len(b.inline.sends) != 1 || b.inline.sends[0].Text != "👋 waves @alice" || !slices.Equal(b.inline.sends[0].Entities, want) {
+		t.Fatalf("sent %+v", b.inline.sends)
+	}
+	if resp.DB.Metadata.(*MessageMetadata).MediaHandled {
+		t.Fatal("text marked as media")
+	}
+}
+
+func TestMatrixEmoteEditSentToInline(t *testing.T) {
+	b := newThreadBridge(t)
+	edit := b.matrixReply("$edit", nil)
+	edit.Content = &event.MessageEventContent{MsgType: event.MsgEmote, Body: "smiles"}
+	edit.ThreadRoot.Metadata = &MessageMetadata{MatrixContent: &event.MessageEventContent{MsgType: event.MsgEmote, Body: "waves"}}
+	mustNoError(t)(b.HandleMatrixEdit(t.Context(), &bridgev2.MatrixEdit{MatrixEventBase: edit.MatrixEventBase, EditTarget: edit.ThreadRoot}))
+	if len(b.inline.edits) != 1 || b.inline.edits[0].Text != "smiles" || len(b.inline.edits[0].Entities) != 0 {
+		t.Fatalf("edits = %+v", b.inline.edits)
 	}
 }

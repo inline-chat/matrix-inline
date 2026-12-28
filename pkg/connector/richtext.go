@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
@@ -127,6 +128,65 @@ func rewriteLinkLabel(node *xhtml.Node, link string, messageLink func(string) st
 	}
 }
 
+var superscript = map[rune]rune{
+	'0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴',
+	'5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹',
+	'+': '⁺', '-': '⁻', '−': '⁻', '=': '⁼', '(': '⁽', ')': '⁾',
+	'™': '™', '®': '®', '℠': '℠', '©': '©',
+	'⁰': '⁰', '¹': '¹', '²': '²', '³': '³', '⁴': '⁴',
+	'⁵': '⁵', '⁶': '⁶', '⁷': '⁷', '⁸': '⁸', '⁹': '⁹',
+	'⁺': '⁺', '⁻': '⁻', '⁼': '⁼', '⁽': '⁽', '⁾': '⁾',
+	'ª': 'ª', 'º': 'º', '°': '°',
+	'ᵃ': 'ᵃ', 'ᵇ': 'ᵇ', 'ᶜ': 'ᶜ', 'ᵈ': 'ᵈ', 'ᵉ': 'ᵉ', 'ᶠ': 'ᶠ', 'ᵍ': 'ᵍ', 'ʰ': 'ʰ', 'ⁱ': 'ⁱ',
+	'ʲ': 'ʲ', 'ᵏ': 'ᵏ', 'ˡ': 'ˡ', 'ᵐ': 'ᵐ', 'ⁿ': 'ⁿ', 'ᵒ': 'ᵒ', 'ᵖ': 'ᵖ', '𐞥': '𐞥', 'ʳ': 'ʳ',
+	'ˢ': 'ˢ', 'ᵗ': 'ᵗ', 'ᵘ': 'ᵘ', 'ᵛ': 'ᵛ', 'ʷ': 'ʷ', 'ˣ': 'ˣ', 'ʸ': 'ʸ', 'ᶻ': 'ᶻ',
+	'ᴬ': 'ᴬ', 'ᴮ': 'ᴮ', 'ꟲ': 'ꟲ', 'ᴰ': 'ᴰ', 'ᴱ': 'ᴱ', 'ꟳ': 'ꟳ', 'ᴳ': 'ᴳ', 'ᴴ': 'ᴴ',
+	'ᴵ': 'ᴵ', 'ᴶ': 'ᴶ', 'ᴷ': 'ᴷ', 'ᴸ': 'ᴸ', 'ᴹ': 'ᴹ', 'ᴺ': 'ᴺ', 'ᴼ': 'ᴼ', 'ᴾ': 'ᴾ',
+	'ꟴ': 'ꟴ', 'ᴿ': 'ᴿ', '꟱': '꟱', 'ᵀ': 'ᵀ', 'ᵁ': 'ᵁ', 'ⱽ': 'ⱽ', 'ᵂ': 'ᵂ',
+}
+
+func superscriptRune(r rune) rune {
+	if unicode.IsSpace(r) {
+		return r
+	}
+	return superscript[r]
+}
+
+var bareSuperscript = regexp.MustCompile(`^(?:.|\([^()[\]{}]*\)|\[[^()[\]{}]*\]|\{[^()[\]{}]*\})$`)
+
+// Match the last rune already written followed by the suffix.
+var plainSuperscript = regexp.MustCompile(`(?is)^(?:.(?:th|tm|sm)|\p{Nd}(?:st|nd|rd|er|re|ère|ème))$`)
+
+// Choose one representation for the whole exponent, even across formatting.
+func superscriptPrefix(node *xhtml.Node, before string) (prefix string, raise bool) {
+	var text strings.Builder
+	raise = true
+	for child := range node.Descendants() {
+		// The walker renders image labels and nested powers independently.
+		if child.DataAtom == atom.Img || child.DataAtom == atom.Sup {
+			return "^(", false
+		}
+		if child.Type == xhtml.TextNode {
+			text.WriteString(child.Data)
+			if strings.ContainsFunc(child.Data, func(r rune) bool { return superscriptRune(r) == 0 }) {
+				raise = false
+			}
+		}
+	}
+	if raise {
+		return "", true
+	}
+	value := strings.TrimSpace(text.String())
+	last, _ := utf8.DecodeLastRuneInString(before)
+	if plainSuperscript.MatchString(string(last) + value) {
+		return "", false
+	}
+	if bareSuperscript.MatchString(value) {
+		return "^", false
+	}
+	return "^(", false
+}
+
 // matrixTextToInline walks the Matrix HTML tree directly. Markdown is not an
 // intermediate representation, so literal punctuation and nested entities survive.
 func matrixTextToInline(content *event.MessageEventContent, caption bool, resolve func(id.UserID) *int64, messageLink func(string) string) (string, []sidecar.MessageEntityRecord, error) {
@@ -138,6 +198,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 	if caption {
 		text = content.GetCaption()
 	}
+	raiseText := false
 	nodes := []*xhtml.Node{{Type: xhtml.TextNode, Data: text}}
 	if content.Format == event.FormatHTML && content.FormattedBody != "" && (!caption || text != "") {
 		if len(content.FormattedBody) > 1<<20 {
@@ -153,11 +214,30 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 	}
 	var body strings.Builder
 	units := int64(0)
-	write := func(value string) { body.WriteString(value); units += int64(utf16Length(value)) }
 	// Keep an initial paragraph inside its cell instead of breaking the row.
 	cellStart := int64(-1)
+	needsBreak := func() bool {
+		return units != cellStart && body.Len() > 0 && !strings.HasSuffix(body.String(), "\n")
+	}
+	// Wait for rendered content: comments and inline wrappers can hide a break.
+	pendingBreak := false
+	write := func(value string) int64 {
+		if pendingBreak {
+			if rest := strings.TrimLeft(value, " \t"); rest != "" {
+				if !strings.HasPrefix(rest, "\n") && needsBreak() {
+					body.WriteByte('\n')
+					units++
+				}
+				pendingBreak = false
+			}
+		}
+		start := units
+		body.WriteString(value)
+		units += int64(utf16Length(value))
+		return start
+	}
 	newline := func() {
-		if units != cellStart && body.Len() > 0 && !strings.HasSuffix(body.String(), "\n") {
+		if needsBreak() {
 			write("\n")
 		}
 	}
@@ -168,12 +248,17 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		next    int
 	}
 	var lists []openList
+	markerEnd := -1 // Where the last list marker ended: a collapsible title stays beside it.
 	var walk func(*xhtml.Node, int, bool, bool) error
 	walk = func(node *xhtml.Node, depth int, inPre, skipLinks bool) error {
 		if depth > 128 {
 			return fmt.Errorf("Matrix formatted text nesting is too deep")
 		}
 		if node.Type == xhtml.TextNode {
+			if raiseText {
+				write(strings.Map(superscriptRune, node.Data))
+				return nil
+			}
 			if node.Parent != nil && !inPre {
 				switch node.Parent.Data {
 				case "table", "thead", "tbody", "tfoot", "tr", "colgroup":
@@ -190,8 +275,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 					start, end := match[2], match[3]
 					if href := messageLink(node.Data[start:end]); href != "" && linkEnds.MatchString(node.Data[end:]) {
 						write(node.Data[last:start])
-						offset := units
-						write(href)
+						offset := write(href)
 						entities = append(entities, sidecar.MessageEntityRecord{Kind: "TYPE_TEXT_URL", Offset: offset, Length: units - offset, Value: &href})
 						last = end
 					}
@@ -224,8 +308,9 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			return nil
 		}
 		heading := len(tag) == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6'
-		block := heading || tag == "table" || tag == "caption" || tag == "tr" || tag == "p" || tag == "div" || tag == "blockquote" || tag == "li" || tag == "pre" || tag == "ul" || tag == "ol"
-		if block {
+		deferNestedBreak := tag == "hr" || tag == "details" || tag == "summary"
+		block := deferNestedBreak || heading || tag == "table" || tag == "caption" || tag == "tr" || tag == "p" || tag == "div" || tag == "blockquote" || tag == "li" || tag == "pre" || tag == "ul" || tag == "ol"
+		if block && (markerEnd < 0 || tag != "details" && tag != "summary" || strings.TrimSpace(body.String()[markerEnd:]) != "") {
 			newline()
 		}
 		attr := func(name string) string {
@@ -237,6 +322,8 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			return ""
 		}
 		switch tag {
+		case "hr":
+			write("---")
 		case "img":
 			// Inline has no embedded Matrix images. Keep the visible label
 			// as literal text, without resolving the image URL or parsing HTML.
@@ -266,16 +353,28 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 				} else {
 					write("• ")
 				}
+				markerEnd = body.Len()
 			}
 		}
-		start := units
-		entity := sidecar.MessageEntityRecord{Offset: start}
+		startByte, afterBlock := body.Len(), pendingBreak
+		entity := sidecar.MessageEntityRecord{Offset: units}
 		if heading {
 			entity.Kind = "TYPE_BOLD"
 		}
 		switch tag {
 		case "blockquote":
 			entity.Kind = "TYPE_BLOCKQUOTE"
+		case "sup":
+			prefix, raise := superscriptPrefix(node, body.String())
+			if raise {
+				raiseText = true
+				defer func() { raiseText = false }()
+			} else {
+				write(prefix)
+				if prefix == "^(" {
+					defer write(")")
+				}
+			}
 		case "b", "strong":
 			entity.Kind = "TYPE_BOLD"
 		case "i", "em":
@@ -327,27 +426,44 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		cells := 0
 		for child := node.FirstChild; child != nil; child = child.NextSibling {
 			previousStart := cellStart
+			if tag == "li" && units == entity.Offset && !inPre {
+				// Ignore Markdown's indentation until the item produces output.
+				if child.Type == xhtml.TextNode && strings.Trim(child.Data, " \t\r\n\f") == "" {
+					continue
+				}
+				if child.DataAtom == atom.P {
+					cellStart = units
+				}
+			}
 			if tag == "tr" && child.Type == xhtml.ElementNode && (child.Data == "th" || child.Data == "td") {
 				if cells > 0 {
 					write("\t")
 				}
 				cells++
-				cellStart = units
+				cellStart, pendingBreak = units, false
 			}
 			if err := walk(child, depth+1, inPre || tag == "pre", skipLinks || tag == "pre" || tag == "code" || tag == "a"); err != nil {
 				return err
 			}
 			cellStart = previousStart
 		}
-		entity.Length = units - start
+		// A separator emitted inside an inline wrapper belongs outside its entity.
+		if rest := strings.TrimLeft(body.String()[startByte:], " \t"); afterBlock && strings.HasPrefix(rest, "\n") {
+			entity.Offset = units - int64(utf16Length(rest)) + 1
+		}
+		entity.Length = units - entity.Offset
 		if entity.Kind != "" && entity.Length > 0 {
 			entities = append(entities, entity)
 			if len(entities) > 2048 {
 				return fmt.Errorf("Matrix formatted text has too many entities")
 			}
 		}
-		if block && tag != "tr" && node.NextSibling != nil {
-			newline()
+		if block && tag != "tr" {
+			if !deferNestedBreak && depth > 0 && node.NextSibling != nil {
+				newline()
+			} else {
+				pendingBreak = needsBreak()
+			}
 		}
 		if units > maxInlineTextUTF16Units {
 			return errInlineTextTooLong
@@ -563,21 +679,19 @@ const maxMatrixTextBytes = 28_000
 
 const matrixTextCutOffNotice = "\n\n… (message cut off, open Inline to read the rest)"
 
-// fitInlineTextForMatrix keeps converted text under maxMatrixTextBytes. It
-// drops the formatted body first and cuts the plain body only when that alone
-// is still too long.
-func fitInlineTextForMatrix(converted *bridgev2.ConvertedMessage) {
-	if converted == nil {
-		return
+// fitInlineTextForMatrix keeps converted text under maxMatrixTextBytes and
+// reports only cuts to the plain body. Dropping formatting alone still leaves
+// the complete text available for edits.
+func fitInlineTextForMatrix(content *event.MessageEventContent, actions string) bool {
+	if content == nil {
+		return false
 	}
-	for _, part := range converted.Parts {
-		if part != nil && part.Content != nil {
-			fitMatrixContentText(part.Content)
-		}
-	}
+	body := content.Body
+	fitMatrixContentText(content, actions)
+	return content.Body != body
 }
 
-func fitMatrixContentText(content *event.MessageEventContent) bool {
+func fitMatrixContentText(content *event.MessageEventContent, actions string) bool {
 	if jsonStringLen(content.Body)+jsonStringLen(content.FormattedBody) <= maxMatrixTextBytes {
 		return false
 	}
@@ -586,7 +700,7 @@ func fitMatrixContentText(content *event.MessageEventContent) bool {
 	if jsonStringLen(content.Body) <= maxMatrixTextBytes {
 		return true
 	}
-	budget := maxMatrixTextBytes - jsonStringLen(matrixTextCutOffNotice)
+	budget := maxMatrixTextBytes - jsonStringLen(matrixTextCutOffNotice) - jsonStringLen(actions)
 	used, cut := 0, 0
 	for offset, r := range content.Body {
 		size := jsonRuneLen(r, utf8.RuneLen(r))
@@ -596,11 +710,7 @@ func fitMatrixContentText(content *event.MessageEventContent) bool {
 		used += size
 		cut = offset + utf8.RuneLen(r)
 	}
-	lastLine := strings.LastIndexByte(content.Body[:cut], '\n') + 1
-	if line := content.Body[lastLine:]; len(line) > 10 && line[0] == '[' && line[9:11] == "] " && validButtonCode(line[1:9]) {
-		cut = lastLine
-	}
-	content.Body = strings.TrimRightFunc(content.Body[:cut], func(r rune) bool { return r == ' ' || r == '\n' || r == '\t' }) + matrixTextCutOffNotice
+	content.Body = strings.TrimRightFunc(content.Body[:cut], func(r rune) bool { return r == ' ' || r == '\n' || r == '\t' }) + matrixTextCutOffNotice + actions
 	return true
 }
 
