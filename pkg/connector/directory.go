@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
+	"go.mau.fi/util/exslices"
 	"maunium.net/go/mautrix/bridgev2"
 )
 
@@ -97,18 +98,16 @@ func (ic *InlineClient) SearchUsers(ctx context.Context, query string) ([]*bridg
 		return nil, inlineRespError(fmt.Errorf("Inline people search failed: %w", err))
 	}
 	// Only source-account results are exposed. The shared ghost cache is never a directory.
-	seen := make(map[int64]bool)
-	result := make([]*bridgev2.ResolveIdentifierResponse, 0, min(len(page.Users), int(limit)))
-	for _, user := range page.Users {
-		if user.UserID <= 0 || seen[user.UserID] {
+	users := exslices.DeduplicateUnsortedFunc(page.Users, func(user sidecar.UserRecord) int64 {
+		return user.UserID
+	})
+	result := make([]*bridgev2.ResolveIdentifierResponse, 0, len(users))
+	for _, user := range users {
+		if user.UserID <= 0 {
 			continue
 		}
-		seen[user.UserID] = true
 		ic.cacheUsers([]sidecar.UserRecord{user})
 		result = append(result, &bridgev2.ResolveIdentifierResponse{UserID: makeUserID(strconv.FormatInt(user.UserID, 10)), UserInfo: ic.userInfoFromRecord(user)})
-		if len(result) == int(limit) {
-			break
-		}
 	}
 	return result, nil
 }
