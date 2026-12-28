@@ -429,6 +429,11 @@ Matrix permanently refuses the message or edit. Lifting the block doesn't
 normally bring a skipped message back, but a later history sync or resync can.
 A later read can cover a skipped message.
 
+Before skipping a message that Matrix answers with `M_FORBIDDEN`, the bridge
+checks that the homeserver still lets it act for the sender. If not, for example
+because the registration was made again with a different user pattern, no room
+would take the message. It then waits and arrives once that is corrected.
+
 An update for a message that is no longer in history, or a profile update for a
 user not in durable state, has nothing to project and is acknowledged. So is an
 event type from a newer adapter that this connector doesn't know; it is logged

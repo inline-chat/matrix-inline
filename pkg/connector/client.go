@@ -327,20 +327,6 @@ func (ic *InlineClient) IsLoggedIn() bool {
 	return ic.loggedIn
 }
 
-func (ic *InlineClient) LogoutRemote(ctx context.Context) {
-	ic.Disconnect()
-	if err := ic.Sidecar.Logout(ctx); err != nil {
-		ic.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to revoke and clear Inline sidecar session during logout")
-	}
-	ic.setLoggedIn(false)
-	if meta, ok := ic.UserLogin.Metadata.(*UserLoginMetadata); ok {
-		meta.SessionInvalidated = true
-		if err := ic.UserLogin.Save(ctx); err != nil {
-			ic.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to save Inline logout state")
-		}
-	}
-}
-
 func (ic *InlineClient) IsThisUser(ctx context.Context, userID networkid.UserID) bool {
 	if parsed, err := parseInlineUserID(string(userID)); err == nil {
 		userID = makeUserID(strconv.FormatInt(parsed, 10))
@@ -1425,7 +1411,7 @@ func (ic *InlineClient) shouldProjectChat(ctx context.Context, chatID int64, ref
 	if err != nil {
 		return false, err
 	}
-	return ic.projectsTo(ctx, place, dialog), nil
+	return ic.projectsTo(ctx, place, dialog)
 }
 
 func (ic *InlineClient) skipHiddenChatEvent(ctx context.Context, chatID int64, refresh bool, eventType string) (bool, error) {
@@ -4029,11 +4015,11 @@ func (ic *InlineClient) deliverInlineMessage(ctx context.Context, place chatPlac
 	evt.PortalKey = place.key
 	evt.TransactionID, _ = ic.pendingEcho(place, msg)
 	evt.CreatePortal = !place.threaded()
-	var sendErr error
+	var refused matrixSendFailure
 	var room id.RoomID
 	evt.PreHandleFunc = func(_ context.Context, portal *bridgev2.Portal) { room = portal.MXID }
 	evt.MutateContextFunc = func(ctx context.Context) context.Context {
-		return context.WithValue(ctx, matrixSendErrorKey{}, &sendErr)
+		return context.WithValue(ctx, matrixSendErrorKey{}, &refused)
 	}
 	if evt.ConvertMessageFunc == nil {
 		evt.ConvertMessageFunc = ic.convertForPlace(place, &echoPending)
@@ -4046,7 +4032,7 @@ func (ic *InlineClient) deliverInlineMessage(ctx context.Context, place chatPlac
 	evt.HandleExistingFunc = func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data sidecar.MessageRecord) (bridgev2.UpsertResult, error) {
 		res, err := upsert(ctx, portal, intent, existing, data)
 		for _, edit := range res.SubEvents {
-			sendErr = eventHandlingResultError("edit", portal.Internal().HandleRemoteEvent(ctx, ic.UserLogin, edit.GetType(), edit))
+			refused = matrixSendFailure{eventHandlingResultError("edit", portal.Internal().HandleRemoteEvent(ctx, ic.UserLogin, edit.GetType(), edit)), intent}
 		}
 		res.SubEvents = nil
 		return res, err
@@ -4056,12 +4042,12 @@ func (ic *InlineClient) deliverInlineMessage(ctx context.Context, place chatPlac
 	if result.Queued {
 		return result, false
 	}
-	if sendErr != nil {
-		if matrixRefusedForGood(sendErr) {
-			ic.reportRefusedMessage(ctx, room, msg, sendErr)
+	if refused.err != nil {
+		if matrixRefusedForGood(refused.err) && !refused.inEveryRoom(ctx) {
+			ic.reportRefusedMessage(ctx, room, msg, refused.err)
 			return bridgev2.EventHandlingResultIgnored, false
 		}
-		return bridgev2.EventHandlingResultFailed.WithError(sendErr), false
+		return bridgev2.EventHandlingResultFailed.WithError(refused.err), false
 	}
 	if !historyDeliveryAccepted(result) || echoPending {
 		return result, echoPending

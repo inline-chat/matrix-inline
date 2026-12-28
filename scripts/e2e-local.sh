@@ -795,6 +795,44 @@ function live_restart_check {
 	echo "Live Inline adapter restart check passed."
 }
 
+# The bridge asks whoami to tell a person refused by one room from one its
+# registration doesn't cover. Synapse must refuse the message in both cases, and
+# whoami only in the second.
+function fixture_check_refusals {
+	local token=$1 room=$2 text=$3
+	local room_path other as_token ghost uncovered user
+	echo "==> Checking how Synapse refuses a banned and an uncovered person"
+	room_path="/_matrix/client/v3/rooms/$(uri_encode "${room}")"
+	as_token=$(registration_value as_token)
+	ghost=$(matrix_auth_json "${token}" GET "${room_path}/messages?dir=b&limit=50" |
+		jq -er --arg text "${text}" '[.chunk[] | select(.content.body == $text)][0].sender')
+	uncovered="@uncovered:${SERVER_NAME}"
+	other=$(curl -fsS -X POST -H "Authorization: Bearer ${as_token}" -H "Content-Type: application/json" \
+		-d "$(jq -nc --arg user "${ghost}" '{preset:"private_chat",invite:[$user]}')" \
+		"${HOMESERVER_ADDRESS}/_matrix/client/v3/createRoom" | jq -er .room_id)
+	room_path="/_matrix/client/v3/rooms/$(uri_encode "${other}")"
+	curl -fsS -X POST -H "Authorization: Bearer ${as_token}" -H "Content-Type: application/json" \
+		-d "$(jq -nc --arg user "${ghost}" '{user_id:$user}')" "${HOMESERVER_ADDRESS}${room_path}/ban" >/dev/null
+	for user in "${ghost}" "${uncovered}"; do
+		fixture_as_status "${as_token}" "${user}" PUT "${room_path}/send/m.room.message/refusal$(date +%s)" 403 '{"msgtype":"m.text","body":"refused"}'
+	done
+	fixture_as_status "${as_token}" "${ghost}" GET "/_matrix/client/v3/account/whoami" 200
+	fixture_as_status "${as_token}" "${uncovered}" GET "/_matrix/client/v3/account/whoami" 403
+}
+
+function fixture_as_status {
+	local as_token=$1 user=$2 method=$3 path=$4 want=$5 body=${6:-}
+	local response status
+	response=$(curl -sS -w '\n%{http_code}' -X "${method}" -H "Authorization: Bearer ${as_token}" \
+		-H "Content-Type: application/json" ${body:+-d "${body}"} \
+		"${HOMESERVER_ADDRESS}${path}?user_id=$(uri_encode "${user}")")
+	status=${response##*$'\n'}
+	if [[ "${status}" != "${want}" ]] || { [[ "${want}" == 403 ]] && ! grep -q '"M_FORBIDDEN"' <<<"${response}"; }; then
+		echo "Synapse answered ${method} ${path} as ${user} with ${response}, want ${want}" >&2
+		exit 1
+	fi
+}
+
 function fixture_check {
 	SIDECAR_MODE=fixture
 	require_live_commands
@@ -838,6 +876,8 @@ function fixture_check {
 	fi
 	fixture_push_message 101 "${inbound_text}"
 	wait_for_room_message_body "${token}" "${dm_room}" "${inbound_text}"
+
+	fixture_check_refusals "${token}" "${dm_room}" "${inbound_text}"
 
 	echo "==> Checking command privacy in a separate fixture management room"
 	local privacy_room visibility_path

@@ -177,6 +177,7 @@ func (ic *InlineConnector) Start(ctx context.Context) error {
 	if err := validatePortalEventDelivery(ic.br.Config); err != nil {
 		return err
 	}
+	go ic.retryLogouts(ic.br.BackgroundCtx)
 	return nil
 }
 

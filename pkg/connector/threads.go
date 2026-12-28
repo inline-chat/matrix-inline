@@ -303,25 +303,57 @@ func (ic *InlineClient) projectDialog(ctx context.Context, dialog sidecar.Dialog
 	if err != nil {
 		return place, false, err
 	}
-	return place, ic.projectsTo(ctx, place, &dialog), nil
+	project, err := ic.projectsTo(ctx, place, &dialog)
+	return place, project, err
 }
 
 // projectsTo applies the hidden chat and DM settings to a placed chat. A thread
 // follows its parent's settings, which placing it already checked. dialog is nil
-// for a chat Inline knows nothing about.
-func (ic *InlineClient) projectsTo(ctx context.Context, place chatPlace, dialog *sidecar.DialogRecord) bool {
+// for a chat that isn't in the account's chat list.
+func (ic *InlineClient) projectsTo(ctx context.Context, place chatPlace, dialog *sidecar.DialogRecord) (bool, error) {
 	switch {
 	case place.threaded():
-		return true
+		return true, nil
 	case place.waiting:
-		return false
+		return false, nil
 	case place.unlisted && ic.effectiveHiddenDialogsPolicy() != hiddenDialogsInclude:
-		return false
+		return false, nil
 	case dialog == nil:
-		return true
+		return ic.projectsUnlisted(ctx, place.key)
 	default:
-		return ic.shouldProjectDialog(ctx, *dialog)
+		return ic.shouldProjectDialog(ctx, *dialog), nil
 	}
+}
+
+// projectsUnlisted decides for a chat without a chat list entry. Of those, only
+// a reply room is known not to be a DM.
+func (ic *InlineClient) projectsUnlisted(ctx context.Context, key networkid.PortalKey) (bool, error) {
+	if !ic.bridgeReady() {
+		return true, nil
+	}
+	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, key)
+	if err != nil {
+		return false, fmt.Errorf("look up Inline reply room: %w", err)
+	}
+	if portal == nil || portal.MXID == "" {
+		return true, nil
+	}
+	meta, _ := portal.Metadata.(*PortalMetadata)
+	if meta == nil || (!meta.Opened && meta.InlineParentMessageID == nil) {
+		return true, nil
+	}
+	if ic.dmOnly {
+		return false, nil
+	}
+	if !meta.Opened || ic.effectiveHiddenDialogsPolicy() == hiddenDialogsInclude {
+		return true, nil
+	}
+	// As in shouldProjectDialog, leaving ends the one-room exception.
+	joined, err := ic.isReplyRoomMember(ctx, portal.MXID)
+	if err != nil {
+		return false, fmt.Errorf("check membership of Inline reply room: %w", err)
+	}
+	return joined, nil
 }
 
 // isReplyThread also asks Inline, for a room with no saved parent.
