@@ -8,7 +8,7 @@ adapter accepts `X-Inline-Protocol-Version: 8` on bare `/rpc/*` requests and
 checks the versioned envelope on `/rpc`. Use `/health` to check the process.
 `/status` and account RPCs need the login namespace. Use the
 [account probe](smoke-test.md#local-checks) to supply it privately.
-The paired update adds thread and chat lookups, pins,
+The paired update adds thread, chat and participant group lookups, pins,
 acks, bot button presses, history clears and a typed child-thread refusal.
 
 Back up both databases before upgrading. Native client structure and directory
@@ -178,6 +178,10 @@ Creation types are `thread` (ordinary private chat), `private_channel`, and
 `public_channel`. Workspace channel types require this login's Inline workspace
 as the parent. Source permissions decide creation and participant access.
 Native child creation and true group-DM creation are not advertised.
+
+If you remove someone who has thread access through a group, the bridge
+leaves Inline unchanged and names the groups to remove them from in Inline.
+It tries to add them back to the Matrix room because they still have access.
 
 Deleting a thread or channel room from Matrix deletes it in Inline for every
 participant, so rooms offer only "delete for everyone". A "delete for me"

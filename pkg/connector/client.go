@@ -966,10 +966,19 @@ func (ic *InlineClient) HandleMatrixMembership(ctx context.Context, msg *bridgev
 			UserID: userID,
 		})
 	case bridgev2.Kick, bridgev2.RevokeInvite:
-		err = ic.Sidecar.RemoveChatParticipant(ctx, sidecar.RemoveChatParticipantRequest{
-			ChatID: chatID,
-			UserID: userID,
-		})
+		request := sidecar.RemoveChatParticipantRequest{ChatID: chatID, UserID: userID}
+		// Removing a direct entry can succeed while a group still grants access.
+		groups, lookupErr := ic.Sidecar.ParticipantGroups(ctx, request)
+		if lookupErr != nil {
+			return nil, inlineMutationError(actionChat, lookupErr)
+		}
+		if len(groups) > 0 {
+			if joinErr := ghost.Intent.EnsureJoined(ctx, msg.Portal.MXID); joinErr != nil {
+				zerolog.Ctx(ctx).Warn().Err(joinErr).Msg("Failed to restore Inline group member in Matrix")
+			}
+			return nil, groupMemberError(ghost.Name, groups)
+		}
+		err = ic.Sidecar.RemoveChatParticipant(ctx, request)
 	case bridgev2.AcceptInvite, bridgev2.ProfileChange:
 		return &bridgev2.MatrixMembershipResult{}, nil
 	default:
