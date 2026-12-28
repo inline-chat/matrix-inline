@@ -1480,13 +1480,14 @@ func (ic *InlineClient) syncDialogs(ctx context.Context, refreshLive bool) error
 		var err error
 		if refreshLive && cursor == "" {
 			page, err = ic.Sidecar.Dialogs(ctx, request)
+			remainingRPCs--
 		} else {
+			// Cached pages only read the adapter's store.
 			page, err = ic.Sidecar.CachedDialogs(ctx, request)
 		}
 		if err != nil {
 			return err
 		}
-		remainingRPCs--
 		pages++
 		ic.cacheUsers(page.Users)
 

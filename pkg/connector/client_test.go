@@ -578,6 +578,48 @@ func TestDialogSyncUsesOneLiveSnapshotThenCachedPages(t *testing.T) {
 	}
 }
 
+func TestDialogSyncDeliversMissedMessageWith4445Chats(t *testing.T) {
+	b := newThreadBridge(t)
+	// Keep all 45 thread lookups on the last page so the next scan starts at chat 7.
+	dialog := b.inline.dialogs[7]
+	dialog.LastMessageID = int64Ptr(12)
+	b.inline.messages[7] = []sidecar.MessageRecord{textMessage(7, 12, 200)}
+	b.inline.dialogs[7] = dialog
+	for chatID := int64(8); chatID <= 4451; chatID++ {
+		d := sidecar.DialogRecord{ChatID: chatID}
+		if chatID <= 4451-dialogSyncRPCBudget {
+			d.StructureKnown = true
+			d.PeerUserID = &chatID
+		}
+		b.rememberDialog(d)
+		b.inline.dialogs[chatID] = d
+	}
+
+	must := mustNoError(t)
+	syncAndCountLookups := func() int {
+		must(b.syncDialogs(t.Context(), true))
+		lookups := 0
+		for _, call := range b.inline.takeCalls() {
+			if call == "/rpc/chat/reply-thread-anchor" {
+				lookups++
+			}
+		}
+		return lookups
+	}
+	if got := syncAndCountLookups(); got != dialogSyncRPCBudget-1 {
+		t.Errorf("first sync made %d thread lookups, want %d after one live refresh", got, dialogSyncRPCBudget-1)
+	}
+	if sent := b.matrix.out.take(); len(sent) != 0 {
+		t.Errorf("got %v with no requests left for history", sent)
+	}
+	if got := syncAndCountLookups(); got != 1 {
+		t.Errorf("second sync made %d thread lookups, want 1", got)
+	}
+	if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].message == nil || sent[0].message.Body != "7/12" {
+		t.Errorf("got %v, want missed message 7/12", sent)
+	}
+}
+
 func TestReplayReconciliationUsesOneLiveSnapshotThenCachedPages(t *testing.T) {
 	liveCalls := 0
 	cachedCalls := 0
