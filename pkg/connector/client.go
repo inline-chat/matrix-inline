@@ -920,7 +920,7 @@ func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.
 	}()
 	name := strings.TrimSpace(msg.Content.Name)
 	if name == "" {
-		return false, fmt.Errorf("Inline thread names cannot be empty")
+		return false, unsupportedMatrixOperation(errors.New("Inline thread names cannot be empty"))
 	}
 	chatID, err := chatIDFromPortal(msg.Portal)
 	if err != nil {
@@ -939,7 +939,7 @@ func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.
 	}
 	title := strings.TrimSpace(rest)
 	if title == "" {
-		return false, fmt.Errorf("Inline thread names cannot be empty")
+		return false, unsupportedMatrixOperation(errors.New("Inline thread names cannot be empty"))
 	}
 	if err := ic.Sidecar.UpdateChatInfo(ctx, sidecar.UpdateChatInfoRequest{ChatID: chatID, Title: &title}); err != nil {
 		return false, inlineMutationError(actionChat, err)

@@ -38,7 +38,7 @@ func (ic *InlineClient) allowRoomActions(members *bridgev2.ChatMemberList) {
 		changed := previous != nil && previous(pl)
 		// Matrix only lets someone remove members below their own level.
 		level := pl.UsersDefault + 1
-		if level >= min(pl.Ban(), pl.StateDefault()) {
+		if level >= min(pl.Ban(), pl.StateDefault()) || level == pl.Redact() {
 			return changed
 		}
 		for eventType, required := range pl.Events {

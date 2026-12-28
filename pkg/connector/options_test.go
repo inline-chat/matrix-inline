@@ -258,25 +258,25 @@ func TestRoomActionLevels(t *testing.T) {
 }
 
 func TestRoomActionLevelLimits(t *testing.T) {
-	ctx := t.Context()
 	ic, _, _ := workspaceLevelClient(t)
-	login := ic.UserLogin
+	ctx, login := t.Context(), ic.UserLogin
 	group := ic.chatInfoForCreatedChat(ctx, &sidecar.CreatedChat{ChatID: 9}, []networkid.UserID{"2"})
 	for _, tc := range []struct {
-		usersDefault, ban, wantUser, wantAction int
+		usersDefault, ban, redact, wantUser, wantAction int
 	}{
-		{0, 50, 1, 1},
-		{5, 50, 6, 6},
-		{0, 25, 1, 1},
-		{49, 50, 49, 50},
-		{49, 60, 49, 50},
-		{24, 25, 24, 50},
+		{0, 50, 50, 1, 1},
+		{5, 50, 50, 6, 6},
+		{0, 25, 50, 1, 1},
+		{49, 50, 50, 49, 50},
+		{49, 60, 60, 49, 50},
+		{24, 25, 50, 24, 50},
+		{0, 50, 1, 0, 50},
 	} {
-		pl := &event.PowerLevelsEventContent{Users: map[id.UserID]int{login.Bridge.Bot.GetMXID(): 100}, UsersDefault: tc.usersDefault, BanPtr: &tc.ban}
+		pl := &event.PowerLevelsEventContent{Users: map[id.UserID]int{login.Bridge.Bot.GetMXID(): 100}, UsersDefault: tc.usersDefault, BanPtr: &tc.ban, RedactPtr: &tc.redact}
 		group.Members.PowerLevels.Apply("", pl)
 		user, name, kick := pl.GetUserLevel(login.UserMXID), pl.GetEventLevel(event.StateRoomName), pl.Kick()
 		if user != tc.wantUser || name != tc.wantAction || kick != tc.wantAction {
-			t.Errorf("default %d, ban %d: user = %d, name = %d, kick = %d", tc.usersDefault, tc.ban, user, name, kick)
+			t.Errorf("default %d, ban %d, redact %d: user = %d, name = %d, kick = %d", tc.usersDefault, tc.ban, tc.redact, user, name, kick)
 		}
 	}
 
@@ -322,13 +322,10 @@ func TestRefusedRoomActionsAreUndone(t *testing.T) {
 	dialog.Emoji = stringPtr("🚀")
 	ic.dialogs[8] = dialog
 	portal.Name, portal.NameSet = "🚀 Launch", true
+	msg := &bridgev2.MatrixRoomName{IsStateRequest: true}
+	msg.Portal, msg.Content = portal, &event.RoomNameEventContent{Name: "Renamed"}
 	t.Run("state-request", func(t *testing.T) {
-		changed, err := ic.HandleMatrixRoomName(ctx, &bridgev2.MatrixRoomName{
-			MatrixEventBase: bridgev2.MatrixEventBase[*event.RoomNameEventContent]{
-				Portal: portal, Content: &event.RoomNameEventContent{Name: "Renamed"},
-			},
-			IsStateRequest: true,
-		})
+		changed, err := ic.HandleMatrixRoomName(ctx, msg)
 		if err == nil || changed || !portal.NameSet || m.name != "" {
 			t.Errorf("state request: changed = %v, err = %v, sent name = %q, name set = %v", changed, err, m.name, portal.NameSet)
 		}
@@ -338,16 +335,19 @@ func TestRefusedRoomActionsAreUndone(t *testing.T) {
 			delete(ic.dialogs, 8)
 		}
 		m.name = ""
-		changed, err := ic.HandleMatrixRoomName(ctx, &bridgev2.MatrixRoomName{
-			MatrixEventBase: bridgev2.MatrixEventBase[*event.RoomNameEventContent]{
-				Portal: portal, Content: &event.RoomNameEventContent{Name: name},
-			},
-		})
+		msg.IsStateRequest, msg.Content.Name = false, name
+		changed, err := ic.HandleMatrixRoomName(ctx, msg)
+		if name == "" || name == "🚀" {
+			status := bridgev2.WrapErrorInStatus(err)
+			message := status.ToMSSEvent(&bridgev2.MessageStatusEventInfo{}).Message
+			if !status.SendNotice || !status.IsCertain || status.Status != event.MessageStatusFail || message != "Inline thread names cannot be empty" {
+				t.Errorf("rename to %q: status = %s, notice = %v, message = %q", name, status.Status, status.SendNotice, message)
+			}
+		}
 		if err == nil || changed || !portal.NameSet || m.name != "🚀 Launch" {
 			t.Errorf("rename to %q: changed = %v, err = %v, restored = %q/%v", name, changed, err, m.name, portal.NameSet)
 		}
 	}
-
 	ic.dialogs[8] = dialog
 	ghost, err := ic.UserLogin.Bridge.GetGhostByID(ctx, "7")
 	if err != nil {
