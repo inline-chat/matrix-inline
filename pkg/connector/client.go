@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -4014,7 +4015,7 @@ func convertInlineMessageEdit(ctx context.Context, portal *bridgev2.Portal, inte
 		return nil, fmt.Errorf("Inline edit target belongs to another chat or login")
 	}
 	metadata, _ := existing[0].Metadata.(*MessageMetadata)
-	if metadata != nil && inlineRevisionIsStale(metadata, data) {
+	if inlineRevisionIsStale(metadata, data) {
 		return &bridgev2.ConvertedEdit{}, nil
 	}
 	converted := reuseInlineMedia(existing[0], data)
@@ -4037,11 +4038,24 @@ func convertInlineMessageEdit(ctx context.Context, portal *bridgev2.Portal, inte
 	setInlineMessageFingerprint(converted, data)
 	// Compare mentions before ToEditPart overwrites the saved content.
 	var added *event.Mentions
-	if mentions := converted.Parts[0].Content.Mentions; metadata != nil && metadata.MatrixContent != nil && mentions != nil {
+	if metadata != nil && metadata.MatrixContent != nil {
+		mentions := converted.Parts[0].Content.Mentions
 		added = &event.Mentions{}
 		for _, userID := range mentions.UserIDs {
 			if !metadata.MatrixContent.Mentions.Has(userID) {
 				added.Add(userID)
+			}
+		}
+		// bridgev2 mentions the reply target's sender after we save the content.
+		if len(added.UserIDs) > 0 && existing[0].ReplyTo.MessageID != "" {
+			target, err := portal.Bridge.DB.Message.GetFirstOrSpecificPartByID(ctx, portal.Receiver, existing[0].ReplyTo)
+			if err != nil {
+				return nil, fmt.Errorf("get reply target for Inline edit: %w", err)
+			}
+			if target != nil {
+				added.UserIDs = slices.DeleteFunc(added.UserIDs, func(userID id.UserID) bool {
+					return userID == target.SenderMXID
+				})
 			}
 		}
 	}

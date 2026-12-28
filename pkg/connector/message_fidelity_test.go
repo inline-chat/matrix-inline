@@ -109,25 +109,43 @@ func TestInlineMentionsDoNotEscalateBroadcastOrUnknownIdentities(t *testing.T) {
 
 func TestInlineEditOnlyNotifiesNewMentions(t *testing.T) {
 	br, login, _ := testBridgeLogin(t)
-	portal := testPortal("7")
-	portal.Bridge, portal.Receiver = br, login.ID
-	mentioned := true
+	login.Client = &InlineClient{UserLogin: login, AccountID: "42"}
+	portal, err := br.GetPortalByKey(t.Context(), networkid.PortalKey{ID: "7", Receiver: login.ID})
+	mustNoError(t)(err)
+	target := &database.Message{
+		ID: makeMessageID(7, 10), Room: portal.PortalKey, MXID: "$target",
+		SenderID: "42", SenderMXID: login.UserMXID, Metadata: &MessageMetadata{},
+	}
+	mustNoError(t)(br.DB.Ghost.Insert(t.Context(), &database.Ghost{ID: target.SenderID}))
+	mustNoError(t)(br.DB.Message.Insert(t.Context(), target))
+	other := &database.Message{
+		ID: makeMessageID(7, 9), Room: portal.PortalKey, MXID: "$other",
+		SenderID: "44", SenderMXID: "@other:example.org", Metadata: &MessageMetadata{},
+	}
+	mustNoError(t)(br.DB.Ghost.Insert(t.Context(), &database.Ghost{ID: other.SenderID}))
+	mustNoError(t)(br.DB.Message.Insert(t.Context(), other))
 	source := sidecar.MessageRecord{
 		ChatID: 7, MessageID: 11, SenderID: 43,
-		Content:  sidecar.MessageContent{Type: "text", Text: "Please review @team"},
-		Metadata: sidecar.MessageMetadata{Mentioned: &mentioned},
+		Content: sidecar.MessageContent{Type: "text", Text: "Please review Alice"},
+		Metadata: sidecar.MessageMetadata{Entities: []sidecar.MessageEntityRecord{
+			{Kind: "TYPE_MENTION", Offset: 14, Length: 5, UserID: fidelityInt(42)},
+		}},
 	}
 	for _, test := range []struct {
 		name     string
 		previous *event.MessageEventContent
+		replyTo  networkid.MessageID
 		notify   bool
 	}{
-		{"added", &event.MessageEventContent{Body: "Please review"}, true},
-		{"retained", &event.MessageEventContent{Body: "@team", Mentions: &event.Mentions{UserIDs: []id.UserID{login.UserMXID}}}, false},
-		{"no saved content", nil, false},
+		{"added", &event.MessageEventContent{Body: "Please review"}, "", true},
+		{"retained", &event.MessageEventContent{Body: "Alice", Mentions: &event.Mentions{UserIDs: []id.UserID{login.UserMXID}}}, "", false},
+		{"reply to someone else", &event.MessageEventContent{Body: "Please review"}, other.ID, true},
+		{"reply to mentioned user", &event.MessageEventContent{Body: "Please review"}, target.ID, false},
+		{"no saved content", nil, "", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			row := &database.Message{ID: makeMessageID(7, 11), Room: portal.PortalKey, Metadata: &MessageMetadata{MatrixContent: test.previous}}
+			row.ReplyTo.MessageID = test.replyTo
 			edit, err := convertInlineMessageEdit(t.Context(), portal, nil, []*database.Message{row}, source)
 			if err != nil || len(edit.ModifiedParts) != 1 {
 				t.Fatalf("converted edit = %+v, %v", edit, err)
