@@ -38,7 +38,7 @@ func (ic *InlineClient) allowRoomActions(members *bridgev2.ChatMemberList) {
 		changed := previous != nil && previous(pl)
 		// Matrix only lets someone remove members below their own level.
 		level := max(pl.UsersDefault+1, 0)
-		if level >= min(pl.Ban(), pl.StateDefault()) || level == pl.Redact() {
+		if level >= min(pl.Ban(), pl.StateDefault()) || level == pl.Redact() || level == pl.EventsDefault || level == pl.Invite() {
 			return changed
 		}
 		for eventType, required := range pl.Events {
@@ -47,6 +47,12 @@ func (ic *InlineClient) allowRoomActions(members *bridgev2.ChatMemberList) {
 			}
 		}
 		bot, user := ic.UserLogin.Bridge.Bot.GetMXID(), ic.UserLogin.UserMXID
+		for other, current := range pl.Users {
+			// Someone an admin placed between the two levels would gain both actions.
+			if other != bot && other != user && current >= level && current < max(pl.Kick(), pl.GetEventLevel(event.StateRoomName)) {
+				return changed
+			}
+		}
 		levels := bridgev2.PowerLevelOverrides{Events: map[event.Type]int{event.StateRoomName: level}, Kick: &level}
 		changed = levels.Apply(bot, pl) || changed
 		current := pl.GetUserLevel(user)

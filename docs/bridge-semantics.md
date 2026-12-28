@@ -2,7 +2,8 @@
 
 ## Upgrading
 
-Upgrade the **Go bridge and Rust adapter together** from protocol 7 to **8**.
+Upgrade the **Go bridge and Rust adapter together** to protocol **8**. Release
+0.3.1 uses 6.
 Use the [pinned Inline client revision](../.github/workflows/ci.yml). The local
 adapter accepts `X-Inline-Protocol-Version: 8` on bare `/rpc/*` requests and
 checks the versioned envelope on `/rpc`. Use `/health` to check the process.
@@ -83,10 +84,12 @@ default (normally 1), enough to rename the room and remove ordinary members. A
 login set by hand to any level below the room default stays there. Existing
 rooms get this at their next sync, hidden ones once bridged again or when a
 workspace role changes. Syncs also reset hand-set levels for renaming and
-removing. A room where that level would also allow bans, other room settings or
-deleting other people's messages keeps its levels. Workspace admins and owners
-listed as participants are at 50, so remove them in Inline. If Inline refuses a
-change, the bridge restores the name or the removed person at once.
+removing. A room keeps its levels if that one would also allow bans, other room
+settings, deleting other people's messages, or posting or inviting that an admin
+had limited. It also keeps them if someone else has a level in between, as they
+would gain the same rights. Workspace admins and owners listed as participants
+are at 50, so remove them in Inline. If Inline refuses a change, the bridge
+restores the name or the removed person at once.
 
 Existing rooms previously classified as group DMs require an explicit repair:
 
@@ -339,10 +342,10 @@ chunks. A rotated photo keeps an orientation-only EXIF block, which Inline
 applies. HEIC, AVIF, WebP, BMP and TIFF are converted to JPEG (PNG when
 transparent), upright and with the source's colour profile, by decoders built
 into the bridge (WebAssembly; no system libraries needed). Matrix images and
-files with an image type go as photos unless their width and height add up to
-more than 15,000 pixels or one side is more than 20 times the other. In either
-case the bridge sends the stripped or converted image as a file. GIFs, SVGs,
-images that need conversion and exceed 50 megapixels, and anything that fails
+files with an image type go as photos unless they are over 40 MB, their width
+and height add up to more than 15,000 pixels, or one side is more than 20 times
+the other. In those cases the bridge sends the stripped or converted image as a
+file. GIFs, SVGs, images that need conversion and exceed 50 megapixels, and anything that fails
 to decode go as files unchanged.
 
 Inline only takes MP4 videos. A Matrix video with the type `video/mp4`, or with

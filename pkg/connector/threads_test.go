@@ -100,6 +100,7 @@ type threadIntent struct {
 	failRoom        id.RoomID
 	failEdit        id.EventID
 	afterEdit       func()
+	onRedact        func()
 	invitedRoom     id.RoomID
 	invitedUser     id.UserID
 	commandSender   id.UserID
@@ -114,6 +115,9 @@ func (i *threadIntent) GetEvent(_ context.Context, room id.RoomID, eventID id.Ev
 }
 
 func (i *threadIntent) SendMessage(_ context.Context, room id.RoomID, kind event.Type, content *event.Content, _ *bridgev2.MatrixSendExtra) (*mautrix.RespSendEvent, error) {
+	if kind == event.EventRedaction && i.onRedact != nil {
+		i.onRedact()
+	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.failEdit != "" && kind == event.EventMessage && content.AsMessage().RelatesTo.GetReplaceID() == i.failEdit {
@@ -847,7 +851,7 @@ func sparseThread(t *testing.T) *threadBridge {
 }
 
 func TestRecoverUnfollowedThreadHistoryError(t *testing.T) {
-	for _, category := range []string{"none", "NotFound", "InvalidInput", "Unavailable"} {
+	for _, category := range []string{"none", "NotFound", "InvalidInput", "Internal", "Network"} {
 		t.Run(category, func(t *testing.T) {
 			b := sparseThread(t)
 			var paged bool
@@ -862,7 +866,7 @@ func TestRecoverUnfollowedThreadHistoryError(t *testing.T) {
 			}
 			err := b.reconcileSidecarState(t.Context())
 			var sourceErr *sidecar.Error
-			if category != "Unavailable" {
+			if category != "Network" { // One broken thread must not block the account.
 				mustNoError(t)(err)
 			} else if !errors.As(err, &sourceErr) || sourceErr.Category != category {
 				t.Fatalf("recovery returned %v, want %s", err, category)

@@ -540,7 +540,7 @@ func (ic *InlineClient) reconcileLiveReplies(ctx context.Context, chatID int64, 
 }
 
 // walkLiveReplies pages through live history until it has settled the sorted
-// ids, newest first. A refusal leaves the rest unsettled.
+// ids, newest first. A history Inline can't load leaves the rest unsettled.
 func (ic *InlineClient) walkLiveReplies(ctx context.Context, chatID int64, ids []int64, visit func([]int64, map[int64]sidecar.MessageRecord) error) error {
 	limit := uint32(reconciliationPageLimit)
 	for len(ids) > 0 {
@@ -549,8 +549,8 @@ func (ic *InlineClient) walkLiveReplies(ctx context.Context, chatID int64, ids [
 		if pauseErr := sleepWithContext(ctx, startupRPCThrottle); pauseErr != nil {
 			return pauseErr
 		}
-		if isFinalInlineError(err) {
-			ic.loginLog().Warn().Err(err).Int64("chat_id", chatID).Msg("Inline refused reply thread history")
+		if isThreadHistoryError(err) {
+			ic.loginLog().Warn().Err(err).Int64("chat_id", chatID).Msg("Skipping reply thread history that Inline can't load")
 			return nil
 		}
 		if err != nil {
@@ -969,6 +969,25 @@ func isFinalInlineError(err error) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// isThreadHistoryError reports whether Inline failed on this thread alone. One
+// broken thread must not hold up recovery for the whole account. Connection,
+// login and rate limit errors affect every chat, so those are retried.
+func isThreadHistoryError(err error) bool {
+	if isRateLimitedError(err) {
+		return false
+	}
+	var sidecarErr *sidecar.Error
+	if !errors.As(err, &sidecarErr) {
+		return false
+	}
+	switch sidecarErr.Category {
+	case "Internal", "Conflict", "ProtocolMismatch":
+		return true
+	default:
+		return isFinalInlineError(err)
 	}
 }
 

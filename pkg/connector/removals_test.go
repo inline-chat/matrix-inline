@@ -483,7 +483,7 @@ func TestUpgradeDoesNotEditUnchangedMessages(t *testing.T) {
 	}
 	formatted := textMessage(7, 23, 23)
 	formatted.Metadata.Entities = []sidecar.MessageEntityRecord{{Kind: "bold", Length: 1}}
-	edited := textMessage(7, 24, 24)
+	edited, shown := textMessage(7, 24, 24), textMessage(7, 27, 27)
 	b.inline.messages[7] = nil
 	for _, row := range []struct {
 		saved, now sidecar.MessageRecord
@@ -494,6 +494,7 @@ func TestUpgradeDoesNotEditUnchangedMessages(t *testing.T) {
 		{saved: textMessage(7, 23, 23), now: formatted},
 		{saved: edited, now: edited},
 		{saved: textMessage(7, 25, 25), now: textMessage(7, 25, 25), metadata: &MessageMetadata{}}, // sent from Matrix
+		{saved: shown, now: shown},                                                                 // edited before the upgrade, and Matrix shows it
 	} {
 		meta := row.metadata
 		if meta == nil {
@@ -503,6 +504,9 @@ func TestUpgradeDoesNotEditUnchangedMessages(t *testing.T) {
 		row.now.Metadata.Revision = int64Ptr(1)
 		if row.now.MessageID == edited.MessageID {
 			row.now.Content.Text, row.now.Metadata.Revision, row.now.Metadata.EditTimestamp = "changed", int64Ptr(2), int64Ptr(200)
+		}
+		if row.now.MessageID == shown.MessageID {
+			row.now.Metadata.EditTimestamp = int64Ptr(100)
 		}
 		b.inline.messages[7] = append(b.inline.messages[7], row.now)
 	}
@@ -519,4 +523,31 @@ func TestUpgradeDoesNotEditUnchangedMessages(t *testing.T) {
 	}))
 	must(b.syncDialogs(t.Context(), false))
 	b.wantEdit(b.matrix.out.take(), "$7/24", "changed")
+}
+
+// Inline deletes a message while its missed edit waits for the same room.
+func TestMissedEditDoesNotRestoreDeletedMessage(t *testing.T) {
+	b := newThreadBridge(t)
+	must := mustNoError(t)
+	edited := textMessage(7, 11, 100)
+	edited.Content.Text, edited.Metadata.Revision, edited.Metadata.EditTimestamp = "changed", int64Ptr(2), int64Ptr(200)
+	b.inline.messages[7] = []sidecar.MessageRecord{edited}
+	must(b.updateThreadMetadata(t.Context(), 7, func(meta *PortalMetadata) bool {
+		meta.EditsCurrent = false
+		return true
+	}))
+	compared := make(chan error, 1)
+	b.matrix.out.onRedact = func() {
+		// The deletion holds the room here, and its row still exists.
+		go func() { compared <- b.sendMissedEdits(t.Context(), 7) }()
+		time.Sleep(50 * time.Millisecond)
+	}
+	b.handle(sidecar.ClientEvent{Type: "MessageDeleted", MessageDeleted: &sidecar.MessageIDEvent{ChatID: 7, MessageID: 11}})
+	must(<-compared)
+	if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].kind != event.EventRedaction {
+		t.Fatalf("sent %+v, want one deletion", sent)
+	}
+	if row, err := b.bridgedMessage(t.Context(), "7/11"); err != nil || row != nil {
+		t.Fatalf("deleted message is back: %v, %v", row, err)
+	}
 }

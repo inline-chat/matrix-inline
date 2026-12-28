@@ -858,6 +858,13 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 		{"rename before refresh", "🚀", "Launch", "🌲 Roadmap", "Roadmap", "", "", setup{firstRename: "🌲 Launch"}},
 		{"title only template", "🚀", "Launch", "✅ Launch", "✅ Launch", "", "", setup{chatTemplate: "{{.Title}}"}},
 		{"hidden icon", "🚀", "🔥 Hotfix", "✅ Hotfix", "✅ Hotfix", "", "", setup{chatTemplate: "{{.Title}}"}},
+		{"template prefix", "", "general", "#news", "news", "", "", setup{chatTemplate: "#{{.Title}}"}},
+		{"template suffix", "🚀", "general", "🚀 news (Inline)", "news", "", "", setup{chatTemplate: "{{.Name}} (Inline)"}},
+		{"template suffix and new emoji", "🚀", "general", "🌲 news (Inline)", "news", "🌲", "", setup{chatTemplate: "{{.Name}} (Inline)"}},
+		{"template emoji last", "🚀", "general", "news 🚀", "news", "", "", setup{chatTemplate: "{{.Title}} {{.Emoji}}"}},
+		{"template new emoji last", "🚀", "general", "news 🌲", "news", "🌲", "", setup{chatTemplate: "{{.Title}} {{.Emoji}}"}},
+		{"template separator", "🚀", "general", "🌲 | news", "news", "🌲", "", setup{chatTemplate: "{{.Emoji}} | {{.Title}}"}},
+		{"template with a dotted title", "", "general", "Inline: v1.2 (beta)", "v1.2 (beta)", "", "", setup{chatTemplate: "Inline: {{.Title}}"}},
 		{"stored heart without VS16", "❤", "Launch", "🌲 Launch", "Launch", "🌲", "", setup{}},
 		{"newer adapter icon", "🚀", "Launch", "🚀 Roadmap", "Roadmap", "", "", setup{adapterEmoji: "⭐"}},
 		{"change back", "🌲", "Launch", "🚀 Launch", "Launch", "🚀", "", setup{}},
@@ -878,16 +885,16 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			failLookup = test.failLookup
 			wantName := strings.TrimSpace(test.input)
-			client := &InlineClient{Sidecar: ic.Sidecar}
+			names, err := parseNameTemplates(Config{ChatNameTemplate: test.chatTemplate})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &InlineClient{Sidecar: ic.Sidecar, names: names}
 			synced := dialog
 			synced.Title = stringPtr(test.oldTitle)
 			if test.cachedEmoji != "" {
 				synced.Emoji = stringPtr(test.cachedEmoji)
 				client.rememberDialog(synced)
-			}
-			names, err := parseNameTemplates(Config{ChatNameTemplate: test.chatTemplate})
-			if err != nil {
-				t.Fatal(err)
 			}
 			room := testPortal("7")
 			room.Name = names.chatName(synced)
@@ -1077,6 +1084,7 @@ func TestMatrixVideoUpload(t *testing.T) {
 		{"M4V", "clip.m4v", "video/x-m4v", "document", "video/x-m4v", "clip.m4v"},
 		{"MP4_with_codecs", "clip.mp4", `video/mp4; codecs="avc1.64001f"`, "video", "video/mp4", "clip.mp4"},
 		{"MP4_without_extension", "clip", "video/mp4", "video", "video/mp4", "clip.mp4"},
+		{"MP4_with_a_dotted_name", "Trip 12.05", "video/mp4", "video", "video/mp4", "Trip 12.05.mp4"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			b := newThreadBridge(t)

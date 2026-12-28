@@ -214,6 +214,14 @@ func TestConvertTransparentImageToPNG(t *testing.T) {
 	}
 }
 
+func TestPhotoSizeLimit(t *testing.T) {
+	for size, want := range map[int]bool{maxPhotoBytes: true, maxPhotoBytes + 1: false} {
+		if got := (preparedPhoto{Data: make([]byte, size), Width: 100, Height: 100}).fitsInline(); got != want {
+			t.Errorf("%d bytes fit = %v, want %v", size, got, want)
+		}
+	}
+}
+
 func TestMatrixImageUploadDimensions(t *testing.T) {
 	for _, test := range []struct {
 		width, height int

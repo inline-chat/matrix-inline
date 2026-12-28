@@ -99,8 +99,9 @@ resuming replay. Protocol v8 requires the Go bridge and Rust sidecar to be
 upgraded together. Stored events replay under the current version.
 
 Reconciliation also corrects replies already in Matrix for threads the account
-never opened. If Inline refuses part of a thread's history, earlier corrections
-stay and the rest is unchanged.
+never opened. If Inline refuses or can't load part of a thread's history,
+earlier corrections stay and the rest is unchanged. The bridge logs
+`Skipping reply thread history that Inline can't load` and goes on.
 
 The adapter and bridge allow 8 MiB per live or replayed WebSocket event,
 including JSON escaping and metadata. For a larger message the adapter sends
@@ -211,8 +212,9 @@ Templates can use `.Name`, `.DisplayName`, `.FirstName`, `.LastName`,
 `.IsPublic` and `.ID` for chats; `.Name` and `.ID` for workspaces. DM rooms take
 the other person's name. A template that doesn't parse, or names a field that
 doesn't exist, stops the bridge at startup. A template that renders blank falls
-back to the built-in name. Existing rooms and ghosts pick up a change on their
-next info refresh.
+back to the built-in name. When someone renames a room in Matrix, the bridge
+leaves out what the chat template added. Existing rooms and ghosts pick up a
+change on their next info refresh.
 
 ### Room avatars
 
@@ -294,10 +296,21 @@ values again. Rooms bridged while `dm_only` was ignored stay in Matrix. With it
 on, they get no new Inline messages, but what you send there still reaches
 Inline. Don't delete the chat for everyone: that deletes it in Inline too.
 
+The settings that now take effect can also stop the bridge at startup: a
+template or `hidden_dialogs` value that isn't valid, `direct_media.enabled`
+without a `server_name`, or an `emoji_avatar_dir` that can't be read. In Docker,
+`MATRIX_INLINE_NETWORK_DISPLAYNAME`, `MATRIX_INLINE_NETWORK_URL` and
+`MATRIX_INLINE_NETWORK_ICON` used to be lost too, so check for old values. The
+bot's avatar was reset to the Inline icon at every start. Set it again if you
+want another one.
+
 When upgrading from 0.3.1 or earlier, the adapter copies each
 `<name>.sqlite3` client store into a new `<name>.v1.sqlite` beside it. Logins
-stay signed in. The old file stays, so an older release still starts on it, but
-it doesn't get anything that happened after the upgrade. Upgrade the bridge and
+stay signed in. Leave room on the disk for the second copy. The old file stays
+and still holds a session credential. An older release starts on it, but
+it doesn't get anything that happened after the upgrade. If you go back and then
+upgrade again, restore your backup first, as the adapter keeps using the copy
+from the first time. Upgrade the bridge and
 the adapter together: they refuse to talk to each other across this version.
 
 When upgrading from the initial PoC release, do not remove

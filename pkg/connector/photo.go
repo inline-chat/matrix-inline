@@ -43,12 +43,19 @@ type preparedPhoto struct {
 
 const (
 	// Inline's photo upload limits.
+	maxPhotoBytes        = 40_000_000
 	maxPhotoDimensionSum = 15_000
 	maxPhotoAspectRatio  = 20
 
 	// maxConvertPixels bounds decoding memory; 50 MP covers 48 MP phone photos.
 	maxConvertPixels = 50_000_000
 )
+
+// fitsInline reports whether Inline takes this as a photo rather than a file.
+func (p preparedPhoto) fitsInline() bool {
+	long, short := max(p.Width, p.Height), min(p.Width, p.Height)
+	return len(p.Data) <= maxPhotoBytes && long+short <= maxPhotoDimensionSum && long <= maxPhotoAspectRatio*short
+}
 
 // One conversion at a time keeps peak memory to a single decoded image.
 var convertMu sync.Mutex

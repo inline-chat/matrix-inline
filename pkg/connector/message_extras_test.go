@@ -166,6 +166,11 @@ func TestReactionsUseTheFullyQualifiedEmoji(t *testing.T) {
 }
 
 func TestMatrixLocationBecomesAMapLink(t *testing.T) {
+	for _, geo := range []string{"geo:91,0", "geo:0,181", "geo:NaN,2", "geo:1,Inf"} {
+		if text, err := matrixLocationText(&event.MessageEventContent{GeoURI: geo}, event.Content{}, false); err == nil {
+			t.Errorf("%s became %q", geo, text)
+		}
+	}
 	text, err := matrixLocationText(&event.MessageEventContent{MsgType: event.MsgLocation, Body: "Office", GeoURI: "geo:51.5008,0.1247;u=35"}, event.Content{}, false)
 	if err != nil || text != "Office\nhttps://maps.apple.com/?ll=51.500800,0.124700" {
 		t.Fatalf("text = %q, %v", text, err)

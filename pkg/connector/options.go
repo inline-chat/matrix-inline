@@ -2,6 +2,7 @@ package connector
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
+	"github.com/rivo/uniseg"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/event"
@@ -126,6 +128,45 @@ func (n *nameTemplates) chatName(dialog sidecar.DialogRecord) string {
 		IsPublic: dialog.IsPublic != nil && *dialog.IsPublic,
 		ID:       dialog.ChatID,
 	}, name)
+}
+
+// chatTitle reads a new room name the way chat_name_template writes it, so what
+// the template adds around the title never reaches Inline. A name that doesn't
+// fit the template gives no title. The emoji is set when the name changes it.
+func (n *nameTemplates) chatTitle(name string, dialog sidecar.DialogRecord) (string, *string) {
+	if n == nil || n.chat == nil {
+		return "", nil
+	}
+	icon := optionalStringValue(dialog.Emoji)
+	icons := []string{icon, ""}
+	if icon != "" {
+		var first, last string
+		for clusters := uniseg.NewGraphemes(name); clusters.Next(); first = cmp.Or(first, last) {
+			last = clusters.Str()
+		}
+		icons = []string{first, last, icon, ""}
+	}
+	for _, candidate := range icons {
+		if candidate != "" && candidate != icon && !isRoomEmoji(candidate) {
+			continue
+		}
+		title := "\ue000" // private use, so it can't be in the template
+		dialog.Title, dialog.Emoji = &title, &candidate
+		prefix, suffix, found := strings.Cut(n.chatName(dialog), title)
+		if !found || strings.Contains(suffix, title) || candidate == "" && prefix+suffix == "" {
+			return "", nil
+		}
+		rest, hasPrefix := strings.CutPrefix(name, prefix)
+		rest, hasSuffix := strings.CutSuffix(rest, suffix)
+		if rest = strings.TrimSpace(rest); !hasPrefix || !hasSuffix || rest == "" {
+			continue
+		}
+		if candidate != icon && candidate != "" && strings.Contains(prefix+suffix, candidate) {
+			return rest, &candidate
+		}
+		return rest, nil
+	}
+	return "", nil
 }
 
 func (n *nameTemplates) workspaceName(space *WorkspaceNavigation) string {

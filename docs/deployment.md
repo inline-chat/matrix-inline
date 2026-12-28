@@ -139,6 +139,8 @@ Important files:
 /data/inline-client/accounts/<session-namespace>.sqlite3-wal
 ```
 
+The client keeps its own data in `<name>.v1.sqlite` beside each `.sqlite3` file.
+
 The base Inline client SQLite file contains the durable adapter event log and
 may retain a legacy session during migration. Per-account files under
 `accounts/` contain active session credentials. The adapter creates account

@@ -618,15 +618,15 @@ func (ic *InlineClient) handleMatrixMediaMessage(ctx context.Context, msg *bridg
 	kind, fileName, mimeType := sidecarUploadKindForMatrix(msg.Content), sanitizeMatrixFileName(msg.Content.GetFileName()), matrixMediaMimeType(msg.Content)
 	var photo preparedPhoto
 	if kind == "video" && fileName != "" && !strings.EqualFold(path.Ext(fileName), ".mp4") {
-		// Inline refuses a video whose name doesn't end in .mp4.
-		fileName = strings.TrimSuffix(fileName, path.Ext(fileName)) + ".mp4"
+		// Inline refuses a video whose name doesn't end in .mp4. Keep the rest,
+		// as a name like "Trip 12.05" only looks like it has an extension.
+		fileName += ".mp4"
 	}
 	if kind == "photo" {
 		var ok bool
 		if photo, ok = preparePhoto(data, fileName); ok {
 			data, fileName, mimeType = photo.Data, photo.FileName, photo.MimeType
-			long, short := max(photo.Width, photo.Height), min(photo.Width, photo.Height)
-			if long+short > maxPhotoDimensionSum || long > maxPhotoAspectRatio*short {
+			if !photo.fitsInline() {
 				kind = "document"
 			}
 		} else {
@@ -954,7 +954,10 @@ func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.
 	if err != nil {
 		return false, inlineMutationError(actionChat, err)
 	}
-	title, emoji := splitRoomName(name, msg.Portal.Name, optionalStringValue(dialog.Emoji))
+	title, emoji := ic.names.chatTitle(name, dialog)
+	if title == "" {
+		title, emoji = splitRoomName(name, msg.Portal.Name, optionalStringValue(dialog.Emoji))
+	}
 	if title == "" {
 		return false, unsupportedMatrixOperation(errors.New("Inline thread names cannot be empty"))
 	}
@@ -2790,8 +2793,17 @@ func (ic *InlineClient) sendMissedEdits(ctx context.Context, chatID int64) error
 				}
 				return result, err
 			}
+			// Inline may delete the message while this waits for the portal.
+			// Without this, the bridge would post it again.
+			deleted := false
+			evt.ConvertMessageFunc = func(context.Context, *bridgev2.Portal, bridgev2.MatrixAPI, sidecar.MessageRecord) (*bridgev2.ConvertedMessage, error) {
+				deleted = true
+				return nil, bridgev2.ErrIgnoringRemoteEvent
+			}
 			result, _ := ic.deliverInlineMessage(ctx, chatPlace{key: existing.Room, threadRoot: existing.ThreadRoot}, evt)
-			failed = cmp.Or(failed, eventHandlingResultError("missed edit", result))
+			if result.Queued || !deleted {
+				failed = cmp.Or(failed, eventHandlingResultError("missed edit", result))
+			}
 		}
 		return nil
 	}
@@ -2815,13 +2827,15 @@ func (ic *InlineClient) sendMissedEdits(ctx context.Context, chatID int64) error
 }
 
 // savedBeforeRevisions reports whether a row from before 0.3.0 has nothing to
-// show that Inline has since edited the message. Its fingerprint covers media
-// links, which Inline signs again, and it holds no revision, so a message
-// fetched again since the upgrade looks edited when it isn't.
+// show that Matrix lacks an edit. Its fingerprint covers media links, which
+// Inline signs again, and it holds no revision, so a message fetched again
+// since the upgrade looks edited when it isn't.
 func savedBeforeRevisions(existing *database.Message, now sidecar.MessageRecord) bool {
 	metadata, _ := existing.Metadata.(*MessageMetadata)
-	return now.Metadata.EditTimestamp == nil && (metadata == nil ||
-		(metadata.SourceRevision == nil && metadata.MatrixSentTextDigest == "" && !strings.HasPrefix(metadata.InlineFingerprint, "v2:")))
+	if metadata != nil && (metadata.SourceRevision != nil || metadata.MatrixSentTextDigest != "" || strings.HasPrefix(metadata.InlineFingerprint, "v2:")) {
+		return false
+	}
+	return now.Metadata.EditTimestamp == nil || (metadata != nil && metadata.InlineFingerprint == legacyInlineMessageFingerprint(now))
 }
 
 // reconcileCachedHistory visits a chat's saved messages a page at a time.
@@ -4021,7 +4035,9 @@ func (ic *InlineClient) deliverInlineMessage(ctx context.Context, place chatPlac
 	evt.MutateContextFunc = func(ctx context.Context) context.Context {
 		return context.WithValue(ctx, matrixSendErrorKey{}, &sendErr)
 	}
-	evt.ConvertMessageFunc = ic.convertForPlace(place, &echoPending)
+	if evt.ConvertMessageFunc == nil {
+		evt.ConvertMessageFunc = ic.convertForPlace(place, &echoPending)
+	}
 	// Run the edit here because mautrix drops subevent errors from the upsert result.
 	upsert := evt.HandleExistingFunc
 	if upsert == nil {
@@ -4214,11 +4230,10 @@ func (ic *InlineClient) remoteMessageEvent(msg sidecar.MessageRecord) *simpleven
 			},
 			Timestamp: inlineTimestamp(msg.Timestamp),
 		},
-		Data:               msg,
-		ID:                 makeMessageID(msg.ChatID, msg.MessageID),
-		ConvertMessageFunc: convertInlineMessage,
-		ConvertEditFunc:    convertInlineMessageEdit,
-		TargetMessage:      makeMessageID(msg.ChatID, msg.MessageID),
+		Data:            msg,
+		ID:              makeMessageID(msg.ChatID, msg.MessageID),
+		ConvertEditFunc: convertInlineMessageEdit,
+		TargetMessage:   makeMessageID(msg.ChatID, msg.MessageID),
 	}
 }
 

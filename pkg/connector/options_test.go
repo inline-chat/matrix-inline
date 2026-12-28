@@ -210,15 +210,20 @@ func TestRoomActionLevelLimits(t *testing.T) {
 		usersDefault, ban, redact, current int
 		topic                              bool
 		wantUser, wantAction               int
+		events, invite, other              int
 	}{
 		{wantUser: 1, wantAction: 1},
 		{usersDefault: 5, wantUser: 6, wantAction: 6},
 		{usersDefault: 5, current: 1, wantUser: 1, wantAction: 6},
-		{usersDefault: -2, current: -1, wantUser: -1, wantAction: 0},
+		{usersDefault: -1, wantUser: -1, wantAction: 50}, // Level 0 may post.
 		{usersDefault: 49, ban: 60, redact: 60, wantUser: 49, wantAction: 50},
 		{usersDefault: 24, ban: 25, wantUser: 24, wantAction: 50},
 		{redact: 1, wantAction: 50},
 		{topic: true, wantAction: 50},
+		{events: 1, wantAction: 50},
+		{invite: 1, wantAction: 50},
+		{other: 10, wantAction: 50}, // An admin gave them 10, not these actions.
+		{other: 50, wantUser: 1, wantAction: 1},
 		{current: -1, wantUser: -1, wantAction: 1},
 		{current: 75, wantUser: 75, wantAction: 1},
 	} {
@@ -231,6 +236,13 @@ func TestRoomActionLevelLimits(t *testing.T) {
 		}
 		if tc.current != 0 {
 			pl.SetUserLevel(login.UserMXID, tc.current)
+		}
+		pl.EventsDefault = tc.events
+		if tc.invite != 0 {
+			pl.InvitePtr = &tc.invite
+		}
+		if tc.other != 0 {
+			pl.SetUserLevel("@other:example.org", tc.other)
 		}
 		if tc.topic {
 			pl.Events = map[string]int{event.StateTopic.Type: 1}

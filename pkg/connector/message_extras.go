@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -35,7 +36,7 @@ func matrixLocationText(content *event.MessageEventContent, source event.Content
 	}
 	lat, latErr := strconv.ParseFloat(strings.TrimSpace(coords[0]), 64)
 	lon, lonErr := strconv.ParseFloat(strings.TrimSpace(coords[1]), 64)
-	if latErr != nil || lonErr != nil || lat < -90 || lat > 90 || lon < -180 || lon > 180 {
+	if latErr != nil || lonErr != nil || !(math.Abs(lat) <= 90 && math.Abs(lon) <= 180) { // Also refuses NaN.
 		return "", errors.New("This location has invalid coordinates")
 	}
 	text := fmt.Sprintf("https://maps.apple.com/?ll=%.6f,%.6f", lat, lon)
