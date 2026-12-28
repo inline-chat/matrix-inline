@@ -127,6 +127,20 @@ func rewriteLinkLabel(node *xhtml.Node, link string, messageLink func(string) st
 	}
 }
 
+// markerSpace counts the source whitespace that would push a list item's first
+// text off its marker's line. Table cells keep theirs.
+func markerSpace(node *xhtml.Node, atStart bool) int {
+	for parent := node.Parent; atStart && parent != nil; parent = parent.Parent {
+		switch parent.DataAtom {
+		case atom.Li:
+			return len(node.Data) - len(strings.TrimLeft(node.Data, " \t\r\n\f"))
+		case atom.Td, atom.Th:
+			return 0
+		}
+	}
+	return 0
+}
+
 // matrixTextToInline walks the Matrix HTML tree directly. Markdown is not an
 // intermediate representation, so literal punctuation and nested entities survive.
 func matrixTextToInline(content *event.MessageEventContent, caption bool, resolve func(id.UserID) *int64, messageLink func(string) string) (string, []sidecar.MessageEntityRecord, error) {
@@ -183,7 +197,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 					}
 				}
 			}
-			last := 0
+			last := markerSpace(node, units == cellStart && !inPre)
 			if !skipLinks && messageLink != nil {
 				// inline-client refuses more than 1,024 entities.
 				for _, match := range matrixEventLinks.FindAllStringSubmatchIndex(node.Data, max(0, 1024-len(entities))) {

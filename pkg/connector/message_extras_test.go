@@ -14,6 +14,8 @@ import (
 func TestMatrixListParagraphsStayWithMarkers(t *testing.T) {
 	for html, want := range map[string]string{
 		`<ol><li><p>Pack</p></li><li><p>Ship</p></li></ol>`:                              "1. Pack\n2. Ship",
+		"<ol><li><p>\nPack</p></li></ol>":                                                "1. Pack",
+		"<ol><li><p><em>\nPack</em></p></li></ol>":                                       "1. Pack",
 		"<ol>\n<li>\n<!-- note -->\n<p>Pack</p>\n</li>\n<li>\n<p>Ship</p>\n</li>\n</ol>": "\n1. Pack\n\n\n2. Ship\n\n\n",
 		"<ul>\n<li>\n<p>Pack</p>\n</li>\n<li>\n<p>Ship</p>\n</li>\n</ul>":                "\n• Pack\n\n\n• Ship\n\n\n",
 		`<ol><li></li><li><p>Pack</p><p>Use tape.</p></li></ol>`:                         "1. \n2. Pack\nUse tape.",
