@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -265,8 +267,8 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeConnectorSidecarResult(f.t, w, "chat_state", state)
 	case "/rpc/state/dialogs", "/rpc/dialogs":
 		page := sidecar.DialogsPage{}
-		for _, dialog := range f.dialogs {
-			page.Dialogs = append(page.Dialogs, dialog)
+		for _, chatID := range slices.Sorted(maps.Keys(f.dialogs)) {
+			page.Dialogs = append(page.Dialogs, f.dialogs[chatID])
 		}
 		writeConnectorSidecarResult(f.t, w, "dialogs", page)
 	case "/rpc/chats/summaries":

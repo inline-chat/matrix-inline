@@ -417,3 +417,55 @@ func TestHiddenAgainDuringMissedEdit(t *testing.T) {
 	mustNoError(t)(b.syncDialogs(t.Context(), false))
 	b.wantEdit(b.matrix.out.take(), "$root", "Use gate C")
 }
+
+func TestHiddenParentStopsMissedThreadEdits(t *testing.T) {
+	b := newThreadBridge(t)
+	b.reply(71, 2000)
+	b.reply(72, 2001)
+	b.stored(b.original())
+	b.wantReplies(71, 72)
+	hidden := true
+	b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70, ChatListHidden: &hidden}
+	b.setParentHidden(true)
+	for i, body := range []string{"Use gate B", "See you there"} {
+		edited := &b.inline.messages[70][i]
+		edited.Content.Text, edited.Metadata.Revision = body, int64Ptr(2)
+		b.stored(*edited)
+	}
+	b.setParentHidden(false)
+	b.matrix.out.afterEdit = func() { b.setParentHidden(true) }
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	b.wantEdit(b.matrix.out.take(), "$sent1", "Use gate B")
+	b.matrix.out.afterEdit = nil
+	b.setParentHidden(false)
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	b.wantEdit(b.matrix.out.take(), "$sent2", "See you there")
+}
+
+func TestHiddenChatDuringEarlierMissedEdit(t *testing.T) {
+	b := newThreadBridge(t)
+	must := mustNoError(t)
+	// The dialogs page lists chat 6 before chat 7.
+	must(b.UserLogin.Bridge.DB.Portal.Insert(t.Context(), &database.Portal{PortalKey: b.portalKeyForChat(6), MXID: "!other:example.org", Metadata: &PortalMetadata{}}))
+	b.inline.dialogs[6] = sidecar.DialogRecord{ChatID: 6, StructureKnown: true, LastMessageID: int64Ptr(11)}
+	first := textMessage(6, 11, 100)
+	b.stored(first)
+	b.matrix.out.take()
+	first.Content.Text, first.Metadata.Revision = "First edit", int64Ptr(2)
+	b.inline.messages[6] = []sidecar.MessageRecord{first}
+	b.matrix.out.afterEdit = func() {
+		b.matrix.out.afterEdit = nil
+		b.setParentHidden(true)
+		edited := textMessage(7, 11, 100)
+		edited.Content.Text, edited.Metadata.Revision = "Use gate B", int64Ptr(2)
+		b.inline.messages[7] = []sidecar.MessageRecord{edited}
+		b.stored(edited)
+	}
+	must(b.syncDialogs(t.Context(), false))
+	if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].room != "!other:example.org" {
+		t.Fatalf("sent %+v, want only the edit in chat 6", sent)
+	}
+	b.setParentHidden(false)
+	must(b.syncDialogs(t.Context(), false))
+	b.wantEdit(b.matrix.out.take(), "$root", "Use gate B")
+}

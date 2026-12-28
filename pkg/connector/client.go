@@ -2650,11 +2650,9 @@ func (ic *InlineClient) invalidateEdits(ctx context.Context, chatID int64) error
 	})
 }
 
-// sendMissedEdits compares a visible chat's saved messages with Matrix. A failed
-// edit doesn't stop the others, and leaves the chat to be compared again.
-func (ic *InlineClient) sendMissedEdits(ctx context.Context, chatID int64) error {
+func (ic *InlineClient) beginEditComparison(ctx context.Context, chatID int64) (bool, error) {
 	if !ic.bridgeReady() {
-		return nil
+		return false, nil
 	}
 	ic.metadataSaveMu.Lock()
 	ic.comparingEdits.Store(chatID)
@@ -2662,12 +2660,20 @@ func (ic *InlineClient) sendMissedEdits(ctx context.Context, chatID int64) error
 	current := portal != nil && portalIdentityMetadata(portal).EditsCurrent
 	ic.metadataSaveMu.Unlock()
 	if err != nil || current {
-		return err
+		return false, err
 	}
-	if portal == nil || portal.MXID == "" {
-		if found, err := ic.hasBridgedMessages(ctx, chatID); err != nil || !found {
-			return err
-		}
+	if bridged, err := ic.hasMatrixCopy(ctx, chatID); err != nil || !bridged {
+		return false, err
+	}
+	// The dialogs page may predate a hide processed while comparing another chat.
+	return ic.shouldProjectChat(ctx, chatID, true)
+}
+
+// sendMissedEdits compares a visible chat's saved messages with Matrix. A failed
+// edit doesn't stop the others, and leaves the chat to be compared again.
+func (ic *InlineClient) sendMissedEdits(ctx context.Context, chatID int64) error {
+	if visible, err := ic.beginEditComparison(ctx, chatID); err != nil || !visible {
+		return err
 	}
 	var failed error
 	convertEdit := func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data sidecar.MessageRecord) (*bridgev2.ConvertedEdit, error) {
@@ -2680,12 +2686,18 @@ func (ic *InlineClient) sendMissedEdits(ctx context.Context, chatID int64) error
 		}
 		return edit, err
 	}
-	err = ic.reconcileCachedHistory(ctx, chatID, func(ctx context.Context, msg sidecar.MessageRecord) bridgev2.EventHandlingResult {
+	err := ic.reconcileCachedHistory(ctx, chatID, func(ctx context.Context, msg sidecar.MessageRecord) bridgev2.EventHandlingResult {
 		existing, err := ic.bridgedMessage(ctx, makeMessageID(chatID, msg.MessageID))
 		if err != nil {
 			return bridgev2.EventHandlingResultFailed.WithError(err)
 		}
 		if existing != nil && ic.comparingEdits.Load() == chatID {
+			// A parent hide leaves the thread's comparison armed.
+			if visible, err := ic.shouldProjectChat(ctx, chatID, false); err != nil || !visible {
+				ic.comparingEdits.Store(0)
+				failed = cmp.Or(failed, err)
+				return bridgev2.EventHandlingResultIgnored
+			}
 			evt := ic.remoteMessageEvent(msg)
 			evt.HandleExistingFunc = func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data sidecar.MessageRecord) (bridgev2.UpsertResult, error) {
 				result, err := upsertExistingInlineMessage(ctx, portal, intent, existing, data)
