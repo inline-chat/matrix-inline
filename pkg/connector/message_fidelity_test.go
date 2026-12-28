@@ -391,6 +391,7 @@ func TestMatrixEmojiCaptionAndTableSections(t *testing.T) {
 		`<img data-mx-emoticon src="mxc://example/one" alt=":success:">`: ":success:",
 		`<img data-mx-emoticon title=":retry:" src="mxc://example/one">`: ":retry:",
 		`<img alt="&lt;img&gt;" src="https://invalid.example/photo">`:    "<img>",
+		`<table><tr><td><p>1</p></td><td> <b>2</b></td></tr></table>`:    "1\t 2",
 		`<table><caption>Amounts</caption><tr><td><p>1</p></td><td><p>2</p></td><td></td></tr><tfoot><tr><td>Total</td><td>3</td></tr></tfoot></table>`: "Amounts\n1\t2\t\nTotal\t3",
 		`<mx-reply><img data-mx-emoticon alt=":quoted:"></mx-reply><b>hello</b> <img data-mx-emoticon alt=":new:">`:                                     "hello :new:",
 	} {

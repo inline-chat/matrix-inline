@@ -350,7 +350,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 					write("\t")
 				}
 				cells++
-				cellStart = units
+				cellStart, pendingBreak = units, false
 			}
 			if err := walk(child, depth+1, inPre || tag == "pre", skipLinks || tag == "pre" || tag == "code" || tag == "a"); err != nil {
 				return err
