@@ -193,8 +193,9 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, portal *bri
 		prefix = "\n\n" + prefix
 	}
 	notice := prefix + strings.Join(plain, sep) + suffix
-	if jsonStringLen(notice) > maxMatrixTextBytes-jsonStringLen(matrixTextCutOffNotice) && jsonStringLen(content.Body+notice) > maxMatrixTextBytes {
-		notice = prefix + strings.Join(compact, sep) + suffix
+	for i := len(plain) - 1; i >= 0 && jsonStringLen(notice) > maxMatrixTextBytes-jsonStringLen(matrixTextCutOffNotice) && jsonStringLen(content.Body+notice) > maxMatrixTextBytes; i-- {
+		plain[i] = compact[i]
+		notice = prefix + strings.Join(plain, sep) + suffix
 	}
 	content.Body += notice
 	return notice

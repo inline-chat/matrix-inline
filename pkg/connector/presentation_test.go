@@ -244,6 +244,7 @@ func TestURLButtonsBecomeLinks(t *testing.T) {
 	}
 
 	url = baseURL + strings.Repeat("x", 2000)
+	actions = append([]sidecar.MessageActionRecord{{Kind: "open_url", Label: "Home", URL: stringPtr(baseURL)}}, actions...)
 	actions = append(actions,
 		sidecar.MessageActionRecord{Kind: "callback", ActionID: "approve", Label: "Approve"},
 		sidecar.MessageActionRecord{Kind: "callback", ActionID: "deny", Label: "Deny"},
@@ -252,9 +253,10 @@ func TestURLButtonsBecomeLinks(t *testing.T) {
 	notice := appendInlineActionsNotice(converted, nil, 7, 11, nil, actions)
 	fitInlineTextForMatrix(converted, notice)
 	want := matrixTextCutOffNotice + "\n\nButtons (reply with !inline inline-press <code>):\n" +
-		strings.Repeat("Only in Inline: Docs\n", 14) + "[5153c944] Approve\n[d1aebbce] Deny"
+		"Link: Home (" + baseURL + ")\n" + strings.Repeat("Link: Docs ("+url+")\n", 13) +
+		"Only in Inline: Docs\n[5153c944] Approve\n[d1aebbce] Deny"
 	if !strings.HasSuffix(content.Body, want) {
-		t.Fatalf("expected 14 Inline-only links and both press lines, got ending %q", strings.TrimLeft(content.Body, "x"))
+		t.Fatalf("expected only the last link to lose its address and both press lines to remain, got %d links with addresses", strings.Count(content.Body, "Link: "))
 	}
 	if len(mustConnectorJSON(t, content.Body)) > maxMatrixTextBytes+2 {
 		t.Fatal("cut body with buttons exceeds the Matrix limit")
