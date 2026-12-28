@@ -11,14 +11,44 @@ import (
 )
 
 func TestDockerRegistrationFromConfig(t *testing.T) {
+	for _, tool := range []string{"bash", "yq"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is unavailable", tool)
+		}
+	}
+
+	users := registrationUsers(t, "")
+	if !users.MatchString("@inline_123:example.org") {
+		t.Errorf("%s did not match @inline_123:example.org", users)
+	}
+	for _, id := range []string{"@inline_123:exampleXorg", "@inline_123:example.org.uk", "x@inline_123:example.org"} {
+		if users.MatchString(id) {
+			t.Errorf("%s unexpectedly matched %s", users, id)
+		}
+	}
+
+	users = registrationUsers(t, "inline+{{.}}")
+	if !users.MatchString("@inline+alice:example.org") {
+		t.Errorf("%s did not match @inline+alice:example.org", users)
+	}
+	if users.MatchString("@inlinealice:example.org") {
+		t.Errorf("%s unexpectedly matched @inlinealice:example.org", users)
+	}
+}
+
+func registrationUsers(t *testing.T, usernameTemplate string) *regexp.Regexp {
+	t.Helper()
 	dir := t.TempDir()
-	const config = `homeserver:
+	config := `homeserver:
   domain: example.org
 appservice:
   address: http://bridge:29342
   as_token: test-as
   hs_token: test-hs
 `
+	if usernameTemplate != "" {
+		config += "  username_template: " + strconv.Quote(usernameTemplate) + "\n"
+	}
 	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -37,13 +67,5 @@ appservice:
 	if err != nil {
 		t.Fatal(err)
 	}
-	users := regexp.MustCompile(strings.TrimSpace(string(out)))
-	if !users.MatchString("@inline_123:example.org") {
-		t.Errorf("%s did not match @inline_123:example.org", users)
-	}
-	for _, id := range []string{"@inline_123:exampleXorg", "@inline_123:example.org.uk", "x@inline_123:example.org"} {
-		if users.MatchString(id) {
-			t.Errorf("%s unexpectedly matched %s", users, id)
-		}
-	}
+	return regexp.MustCompile(strings.TrimSpace(string(out)))
 }
