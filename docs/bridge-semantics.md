@@ -225,6 +225,9 @@ app didn't mark as links. Unicode ranges use checked UTF-16 coordinates.
 Text and captions from Matrix are accepted up to Inline's 100,000 UTF-16 unit
 limit. Inline text that would not fit in a Matrix event first loses its
 formatting, then is cut with a notice pointing to Inline for the rest.
+Editing a cut message in Matrix fails with a notice to edit it in Inline.
+Messages cut before this aren't protected: editing one in Matrix still removes
+the missing text from Inline.
 Custom-emoji reactions and polls fail with an explicit status instead of being
 dropped.
 
