@@ -229,6 +229,8 @@ pub enum SidecarCommand {
     ChatParticipants(ChatParticipantsRequest),
     /// Add a participant to a chat.
     AddChatParticipant(AddChatParticipantRequest),
+    /// List the groups that grant a participant access to this chat.
+    ParticipantGroups(RemoveChatParticipantRequest),
     /// Remove a participant from a chat.
     RemoveChatParticipant(RemoveChatParticipantRequest),
     /// Update mutable chat metadata.
@@ -302,6 +304,7 @@ impl SidecarCommand {
             Self::CachedHistory(_) => "cached_history",
             Self::ChatParticipants(_) => "chat_participants",
             Self::AddChatParticipant(_) => "add_chat_participant",
+            Self::ParticipantGroups(_) => "participant_groups",
             Self::RemoveChatParticipant(_) => "remove_chat_participant",
             Self::UpdateChatInfo(_) => "update_chat_info",
             Self::ClearHistory(_) => "clear_history",
@@ -491,6 +494,8 @@ pub enum SidecarResult {
     History(HistoryPage),
     /// Chat participant snapshot.
     ChatParticipants(ChatParticipantsPage),
+    /// Names of groups that grant the participant access to this chat.
+    ParticipantGroups(Vec<String>),
     /// Created or opened chat.
     CreatedChat(CreatedChat),
     /// Accessible threads and auto-delete settings from the same chat page.

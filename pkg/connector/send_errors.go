@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 	"maunium.net/go/mautrix"
@@ -173,6 +174,17 @@ func inlineRespError(err error) error {
 
 var errInlineUnavailable = bridgev2.RespError{ErrCode: "FI.MAU.INLINE.SIDECAR_UNAVAILABLE", StatusCode: http.StatusInternalServerError,
 	Err: "The bridge can't reach Inline right now. Try again later."}
+
+func groupMemberError(name string, groups []string) error {
+	source, target := "the group", "the group"
+	if len(groups) > 1 {
+		source, target = "the groups", "those groups"
+	}
+	message := fmt.Sprintf("Nothing changed in Inline. %s is here through %s %s. Remove them from %s in Inline. This room may still list them afterwards. Remove them here again only if Inline still lists them as a direct participant in this thread.", name, source, `"`+strings.Join(groups, `", "`)+`"`, target)
+	return bridgev2.WrapErrorInStatus(errors.New("Inline group membership grants thread access")).
+		WithStatus(event.MessageStatusFail).WithIsCertain(true).WithSendNotice(true).
+		WithErrorReason(event.MessageStatusUnsupported).WithMessage(message)
+}
 
 // missingReplyTarget refuses a reply whose original the bridge can't find.
 // Without the quote the same words can mean something else to everyone in Inline.

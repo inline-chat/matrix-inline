@@ -441,6 +441,10 @@ pub fn sidecar_router_with_state(state: AdapterHttpState) -> Router {
         .route("/rpc/chat/participants", post(rpc_chat_participants))
         .route("/rpc/chat/participants/add", post(rpc_add_chat_participant))
         .route(
+            "/rpc/chat/participants/groups",
+            post(rpc_participant_groups),
+        )
+        .route(
             "/rpc/chat/participants/remove",
             post(rpc_remove_chat_participant),
         )
@@ -763,6 +767,14 @@ async fn rpc_add_chat_participant(
     Json(request): Json<inline_client::AddChatParticipantRequest>,
 ) -> Response {
     dispatch_command(state, client, SidecarCommand::AddChatParticipant(request)).await
+}
+
+async fn rpc_participant_groups(
+    AdapterRequestClient(client): AdapterRequestClient,
+    State(state): State<AdapterHttpState>,
+    Json(request): Json<inline_client::RemoveChatParticipantRequest>,
+) -> Response {
+    dispatch_command(state, client, SidecarCommand::ParticipantGroups(request)).await
 }
 
 async fn rpc_remove_chat_participant(
@@ -1460,6 +1472,32 @@ async fn handle_command(
         SidecarCommand::AddChatParticipant(request) => {
             client.add_chat_participant(request).await?;
             Ok(SidecarResult::Empty)
+        }
+        SidecarCommand::ParticipantGroups(request) => {
+            let input = proto::GetChatParticipantsInput {
+                chat_id: request.chat_id.get(),
+            };
+            match client
+                .invoke_rpc(
+                    proto::Method::GetChatParticipants,
+                    proto::rpc_call::Input::GetChatParticipants(input),
+                )
+                .await?
+            {
+                proto::rpc_result::Result::GetChatParticipants(chat) => {
+                    Ok(SidecarResult::ParticipantGroups(
+                        chat.groups
+                            .into_iter()
+                            .filter(|group| group.user_ids.contains(&request.user_id.get()))
+                            .map(|group| group.name)
+                            .collect(),
+                    ))
+                }
+                _ => Err(request_error(
+                    ClientErrorCategory::ProtocolMismatch,
+                    "unexpected GetChatParticipants result",
+                )),
+            }
         }
         SidecarCommand::RemoveChatParticipant(request) => {
             client.remove_chat_participant(request).await?;
@@ -2604,6 +2642,7 @@ mod tests {
             "/rpc/history",
             "/rpc/chat/participants",
             "/rpc/chat/participants/add",
+            "/rpc/chat/participants/groups",
             "/rpc/chat/participants/remove",
             "/rpc/chat/info",
             "/rpc/chat/delete",
@@ -3471,6 +3510,75 @@ mod tests {
         }
     }
 
+    async fn connected_client(backend: InMemoryBackend) -> InlineClient {
+        let client = InlineClient::builder().backend(backend).build().spawn();
+        client
+            .connect(ConnectRequest::new(AuthCredential::AccessToken {
+                token: AuthToken::try_new("token").unwrap(),
+            }))
+            .await
+            .unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn participant_groups_filters_by_user_and_rejects_wrong_result() {
+        let backend = InMemoryBackend::new();
+        backend.handle_rpc(|method, input| {
+            Box::pin(async move {
+                assert_eq!(method, proto::Method::GetChatParticipants);
+                let proto::rpc_call::Input::GetChatParticipants(input) = input else {
+                    panic!("expected GetChatParticipants")
+                };
+                if input.chat_id == 8 {
+                    return Ok(proto::rpc_result::Result::SendMessage(Default::default()));
+                }
+                assert_eq!(input.chat_id, 7);
+                let group = |name: &str, user_id| proto::UserGroup {
+                    name: name.into(),
+                    user_ids: vec![user_id],
+                    ..Default::default()
+                };
+                Ok(proto::rpc_result::Result::GetChatParticipants(
+                    proto::GetChatParticipantsResult {
+                        participants: vec![
+                            proto::ChatParticipant {
+                                user_id: 42,
+                                date: 0,
+                            },
+                            proto::ChatParticipant {
+                                user_id: 43,
+                                date: 0,
+                            },
+                        ],
+                        groups: vec![group("Design", 42), group("Ops", 44), group("Research", 42)],
+                        ..Default::default()
+                    },
+                ))
+            })
+        });
+        let client = connected_client(backend).await;
+        let groups = |chat_id, user_id| {
+            handle_command(
+                &client,
+                SidecarCommand::ParticipantGroups(inline_client::RemoveChatParticipantRequest {
+                    chat_id: InlineId::new(chat_id),
+                    user_id: InlineId::new(user_id),
+                }),
+            )
+        };
+        assert!(
+            matches!(groups(7, 42).await.unwrap(), SidecarResult::ParticipantGroups(names) if names == ["Design", "Research"])
+        );
+        assert!(
+            matches!(groups(7, 43).await.unwrap(), SidecarResult::ParticipantGroups(names) if names.is_empty())
+        );
+        assert!(matches!(
+            groups(8, 42).await,
+            Err(ClientRequestError::Backend(_))
+        ));
+    }
+
     #[tokio::test]
     async fn chat_pins_preserves_order_and_rejects_wrong_result() {
         let backend = InMemoryBackend::new();
@@ -3506,13 +3614,7 @@ mod tests {
                 }
             })
         });
-        let client = InlineClient::builder().backend(backend).build().spawn();
-        client
-            .connect(ConnectRequest::new(AuthCredential::AccessToken {
-                token: AuthToken::try_new("token").unwrap(),
-            }))
-            .await
-            .unwrap();
+        let client = connected_client(backend).await;
         let pins = |id| {
             handle_command(
                 &client,
@@ -3629,13 +3731,7 @@ mod tests {
                 }
             })
         });
-        let client = InlineClient::builder().backend(backend).build().spawn();
-        client
-            .connect(ConnectRequest::new(AuthCredential::AccessToken {
-                token: AuthToken::try_new("token").unwrap(),
-            }))
-            .await
-            .unwrap();
+        let client = connected_client(backend).await;
         let clear = |id, days, threads| {
             SidecarCommand::ClearHistory(ClearHistoryRequest {
                 chat_id: InlineId::new(id),
