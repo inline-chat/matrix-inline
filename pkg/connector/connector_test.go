@@ -46,7 +46,7 @@ func TestGetNameUsesProductionDefaults(t *testing.T) {
 
 func TestGetNameUsesConfiguredBridgeProfile(t *testing.T) {
 	icon := id.ContentURIString("mxc://example.org/inline")
-	connector := &InlineConnector{Config: Config{
+	connector := &InlineConnector{br: &bridgev2.Bridge{}, Config: Config{
 		DisplayName: "Inline Beta",
 		NetworkURL:  "https://inline.chat/docs",
 		NetworkIcon: string(icon),
@@ -106,6 +106,20 @@ func (ic rawNetworkConnector) GetConfig() (string, any, configupgrade.Upgrader) 
 	example, _, upgrader := ic.InlineConnector.GetConfig()
 	// Defer decoding so LoadConfig doesn't exit on an invalid boolean.
 	return example, nil, upgrader
+}
+
+func TestLoadConfigReloadsQuotedDisplayName(t *testing.T) {
+	ic := &InlineConnector{}
+	br := mxmain.BridgeMain{Connector: ic, ConfigPath: filepath.Join(t.TempDir(), "config.yaml"), SaveConfig: true}
+	if err := os.WriteFile(br.ConfigPath, []byte("network:\n    displayname: \"Team: West\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	br.LoadConfig()
+	// Registration rebuilds the example config after loading the network settings.
+	br.LoadConfig()
+	if ic.Config.DisplayName != "Team: West" {
+		t.Fatalf("reloaded displayname = %q, want Team: West", ic.Config.DisplayName)
+	}
 }
 
 func TestLoadConfigPreservesNetworkSettings(t *testing.T) {

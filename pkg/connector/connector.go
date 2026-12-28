@@ -214,8 +214,13 @@ func (ic *InlineConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilitie
 }
 
 func (ic *InlineConnector) GetName() bridgev2.BridgeName {
+	// Before Init, mautrix inserts the display name into unquoted example YAML.
+	displayName := defaultDisplayName
+	if ic.br != nil {
+		displayName = configString(ic.Config.DisplayName, defaultDisplayName)
+	}
 	return bridgev2.BridgeName{
-		DisplayName:          configString(ic.Config.DisplayName, defaultDisplayName),
+		DisplayName:          displayName,
 		NetworkURL:           configString(ic.Config.NetworkURL, defaultNetworkURL),
 		NetworkIcon:          id.ContentURIString(configString(ic.Config.NetworkIcon, defaultNetworkIcon)),
 		NetworkID:            defaultNetworkID,
