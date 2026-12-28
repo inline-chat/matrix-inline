@@ -926,10 +926,10 @@ func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.
 	first, rest, width, _ := uniseg.FirstGraphemeClusterInString(name, -1)
 	previous, _, _, _ := uniseg.FirstGraphemeClusterInString(msg.Portal.Name, -1)
 	var emoji *string
-	if first != previous && rest != "" && width > 0 && isRoomEmoji(first) {
+	if first != previous && rest != "" && width > 0 && isRoomEmoji(first) && isRoomEmoji(previous) {
 		emoji = &first
 	} else {
-		dialog, _, err := ic.dialogState(ctx, chatID)
+		dialog, _, err := ic.storedDialog(ctx, chatID)
 		if err != nil {
 			return false, inlineMutationError(actionChat, err)
 		}
@@ -954,9 +954,9 @@ func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.
 }
 
 func isRoomEmoji(first string) bool {
-	// Text symbols need emoji presentation, but keycaps can omit the selector.
+	// Text symbols need emoji presentation, but keycaps and joined emoji can omit the selector.
 	if strings.Contains(variationselector.FullyQualify(first), variationselector.VS16) {
-		return strings.ContainsAny(first, "\ufe0f\u20e3")
+		return strings.ContainsAny(first, "\ufe0f\u20e3\u200d")
 	}
 	return emojirunes.IsOnlyEmojis(first)
 }
