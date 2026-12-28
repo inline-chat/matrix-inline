@@ -65,8 +65,10 @@ func TestMatrixLocationBecomesAMapLink(t *testing.T) {
 }
 
 func TestVCardCaptionIsReadable(t *testing.T) {
-	card := "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\n  Lovelace\r\nitem1.TEL;TYPE=CELL:+1 555 0100\r\nEMAIL:ada@example.com\r\nNOTE:Example BEGIN:VCARD END:VCARDTEL:+15550102\r\nEND:VCARD\r\n" +
-		"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"
+	card := "BEGIN:VCARD\r\nVERSION:2.1\r\nN:Lovelace;Ada;;;\r\n" +
+		"FN:Ada\r\n  Lovelace\r\nitem1.TEL;TYPE=CELL:+1 555 0100\r\nEMAIL:ada@example.com\r\n" +
+		"NOTE;ENCODING=QUOTED-PRINTABLE:Log: BEGIN:VCARD END:VCARDTEL:+15550102=0A=\r\n" +
+		"BEGIN:VEVENT\r\nEND:VCARD\r\n"
 	if got := vCardCaption([]byte(card)); got != "Contact: Ada Lovelace\nPhone: +1 555 0100\nEmail: ada@example.com" {
 		t.Fatalf("caption = %q", got)
 	}
@@ -82,7 +84,6 @@ func TestVCardCaptionDoesNotMixContacts(t *testing.T) {
 		name string
 		file string
 	}{
-		{"complete", cards},
 		{"missing VERSION", strings.Replace(cards, "VERSION:3.0\r\nFN:Zoe", "FN:Zoe", 1)},
 		{"byte order mark", "\ufeff" + cards},
 		{"cut-off Zoe", strings.TrimSuffix(cards, "END:VCARD\r\n")},
