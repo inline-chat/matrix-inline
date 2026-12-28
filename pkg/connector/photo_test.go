@@ -3,16 +3,23 @@ package connector
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 
+	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 	"golang.org/x/image/bmp"
 	"golang.org/x/image/tiff"
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/event"
 )
 
@@ -188,6 +195,49 @@ func TestConvertTransparentImageToPNG(t *testing.T) {
 	}
 	if _, _, _, a := img.At(0, 0).RGBA(); a>>8 != 128 {
 		t.Fatalf("alpha = %d, want 128", a>>8)
+	}
+}
+
+func TestMatrixImageUploadDimensions(t *testing.T) {
+	for _, test := range []struct {
+		width, height int
+		msgType       event.MessageType
+		want          string
+	}{
+		{4000, 3000, event.MsgImage, "photo"},
+		{12000, 3100, event.MsgImage, "document"},
+		{12000, 3100, event.MsgFile, "document"},
+		{100, 2100, event.MsgImage, "document"},
+	} {
+		t.Run(fmt.Sprintf("%dx%d/%s", test.width, test.height, test.msgType), func(t *testing.T) {
+			b := newThreadBridge(t)
+			must := mustNoError(t)
+			var data bytes.Buffer
+			must(png.Encode(&data, image.NewGray(image.Rect(0, 0, test.width, test.height))))
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/_matrix/client/v1/media/download/test/file" {
+					_, _ = w.Write(data.Bytes())
+					return
+				}
+				var upload sidecar.UploadRequest
+				if err := json.Unmarshal([]byte(r.FormValue("metadata")), &upload); err != nil {
+					t.Error(err)
+				} else if upload.Kind != test.want {
+					t.Errorf("upload kind = %q, want %q", upload.Kind, test.want)
+				}
+				writeConnectorSidecarResult(t, w, "message", sidecar.MessageMutation{State: sidecar.TransactionCompleted, MessageID: int64Ptr(42)})
+			}))
+			t.Cleanup(server.Close)
+			mx, err := mautrix.NewClient(server.URL, "@bridge:test", "test-token")
+			must(err)
+			b.room.Bridge.Bot = &fakeAppserviceIntent{MatrixAPI: b.room.Bridge.Bot, api: &appservice.IntentAPI{Client: mx}}
+			b.Sidecar = sidecar.NewClient(server.URL)
+			msg := b.matrixReply("$image", nil)
+			msg.ThreadRoot = nil
+			msg.Content = &event.MessageEventContent{MsgType: test.msgType, Body: "image.png", URL: "mxc://test/file", Info: &event.FileInfo{MimeType: "image/png"}}
+			_, err = b.HandleMatrixMessage(t.Context(), msg)
+			must(err)
+		})
 	}
 }
 

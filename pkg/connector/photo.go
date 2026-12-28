@@ -41,15 +41,25 @@ type preparedPhoto struct {
 	Width, Height int // set when the image was re-encoded
 }
 
-// maxConvertPixels bounds decoding memory; 50 MP covers 48 MP phone photos.
-const maxConvertPixels = 50_000_000
+const (
+	// Inline's photo upload limits.
+	maxPhotoDimensionSum = 15_000
+	maxPhotoAspectRatio  = 20
+
+	// maxConvertPixels bounds decoding memory; 50 MP covers 48 MP phone photos.
+	maxConvertPixels = 50_000_000
+)
 
 // One conversion at a time keeps peak memory to a single decoded image.
 var convertMu sync.Mutex
 
 func preparePhoto(data []byte, fileName string) (preparedPhoto, bool) {
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil {
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return preparedPhoto{}, false
+	}
+	long, short := max(cfg.Width, cfg.Height), min(cfg.Width, cfg.Height)
+	if long+short > maxPhotoDimensionSum || long > maxPhotoAspectRatio*short {
 		return preparedPhoto{}, false
 	}
 	switch format {
@@ -66,7 +76,7 @@ func preparePhoto(data []byte, fileName string) (preparedPhoto, bool) {
 		}
 		return preparedPhoto{Data: out, MimeType: "image/png", FileName: photoFileName(fileName, ".png")}, true
 	case "heic", "avif", "webp", "bmp", "tiff":
-		if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width*cfg.Height > maxConvertPixels {
+		if cfg.Width*cfg.Height > maxConvertPixels {
 			return preparedPhoto{}, false
 		}
 		return convertPhoto(data, format, fileName)
