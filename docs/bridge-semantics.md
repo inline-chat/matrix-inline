@@ -100,6 +100,9 @@ and reading a thread the account never opened changes nothing in Inline.
 - If Matrix refuses a thread's original message, the thread can't appear under
   it. A thread never opened in Inline then isn't shown when hidden chats are
   excluded, even replies from other people.
+- If Matrix has refused every reply in a thread and there are more than about
+  50, another person's reply there can arrive late. With several hundred, it
+  may not arrive while refused replies keep coming.
 - A quiet thread loads once its original message is in Matrix. The bridge looks
   for these during paginated dialog scans. Large accounts may need several passes.
 - In a new room, a thread starts with its first replies, up to

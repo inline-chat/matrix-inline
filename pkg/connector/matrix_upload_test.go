@@ -45,7 +45,6 @@ func TestUploadLimitDoesNotBlockLiveEvents(t *testing.T) {
 		{"at limit", 4, 200, "", false},
 		{"library refusal", 3, 200, "", false},
 		{"homeserver refusal", 4, 413, "M_TOO_LARGE", false},
-		{"upload forbidden", 4, 403, "M_FORBIDDEN", false},
 		{"proxy refusal", 4, 413, "", false},
 		{"temporary refusal", 4, 413, "M_TOO_LARGE", true},
 		{"rate limit", 4, 429, "M_LIMIT_EXCEEDED", true},

@@ -4166,7 +4166,7 @@ func convertedInlineMedia(ctx context.Context, portal *bridgev2.Portal, intent b
 
 		mxc, file, err = intent.UploadMedia(ctx, portal.MXID, data, fileName, mimeType)
 		if err != nil {
-			if matrixRefusedForGood(err) {
+			if matrixUploadTooLarge(err) {
 				return convertedInlineMediaUnavailable(content), nil
 			}
 			return nil, fmt.Errorf("failed to upload Inline media to Matrix: %w", err)
