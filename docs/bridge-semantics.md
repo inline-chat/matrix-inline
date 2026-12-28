@@ -48,8 +48,7 @@ multiple passes before every workspace has current detail.
 If an Inline chat's icon is 🚀, renaming its Matrix room from "🚀 Launch" to
 "🌲 Launch" changes the icon to 🌲 and keeps the title "Launch". The icon changes
 only when the new name replaces that icon at the start of the old name with a
-different emoji followed by text, so a chat whose room name leaves the icon out
-keeps it.
+different emoji followed by text.
 
 Resyncs and participant refreshes respect a Matrix leave. Ordinary bridged
 chats can invite you again on a new message. For an explicitly opened hidden
