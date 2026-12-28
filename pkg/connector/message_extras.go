@@ -26,7 +26,7 @@ func normalizeReaction(reaction string) string {
 // matrixLocationText turns an m.location event into a description and an
 // Apple Maps link, which opens in Maps on Apple devices and on the web
 // elsewhere.
-func matrixLocationText(content *event.MessageEventContent, evt *event.Event) (string, error) {
+func matrixLocationText(content *event.MessageEventContent, raw map[string]any, relayed bool) (string, error) {
 	geo := strings.TrimPrefix(strings.TrimSpace(content.GeoURI), "geo:")
 	coordinates, _, _ := strings.Cut(geo, ";")
 	coords := strings.Split(coordinates, ",")
@@ -40,26 +40,25 @@ func matrixLocationText(content *event.MessageEventContent, evt *event.Event) (s
 	}
 	link := fmt.Sprintf("https://maps.apple.com/?ll=%.6f,%.6f", lat, lon)
 	uri := "geo:" + coordinates
-	if evt != nil {
-		for _, key := range []string{"m.location", "org.matrix.msc3488.location"} {
-			location, _ := evt.Content.Raw[key].(map[string]any)
-			description, _ := location["description"].(string)
-			description = locationBodyDescription(description, uri)
-			if description != "" {
-				return description + "\n" + link, nil
+	body := locationBodyDescription(content.Body, uri)
+	for _, key := range []string{"m.location", "org.matrix.msc3488.location"} {
+		location, _ := raw[key].(map[string]any)
+		description, _ := location["description"].(string)
+		if desc := locationBodyDescription(description, uri); desc != "" {
+			if relayed && body != "" {
+				desc = body + "\n" + desc
 			}
+			return desc + "\n" + link, nil
 		}
 	}
-	description := locationBodyDescription(content.Body, uri)
-	if description == "" {
+	if body == "" {
 		return link, nil
 	}
-	return description + "\n" + link, nil
+	return body + "\n" + link, nil
 }
 
-// Match the whole token so a longer coordinate stays intact. Leave sentence
-// punctuation behind and consume the line break only on a coordinate-only line.
-const geoToken = `\bgeo:[^\s()"']*[^\s().,;:!?"']`
+// Match complete coordinates and parameters without swallowing adjacent prose.
+const geoToken = `\bgeo:-?\d+(?:\.\d+)?(?:,-?\d+(?:\.\d+)?){1,2}(?:;[A-Za-z0-9-]+(?:=[A-Za-z0-9_%+-]+(?:\.\d+)?)?)*`
 const locationToken = `(?:\(` + geoToken + `\)|` + geoToken + `)`
 
 var locationURI = regexp.MustCompile(`(?m)^[ \t]*` + locationToken + `[ \t]*(?:\r?\n)?|[ \t]*` + locationToken)
