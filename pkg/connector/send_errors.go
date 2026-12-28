@@ -80,7 +80,10 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 		if action == actionPin {
 			return final(event.MessageStatusGenericError, "This message or chat is no longer available to you in Inline.")
 		}
-		if action == actionSend || action == actionChat || action == actionClear {
+		if action == actionChat {
+			return final(event.MessageStatusGenericError, "Inline couldn't make this change. The chat or person may be unavailable, or you may not have permission.")
+		}
+		if action == actionSend || action == actionClear {
 			return final(event.MessageStatusGenericError, "This chat is no longer available in Inline.")
 		}
 		if action == actionAck {

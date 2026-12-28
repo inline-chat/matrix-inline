@@ -213,6 +213,8 @@ func TestRoomActionLevelLimits(t *testing.T) {
 	}{
 		{wantUser: 1, wantAction: 1},
 		{usersDefault: 5, wantUser: 6, wantAction: 6},
+		{usersDefault: 5, current: 1, wantUser: 1, wantAction: 6},
+		{usersDefault: -2, current: -1, wantUser: -1, wantAction: 0},
 		{usersDefault: 49, ban: 60, redact: 60, wantUser: 49, wantAction: 50},
 		{usersDefault: 24, ban: 25, wantUser: 24, wantAction: 50},
 		{redact: 1, wantAction: 50},

@@ -37,7 +37,7 @@ func (ic *InlineClient) allowRoomActions(members *bridgev2.ChatMemberList) {
 		// The workspace rule goes first, as it can lower a demoted admin.
 		changed := previous != nil && previous(pl)
 		// Matrix only lets someone remove members below their own level.
-		level := pl.UsersDefault + 1
+		level := max(pl.UsersDefault+1, 0)
 		if level >= min(pl.Ban(), pl.StateDefault()) || level == pl.Redact() {
 			return changed
 		}
@@ -50,7 +50,7 @@ func (ic *InlineClient) allowRoomActions(members *bridgev2.ChatMemberList) {
 		levels := bridgev2.PowerLevelOverrides{Events: map[event.Type]int{event.StateRoomName: level}, Kick: &level}
 		changed = levels.Apply(bot, pl) || changed
 		current := pl.GetUserLevel(user)
-		return current >= 0 && current < level && pl.EnsureUserLevelAs(bot, user, level) || changed
+		return current >= 0 && current == pl.UsersDefault && pl.EnsureUserLevelAs(bot, user, level) || changed
 	}
 }
 
