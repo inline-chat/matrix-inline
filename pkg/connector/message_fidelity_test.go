@@ -416,6 +416,7 @@ func TestMatrixSuperscriptsReachInline(t *testing.T) {
 		{`2<sup>(n+1)</sup>`, "2^(n+1)", "2^(n+1)"},
 		{`note<sup>[1]</sup>`, "note[1]", "note^[1]"},
 		{`m<sup>²</sup> Acme<sup>™</sup>`, "m² Acme™", "m² Acme™"},
+		{`1<sup>º</sup> 2<sup>ⁿ</sup> 1<sup>ˢᵗ</sup>`, "1º 2ⁿ 1ˢᵗ", "1º 2ⁿ 1ˢᵗ"},
 		{`1<sup>ST</sup> 2<sup>nd</sup> 3<sup>rd</sup> n<sup>th</sup>`, "1ST 2nd 3rd nth", "1ST 2nd 3rd nth"},
 		{`<b>1</b><sup>st</sup>`, "1st", "1st"},
 		{`1<sup>er</sup> 1<sup>re</sup> 1<sup>ère</sup> 2<sup>ÈME</sup>`, "1er 1re 1ère 2ÈME", "1er 1re 1ère 2ÈME"},
