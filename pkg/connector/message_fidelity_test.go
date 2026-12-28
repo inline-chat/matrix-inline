@@ -121,6 +121,15 @@ func TestInlineEditOnlyNotifiesNewMentions(t *testing.T) {
 	mentionedReply.ReplyToMessageID = &target.MessageID
 	retained := mentioned
 	retained.Content.Text = "Alice!"
+	self := plain
+	self.Content.Text = "Me"
+	self.Metadata.Entities = []sidecar.MessageEntityRecord{{Kind: "TYPE_MENTION", Length: 2, UserID: fidelityInt(42)}}
+	both := self
+	both.Content.Text = "Me Alice"
+	both.Metadata.Entities = []sidecar.MessageEntityRecord{
+		self.Metadata.Entities[0],
+		{Kind: "TYPE_MENTION", Offset: 3, Length: 5, UserID: fidelityInt(8)},
+	}
 
 	for _, test := range []struct {
 		name   string
@@ -130,6 +139,7 @@ func TestInlineEditOnlyNotifiesNewMentions(t *testing.T) {
 	}{
 		{"added", []sidecar.MessageRecord{plain}, mentioned, true},
 		{"retained", []sidecar.MessageRecord{mentioned}, retained, false},
+		{"retained and added", []sidecar.MessageRecord{self}, both, true},
 		{"no saved content", nil, mentioned, false},
 		{"reply to mentioned person", []sidecar.MessageRecord{target, reply}, mentionedReply, false},
 		{"removed then re-added", []sidecar.MessageRecord{target, mentionedReply, reply}, mentionedReply, true},
@@ -161,8 +171,12 @@ func TestInlineEditOnlyNotifiesNewMentions(t *testing.T) {
 			if test.notify {
 				wantTop = alice
 			}
-			if !slices.Equal(edit.Mentions.UserIDs, wantTop) || !slices.Equal(edit.NewContent.Mentions.UserIDs, alice) {
-				t.Fatalf("top %v, inner %v, want top %v, inner %v", edit.Mentions.UserIDs, edit.NewContent.Mentions.UserIDs, wantTop, alice)
+			wantInner := alice
+			if len(test.edit.Metadata.Entities) == 2 {
+				wantInner = []id.UserID{b.UserLogin.UserMXID, alice[0]}
+			}
+			if !slices.Equal(edit.Mentions.UserIDs, wantTop) || !slices.Equal(edit.NewContent.Mentions.UserIDs, wantInner) {
+				t.Fatalf("top %v, inner %v, want top %v, inner %v", edit.Mentions.UserIDs, edit.NewContent.Mentions.UserIDs, wantTop, wantInner)
 			}
 		})
 	}
