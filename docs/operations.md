@@ -356,6 +356,10 @@ down:
 
 ### Messages Do Not Send
 
+A slow message doesn't hold up messages sent from Matrix in other rooms.
+A large backlog (1,024 events) can delay all rooms. If the bridge stops,
+you may need to resend messages that were still waiting.
+
 - Confirm adapter status is `Connected`.
 - Check adapter logs for send or upload errors.
 - Check whether the message contains unsupported media.

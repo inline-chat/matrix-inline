@@ -89,8 +89,8 @@ func (b *threadBridge) enableMatrixEvents(t *testing.T) {
 }
 
 func (b *threadBridge) queueMatrixMessage(t *testing.T, eventID id.EventID, body string, relate *event.RelatesTo) bridgev2.EventHandlingResult {
-	return b.UserLogin.Bridge.QueueMatrixEvent(t.Context(), &event.Event{
-		ID: eventID, Type: event.EventMessage, Sender: "@test:example.org", RoomID: "!room:example.org",
-		Content: event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgText, Body: body, RelatesTo: relate}},
-	})
+	evt := roomMessage("!room:example.org", body)
+	evt.ID = eventID
+	evt.Content.AsMessage().RelatesTo = relate
+	return b.UserLogin.Bridge.QueueMatrixEvent(t.Context(), evt)
 }

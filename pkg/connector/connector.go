@@ -152,6 +152,10 @@ func (ic *InlineConnector) Init(bridge *bridgev2.Bridge) {
 	if bridge.Config != nil {
 		bridge.Config.PortalEventBuffer = 0
 	}
+	// Queue Matrix events by room while keeping Inline delivery synchronous.
+	if mx, ok := bridge.Matrix.(*matrix.Connector); ok {
+		queueMatrixRooms(mx)
+	}
 	registerInlineCommands(bridge)
 }
 
