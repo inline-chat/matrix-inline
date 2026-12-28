@@ -41,16 +41,16 @@ func (ic *InlineClient) allowRoomActions(members *bridgev2.ChatMemberList) {
 		if level >= min(pl.Ban(), pl.StateDefault()) {
 			return changed
 		}
+		for eventType, required := range pl.Events {
+			if required == level && eventType != event.StateRoomName.Type { // Don't unlock other events.
+				return changed
+			}
+		}
 		bot, user := ic.UserLogin.Bridge.Bot.GetMXID(), ic.UserLogin.UserMXID
-		levels := bridgev2.PowerLevelOverrides{
-			Events: map[event.Type]int{event.StateRoomName: level},
-			Kick:   &level,
-		}
+		levels := bridgev2.PowerLevelOverrides{Events: map[event.Type]int{event.StateRoomName: level}, Kick: &level}
 		changed = levels.Apply(bot, pl) || changed
-		if current := pl.GetUserLevel(user); current >= 0 && current < level {
-			changed = pl.EnsureUserLevelAs(bot, user, level) || changed
-		}
-		return changed
+		current := pl.GetUserLevel(user)
+		return current >= 0 && current < level && pl.EnsureUserLevelAs(bot, user, level) || changed
 	}
 }
 

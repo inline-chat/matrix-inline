@@ -136,6 +136,7 @@ func TestRoomActionLevels(t *testing.T) {
 		{"home-empty", nil, false, true},
 		{"member", int64Ptr(5), false, false},
 		{"admin", int64Ptr(5), true, false},
+		{"hidden-demotion", int64Ptr(5), true, false},
 		{"public", int64Ptr(5), false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -146,16 +147,29 @@ func TestRoomActionLevels(t *testing.T) {
 			ic.dialogs[9] = sidecar.DialogRecord{ChatID: 9, Kind: sidecar.ConversationChat, SpaceID: tc.space, IsPublic: boolPtr(tc.name == "public"), StructureKnown: true}
 			ic.workspaceAdmins = map[int64]map[int64]bool{5: {42: tc.admin}}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/rpc/chat/participants" {
+				switch r.URL.Path {
+				case "/rpc/state/account/refresh":
+					writeConnectorSidecarResult(t, w, "account_state", sidecar.AccountStateSnapshot{})
+					return
+				case "/rpc/dialogs":
+					dialog := ic.dialogs[8]
+					dialog.ChatListHidden = boolPtr(true)
+					writeConnectorSidecarResult(t, w, "dialogs", sidecar.DialogsPage{Dialogs: []sidecar.DialogRecord{dialog}})
+					return
+				case "/rpc/spaces/members":
+					writeConnectorSidecarResult(t, w, "space_members", sidecar.SpaceMembersPage{Complete: true, Members: []sidecar.SpaceMemberRecord{{UserID: 42, Role: stringPtr("member")}}})
+					return
+				case "/rpc/chat/participants":
+					page := sidecar.ChatParticipantsPage{}
+					if !tc.empty {
+						page.Participants = []sidecar.ChatParticipantRecord{{UserID: 42}, {UserID: 2}}
+					}
+					writeConnectorSidecarResult(t, w, "chat_participants", page)
+				default:
 					t.Errorf("unexpected request %s", r.URL.Path)
 					http.NotFound(w, r)
 					return
 				}
-				page := sidecar.ChatParticipantsPage{}
-				if !tc.empty {
-					page.Participants = []sidecar.ChatParticipantRecord{{UserID: 42}, {UserID: 2}}
-				}
-				writeConnectorSidecarResult(t, w, "chat_participants", page)
 			}))
 			defer server.Close()
 			ic.Sidecar = sidecar.NewClient(server.URL)
@@ -201,6 +215,14 @@ func TestRoomActionLevels(t *testing.T) {
 			if m.sends != sends {
 				t.Error("second sync resent unchanged levels")
 			}
+			if tc.name == "hidden-demotion" {
+				change := &sidecar.EventEnvelope{Event: sidecar.ClientEvent{Type: "SpaceMemberChanged", SpaceMemberChanged: &sidecar.SpaceMemberChangedEvent{SpaceID: 5}}}
+				if err := ic.handleSidecarEvent(ctx, change); err != nil {
+					t.Fatal(err)
+				}
+				checkRoomActionLevels(t, m.levels[existing.MXID], login.UserMXID, 1)
+				return
+			}
 			if tc.admin {
 				ic.workspaceAdmins[5][42] = false
 				if got := syncLevels().GetUserLevel(login.UserMXID); got != 1 {
@@ -208,6 +230,18 @@ func TestRoomActionLevels(t *testing.T) {
 				}
 			}
 			if tc.name == "home" {
+				t.Run("topic-at-grant", func(t *testing.T) {
+					original := m.levels[existing.MXID]
+					defer func() { m.levels[existing.MXID] = original }()
+					m.levels[existing.MXID] = &event.PowerLevelsEventContent{
+						Users:  map[id.UserID]int{login.Bridge.Bot.GetMXID(): 100},
+						Events: map[string]int{event.StateTopic.Type: 1},
+					}
+					pl := syncLevels()
+					if user, name, kick := pl.GetUserLevel(login.UserMXID), pl.GetEventLevel(event.StateRoomName), pl.Kick(); user != 0 || name != 50 || kick != 50 {
+						t.Errorf("user = %d, name = %d, kick = %d, want 0, 50, 50", user, name, kick)
+					}
+				})
 				t.Run("muted", func(t *testing.T) {
 					m.levels[existing.MXID].SetUserLevel(login.UserMXID, -1)
 					if got := syncLevels().GetUserLevel(login.UserMXID); got != -1 {

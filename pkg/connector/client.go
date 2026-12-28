@@ -3205,8 +3205,7 @@ func (ic *InlineClient) queueSpaceDialogResync(ctx context.Context, spaceID int6
 			continue
 		}
 		if !ic.shouldProjectDialog(ctx, dialog) {
-			// A chat that isn't bridged now may still have a room from before.
-			// Update only its delete levels, so demoted admins lose theirs.
+			// An unbridged chat may still have an old room. Update only its levels.
 			portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(dialog.ChatID))
 			if err != nil {
 				return err
@@ -3219,9 +3218,10 @@ func (ic *InlineClient) queueSpaceDialogResync(ctx context.Context, spaceID int6
 			if members.PowerLevels == nil {
 				continue
 			}
-			portal.ProcessChatInfoChange(ctx, bridgev2.EventSender{}, ic.UserLogin, &bridgev2.ChatInfoChange{
-				MemberChanges: members,
-			}, time.Time{})
+			if dialog.Kind == "chat" {
+				ic.allowRoomActions(members)
+			}
+			portal.ProcessChatInfoChange(ctx, bridgev2.EventSender{}, ic.UserLogin, &bridgev2.ChatInfoChange{MemberChanges: members}, time.Time{})
 			continue
 		}
 		ic.markDialogDetailsStale(dialog.ChatID)
@@ -3460,8 +3460,6 @@ func (ic *InlineClient) chatInfoForChat(ctx context.Context, chatID int64, name 
 	participants := ic.chatMemberListFromParticipants(ctx, page)
 	if participants != nil {
 		info.Members = participants
-	} else if dialog.SpaceID == nil {
-		return info, nil
 	}
 	if dialog.SpaceID != nil {
 		// Without participants, workspace roles can still show that an admin was
