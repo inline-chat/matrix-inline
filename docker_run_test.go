@@ -17,7 +17,7 @@ func TestDockerRegistrationFromConfig(t *testing.T) {
 		}
 	}
 
-	users := registrationUsers(t, "")
+	users := registrationUsers(t, "", "example.org")
 	if !users.MatchString("@inline_123:example.org") {
 		t.Errorf("%s did not match @inline_123:example.org", users)
 	}
@@ -27,20 +27,27 @@ func TestDockerRegistrationFromConfig(t *testing.T) {
 		}
 	}
 
-	users = registrationUsers(t, "inline+{{.}}")
+	users = registrationUsers(t, "inline+{{.}}", "example.org")
 	if !users.MatchString("@inline+alice:example.org") {
 		t.Errorf("%s did not match @inline+alice:example.org", users)
 	}
 	if users.MatchString("@inlinealice:example.org") {
 		t.Errorf("%s unexpectedly matched @inlinealice:example.org", users)
 	}
+
+	if users = registrationUsers(t, "inline_{{ . }}", "example.org"); !users.MatchString("@inline_123:example.org") {
+		t.Errorf("%s did not match @inline_123:example.org", users)
+	}
+	if users = registrationUsers(t, "", "{{.}}"); users.MatchString("@inline_123:example.org") {
+		t.Errorf("%s unexpectedly matched @inline_123:example.org", users)
+	}
 }
 
-func registrationUsers(t *testing.T, usernameTemplate string) *regexp.Regexp {
+func registrationUsers(t *testing.T, usernameTemplate, domain string) *regexp.Regexp {
 	t.Helper()
 	dir := t.TempDir()
 	config := `homeserver:
-  domain: example.org
+  domain: ` + strconv.Quote(domain) + `
 appservice:
   address: http://bridge:29342
   as_token: test-as
