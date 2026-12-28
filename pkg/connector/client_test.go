@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -875,6 +877,51 @@ func TestInlineMediaMessageType(t *testing.T) {
 	}
 }
 
+func TestMatrixVideoUpload(t *testing.T) {
+	for _, test := range []struct {
+		name, fileName, mimeType, wantKind, wantMime string
+	}{
+		{"MP4", "clip.mp4", "video/mp4", "video", "video/mp4"},
+		{"MOV", "IMG_0001.MOV", "video/quicktime", "document", "video/quicktime"},
+		{"M4V", "clip.m4v", "video/x-m4v", "document", "video/x-m4v"},
+		{"MP4_with_codecs", "clip.mp4", `video/mp4; codecs="avc1.64001f"`, "video", "video/mp4"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b := newThreadBridge(t)
+			must := mustNoError(t)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/_matrix/client/v1/media/download/test/file" {
+					_, _ = w.Write([]byte("video"))
+					return
+				}
+				var upload sidecar.UploadRequest
+				if err := json.Unmarshal([]byte(r.FormValue("metadata")), &upload); err != nil {
+					t.Error(err)
+					return
+				}
+				name, mime := optionalStringValue(upload.FileName), optionalStringValue(upload.MimeType)
+				if upload.Kind != test.wantKind || name != test.fileName || mime != test.wantMime {
+					t.Errorf("upload = %q %q %q, want %q %q %q", upload.Kind, name, mime, test.wantKind, test.fileName, test.wantMime)
+				}
+				writeConnectorSidecarResult(t, w, "message", sidecar.MessageMutation{State: sidecar.TransactionCompleted, MessageID: int64Ptr(42)})
+			}))
+			t.Cleanup(server.Close)
+			mx, err := mautrix.NewClient(server.URL, "@bridge:test", "test-token")
+			must(err)
+			b.room.Bridge.Bot = &fakeAppserviceIntent{MatrixAPI: b.room.Bridge.Bot, api: &appservice.IntentAPI{Client: mx}}
+			b.Sidecar = sidecar.NewClient(server.URL)
+			msg := b.matrixReply("$video", nil)
+			msg.ThreadRoot = nil
+			msg.Content = &event.MessageEventContent{
+				MsgType: event.MsgVideo, Body: test.fileName, URL: "mxc://test/file",
+				Info: &event.FileInfo{MimeType: test.mimeType, Width: 640, Height: 480, Duration: 1000, Size: 5},
+			}
+			_, err = b.HandleMatrixMessage(t.Context(), msg)
+			must(err)
+		})
+	}
+}
+
 func TestEffectiveMatrixMessageTypeInfersMediaFromFileMime(t *testing.T) {
 	cases := map[string]struct {
 		mime string
@@ -890,6 +937,7 @@ func TestEffectiveMatrixMessageTypeInfersMediaFromFileMime(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			content := &event.MessageEventContent{
 				MsgType: event.MsgFile,
+				Body:    "clip.mp4",
 				Info:    &event.FileInfo{MimeType: tt.mime},
 			}
 			if got := effectiveMatrixMessageType(content); got != tt.want {

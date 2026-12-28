@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -384,7 +385,7 @@ func (ic *InlineClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) 
 func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
 	features := &event.RoomFeatures{
 		// Clients cache features by ID: bump the date when they change.
-		ID:            "chat.inline.capabilities.2026_12_26_1+dm",
+		ID:            "chat.inline.capabilities.2026_12_28_3+dm",
 		MaxTextLength: maxInlineTextUTF16Units,
 		Formatting: event.FormattingFeatureMap{
 			event.FmtBold: event.CapLevelFullySupported, event.FmtItalic: event.CapLevelFullySupported, event.FmtUnderline: event.CapLevelFullySupported, event.FmtStrikethrough: event.CapLevelFullySupported, event.FmtInlineCode: event.CapLevelFullySupported, event.FmtCodeBlock: event.CapLevelFullySupported, event.FmtSyntaxHighlighting: event.CapLevelFullySupported, event.FmtInlineLink: event.CapLevelFullySupported, event.FmtUserLink: event.CapLevelPartialSupport,
@@ -410,9 +411,8 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 			event.MsgVideo: {
 				// Other videos arrive as files.
 				MimeTypes: map[string]event.CapabilitySupportLevel{
-					"video/mp4":       event.CapLevelFullySupported,
-					"video/quicktime": event.CapLevelFullySupported,
-					"video/*":         event.CapLevelPartialSupport,
+					"video/mp4": event.CapLevelFullySupported,
+					"video/*":   event.CapLevelPartialSupport,
 				},
 				Caption:          event.CapLevelFullySupported,
 				MaxCaptionLength: maxInlineTextUTF16Units,
@@ -482,7 +482,7 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 		MarkAsUnread:         true,
 	}
 	if portal != nil && portal.OtherUserID == "" {
-		features.ID = "chat.inline.capabilities.2026_12_26_1+group"
+		features.ID = "chat.inline.capabilities.2026_12_28_3+group"
 		features.State = event.StateFeatureMap{
 			event.StateRoomName.Type: {Level: event.CapLevelFullySupported},
 		}
@@ -4421,10 +4421,11 @@ func sidecarUploadKindForMatrix(content *event.MessageEventContent) string {
 	case event.MsgImage, event.CapMsgSticker:
 		return "photo"
 	case event.MsgVideo:
-		if inlinePlayableVideo(matrixMediaMimeType(content)) {
+		// Inline requires both the MP4 type and extension for video uploads.
+		fileName := sanitizeMatrixFileName(content.GetFileName())
+		if matrixMediaMimeType(content) == "video/mp4" && strings.EqualFold(path.Ext(fileName), ".mp4") {
 			return "video"
 		}
-		// Inline's apps can't play it; a file still arrives.
 		return "document"
 	case event.MsgAudio:
 		if content.MSC3245Voice != nil && inlineVoiceMimeType(matrixMediaMimeType(content)) {
@@ -4438,30 +4439,28 @@ func sidecarUploadKindForMatrix(content *event.MessageEventContent) string {
 }
 
 func inlineVoiceMimeType(mimeType string) bool {
-	switch strings.ToLower(strings.TrimSpace(strings.SplitN(mimeType, ";", 2)[0])) {
+	switch baseMediaType(mimeType) {
 	case "audio/ogg", "audio/mp4", "audio/x-m4a":
 		return true
 	}
 	return false
 }
 
-func inlinePlayableVideo(mimeType string) bool {
-	switch strings.ToLower(strings.TrimSpace(strings.SplitN(mimeType, ";", 2)[0])) {
-	case "video/mp4", "video/quicktime", "video/x-m4v":
-		return true
-	}
-	return false
+func baseMediaType(mimeType string) string {
+	base, _, _ := strings.Cut(mimeType, ";")
+	return strings.ToLower(strings.TrimSpace(base))
 }
 
 func matrixMediaMimeType(content *event.MessageEventContent) string {
 	if content != nil && content.Info != nil && strings.TrimSpace(content.Info.MimeType) != "" {
+		if effectiveMatrixMessageType(content) == event.MsgVideo {
+			return baseMediaType(content.Info.MimeType)
+		}
 		return strings.TrimSpace(content.Info.MimeType)
 	}
 	switch effectiveMatrixMessageType(content) {
 	case event.MsgImage:
 		return "image/jpeg"
-	case event.MsgVideo:
-		return "video/mp4"
 	case event.MsgAudio:
 		return "audio/ogg"
 	default:

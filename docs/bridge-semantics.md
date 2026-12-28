@@ -285,9 +285,11 @@ applies. HEIC, AVIF, WebP, BMP and TIFF are converted to JPEG (PNG when
 transparent), upright and with the source's colour profile, by decoders built
 into the bridge (WebAssembly; no system libraries needed). GIFs, SVGs, images over
 50 megapixels and anything that fails to decode go as files with their
-original bytes. Videos other than MP4 and QuickTime also go as files, since
-Inline's apps can't play them. As before, a Matrix file with an image type is
-sent as a photo.
+original bytes. As before, a Matrix file with an image type is sent as a photo.
+
+The bridge strips MIME parameters such as `codecs` from video uploads. Only
+`video/mp4` with a filename ending in `.mp4` (case-insensitive) goes as video.
+Other videos, including MOV and M4V, arrive as files.
 
 A workspace Space shows the workspace photo, which is uploaded once per photo
 and removed when the photo is cleared. The connected account shows the user's

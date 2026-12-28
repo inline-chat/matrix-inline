@@ -97,7 +97,7 @@ func TestMatrixStickersGIFsAndVoiceCarryTheirFlags(t *testing.T) {
 		t.Fatal("a sticker sent as a file kept the sticker flag")
 	}
 
-	gif := &event.MessageEventContent{MsgType: event.MsgVideo, Info: &event.FileInfo{MimeType: "video/mp4", MauGIF: true}}
+	gif := &event.MessageEventContent{MsgType: event.MsgVideo, Body: "animation.mp4", Info: &event.FileInfo{MimeType: "video/mp4", MauGIF: true}}
 	request = sidecar.UploadRequest{Kind: sidecarUploadKindForMatrix(gif)}
 	applyMatrixMediaPresentation(&request, gif)
 	if request.Kind != "video" || !request.IsAnimated {
