@@ -1370,9 +1370,9 @@ func (ic *InlineClient) shouldProjectDialog(ctx context.Context, dialog sidecar.
 	if ic.effectiveHiddenDialogsPolicy() == hiddenDialogsInclude {
 		return true
 	}
-	// A stored message can leave just a chat ID for an unlisted reply
-	// thread or a new DM or group. Only the saved room tells them apart.
-	if !dialog.StructureKnown && dialog.ChatListHidden == nil && ic.bridgeReady() {
+	// A rename can supply chat structure without a dialog. Topic updates
+	// bypass projectsTo and can invite the user back into a reply room.
+	if dialog.Archived == nil && dialog.ChatListHidden == nil && ic.bridgeReady() {
 		project, err := ic.projectsUnlisted(ctx, ic.portalKeyForChat(dialog.ChatID))
 		return err == nil && project
 	}

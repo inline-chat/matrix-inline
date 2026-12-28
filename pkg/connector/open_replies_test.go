@@ -568,18 +568,37 @@ func TestOpenRepliesWithholdsLinkWhenAudienceChanges(t *testing.T) {
 }
 
 func TestUnlistedReplyRoomRetriesReactionAfterMembershipError(t *testing.T) {
+	testReplyRoomReactionRetry(t, 80)
+}
+
+func TestUnlistedReplyRoomRetriesNestedReactionAfterMembershipError(t *testing.T) {
+	testReplyRoomReactionRetry(t, 90)
+}
+
+func testReplyRoomReactionRetry(t *testing.T, chatID int64) {
+	t.Helper()
 	b := nestedReplies(t)
 	b.inline.dialogs[80] = sidecar.DialogRecord{ChatID: 80}
 	opened := b.openReplies(managementRoom, "$sent1")
 	if len(opened) != 2 {
 		t.Fatalf("open: %+v", opened)
 	}
+	if chatID != 80 {
+		b.inline.anchors[chatID] = sidecar.ReplyThreadAnchor{ChatID: chatID, ParentChatID: 80, ParentMessageID: 1}
+		b.inline.messages[chatID] = []sidecar.MessageRecord{textMessage(chatID, 1, 2200)}
+		root := b.inline.messages[80][0]
+		root.Metadata.ReplyThread = &sidecar.MessageReplyThreadRecord{ChatID: chatID, ReplyCount: 1}
+		b.stored(root)
+		if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].room != opened[0].room {
+			t.Fatalf("nested reply: %+v", sent)
+		}
+	}
 	b.storeNamespace, b.sidecarEventGeneration = "fixture", "test"
 	b.Sidecar = b.Sidecar.WithSessionNamespace("fixture")
 	seq := uint64(1)
 	reaction := &sidecar.EventEnvelope{
 		SessionNamespace: "fixture", Generation: "test", Reliability: sidecar.EventLossless, Sequence: &seq,
-		Event: sidecar.ClientEvent{Type: "ReactionChanged", ReactionChanged: &sidecar.ReactionChangedEvent{ChatID: 80, MessageID: 1, UserID: 7, Reaction: "👍"}},
+		Event: sidecar.ClientEvent{Type: "ReactionChanged", ReactionChanged: &sidecar.ReactionChangedEvent{ChatID: chatID, MessageID: 1, UserID: 7, Reaction: "👍"}},
 	}
 	b.matrix.membersErr = errors.New("membership unavailable")
 	err := b.handleSequencedSidecarEvent(t.Context(), reaction)
@@ -597,21 +616,24 @@ func TestUnlistedReplyRoomRetriesReactionAfterMembershipError(t *testing.T) {
 // saved room is all there is to go by.
 func TestUnlistedReplyRoomFollowsLeavingAndDMOnly(t *testing.T) {
 	for _, tc := range []struct {
-		name                             string
-		left, dmOnly, bare, listed, sync bool
-		want                             int
+		name                                      string
+		left, dmOnly, bare, renamed, listed, sync bool
+		want                                      int
 	}{
 		{name: "joined", want: 1},
 		{name: "left", left: true},
 		{name: "dm_only", dmOnly: true},
 		{name: "left bare", left: true, bare: true},
 		{name: "left bare sync", left: true, bare: true, sync: true},
+		{name: "left renamed", left: true, renamed: true},
 		{name: "left listed", left: true, listed: true, want: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := nestedReplies(t)
-			if tc.bare || tc.listed {
-				b.inline.dialogs[80] = sidecar.DialogRecord{ChatID: 80, StructureKnown: tc.listed}
+			if tc.listed {
+				b.inline.dialogs[80] = sidecar.DialogRecord{ChatID: 80, StructureKnown: true, Archived: boolPtr(false), Pinned: boolPtr(false)}
+			} else if tc.bare || tc.renamed {
+				b.inline.dialogs[80] = sidecar.DialogRecord{ChatID: 80, StructureKnown: tc.renamed}
 			} else {
 				delete(b.inline.dialogs, 80)
 			}
@@ -634,6 +656,9 @@ func TestUnlistedReplyRoomFollowsLeavingAndDMOnly(t *testing.T) {
 			}
 			if sent := b.matrix.out.take(); len(sent) != tc.want || (tc.want == 0 && b.matrix.out.invitedRoom != "") {
 				t.Fatalf("sent %d messages, want %d; invited to %q", len(sent), tc.want, b.matrix.out.invitedRoom)
+			}
+			if dialog, ok := b.inline.dialogs[80]; ok && b.shouldProjectDialog(t.Context(), dialog) != (tc.want != 0) {
+				t.Fatal("dialog projection disagrees with expected delivery")
 			}
 			// What is already in Matrix still follows Inline's deletions.
 			if skip, err := b.skipHiddenChatRemoval(t.Context(), 80, "MessagesDeleted"); err != nil || skip {
