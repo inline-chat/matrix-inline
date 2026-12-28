@@ -350,6 +350,15 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		cells := 0
 		for child := node.FirstChild; child != nil; child = child.NextSibling {
 			previousStart := cellStart
+			if tag == "li" && units == entity.Offset && !inPre {
+				// Ignore Markdown's indentation until the item produces output.
+				if child.Type == xhtml.TextNode && strings.Trim(child.Data, " \t\r\n\f") == "" {
+					continue
+				}
+				if child.DataAtom == atom.P {
+					cellStart = units
+				}
+			}
 			if tag == "tr" && child.Type == xhtml.ElementNode && (child.Data == "th" || child.Data == "td") {
 				if cells > 0 {
 					write("\t")
