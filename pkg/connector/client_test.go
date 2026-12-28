@@ -636,38 +636,38 @@ func (i *membershipIntent) EnsureJoined(_ context.Context, room id.RoomID, _ ...
 func TestMatrixGroupMemberRemoval(t *testing.T) {
 	const design = "Nothing changed in Inline. Ava is here through the group \"Design\". Remove them from the group in Inline. This room may still list them afterwards. Remove them here again only if Inline still lists them as a direct participant in this thread."
 	const both = "Nothing changed in Inline. Ava is here through the groups \"Design\", \"Research\". Remove them from those groups in Inline. This room may still list them afterwards. Remove them here again only if Inline still lists them as a direct participant in this thread."
-	const denied = "You don't have permission to do that in this Inline chat."
 	for _, tc := range []struct {
-		name    string
-		groups  []string
-		joinErr error
-		want    string
-		reason  event.MessageStatusReason
+		name         string
+		groups       []string
+		joinErr      error
+		want         string
+		wantRemovals int
 	}{
-		{"one group", []string{"Design"}, nil, design, event.MessageStatusUnsupported},
-		{"two groups", []string{"Design", "Research"}, nil, both, event.MessageStatusUnsupported},
-		{"join failed", []string{"Design"}, errors.New("join refused"), design, event.MessageStatusUnsupported},
-		{"lookup failed", nil, nil, denied, event.MessageStatusNoPermission},
+		{"direct member", []string{}, nil, "", 1},
+		{"two groups", []string{"Design", "Research"}, nil, both, 0},
+		{"join failed", []string{"Design"}, errors.New("join refused"), design, 0},
+		{"lookup failed", nil, nil, "", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var removals int
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request sidecar.RemoveChatParticipantRequest
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Error(err)
+				}
+				if request.ChatID != 7 || request.UserID != 42 {
+					t.Errorf("%s request = %+v, want chat 7 user 42", r.URL.Path, request)
+				}
 				switch r.URL.Path {
 				case "/rpc/chat/participants/groups":
-					var request sidecar.RemoveChatParticipantRequest
-					if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-						t.Error(err)
-					}
-					if request.ChatID != 7 || request.UserID != 42 {
-						t.Errorf("unexpected group lookup: %+v", request)
-					}
 					if tc.groups == nil {
 						writeConnectorSidecarError(t, w, "PermissionDenied", "lookup refused")
 						return
 					}
 					writeConnectorSidecarResult(t, w, "participant_groups", tc.groups)
 				case "/rpc/chat/participants/remove":
-					t.Error("unexpected participant removal")
-					writeConnectorSidecarError(t, w, "NotFound", "User is not a participant of this chat")
+					removals++
+					writeConnectorSidecarResult(t, w, "empty", struct{}{})
 				default:
 					t.Errorf("unexpected path %s", r.URL.Path)
 				}
@@ -686,13 +686,28 @@ func TestMatrixGroupMemberRemoval(t *testing.T) {
 				Target: ghost,
 				Type:   bridgev2.Kick,
 			})
-			var status bridgev2.MessageStatus
-			if !errors.As(err, &status) || status.Status != event.MessageStatusFail || !status.IsCertain || !status.SendNotice || status.ErrorReason != tc.reason || status.Message != tc.want {
-				t.Errorf("error = %v, notice = %q, want %q", err, status.Message, tc.want)
+			if removals != tc.wantRemovals {
+				t.Errorf("removals = %d, want %d", removals, tc.wantRemovals)
 			}
-			if tc.groups == nil {
+			var status bridgev2.MessageStatus
+			switch {
+			case tc.groups == nil:
+				var lookupErr *sidecar.Error
+				if !errors.As(err, &status) || status.Status != event.MessageStatusFail || !errors.As(status, &lookupErr) || lookupErr.Category != "PermissionDenied" {
+					t.Errorf("error = %v, want failed status wrapping PermissionDenied", err)
+				}
+			case len(tc.groups) == 0:
+				if err != nil {
+					t.Errorf("direct member removal: %v", err)
+				}
+			default:
+				if !errors.As(err, &status) || status.Status != event.MessageStatusFail || !status.IsCertain || !status.SendNotice || status.ErrorReason != event.MessageStatusUnsupported || status.Message != tc.want {
+					t.Errorf("error = %v, notice = %q, want %q", err, status.Message, tc.want)
+				}
+			}
+			if len(tc.groups) == 0 {
 				if len(intent.rooms) != 0 {
-					t.Errorf("joined after failed lookup: %v", intent.rooms)
+					t.Errorf("unexpected joins: %v", intent.rooms)
 				}
 			} else if len(intent.rooms) != 1 || intent.rooms[0] != portal.MXID {
 				t.Errorf("joins = %v, want [%s]", intent.rooms, portal.MXID)
@@ -705,7 +720,6 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 	dialog := sidecar.DialogRecord{ChatID: 7, Emoji: stringPtr("🚀")}
 	inline := &fakeInline{t: t, dialogs: map[int64]sidecar.DialogRecord{7: dialog}}
 	var failLookup bool
-	var removed bool
 	var updated sidecar.UpdateChatInfoRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -743,18 +757,6 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 			}
 			if request.ChatID != 7 || request.UserID != 42 {
 				t.Fatalf("add participant request = %#v, want chat 7 user 42", request)
-			}
-		case "/rpc/chat/participants/groups":
-			writeConnectorSidecarResult(t, w, "participant_groups", []string{})
-			return
-		case "/rpc/chat/participants/remove":
-			removed = true
-			var request sidecar.RemoveChatParticipantRequest
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				t.Fatalf("decode remove participant request: %v", err)
-			}
-			if request.ChatID != 7 || request.UserID != 42 {
-				t.Fatalf("remove participant request = %#v, want chat 7 user 42", request)
 			}
 		case "/rpc/chat/delete":
 			var request sidecar.DeleteChatRequest
@@ -838,19 +840,14 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 	}
 
 	ghost := &bridgev2.Ghost{Ghost: &database.Ghost{ID: makeUserID("42")}}
-	for _, change := range []bridgev2.MembershipChangeType{bridgev2.Invite, bridgev2.Kick} {
-		if _, err := ic.HandleMatrixMembership(context.Background(), &bridgev2.MatrixMembershipChange{
-			MatrixRoomMeta: bridgev2.MatrixRoomMeta[*event.MemberEventContent]{
-				MatrixEventBase: bridgev2.MatrixEventBase[*event.MemberEventContent]{Portal: portal},
-			},
-			Target: ghost,
-			Type:   change,
-		}); err != nil {
-			t.Fatalf("HandleMatrixMembership(%v) error = %v", change, err)
-		}
-	}
-	if !removed {
-		t.Error("direct participant was not removed")
+	if _, err := ic.HandleMatrixMembership(context.Background(), &bridgev2.MatrixMembershipChange{
+		MatrixRoomMeta: bridgev2.MatrixRoomMeta[*event.MemberEventContent]{
+			MatrixEventBase: bridgev2.MatrixEventBase[*event.MemberEventContent]{Portal: portal},
+		},
+		Target: ghost,
+		Type:   bridgev2.Invite,
+	}); err != nil {
+		t.Fatalf("HandleMatrixMembership(Invite) error = %v", err)
 	}
 	if err := ic.HandleMatrixDeleteChat(context.Background(), &bridgev2.MatrixDeleteChat{
 		Portal:  portal,
