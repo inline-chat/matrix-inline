@@ -34,6 +34,16 @@ func (m *matrixUploadIntent) UploadMedia(ctx context.Context, room id.RoomID, da
 	return m.uploader.UploadMedia(ctx, room, data, name, mime)
 }
 
+func acknowledgeTestEvent(t *testing.T, w http.ResponseWriter, r *http.Request, ack *atomic.Uint64) {
+	t.Helper()
+	var req sidecar.EventAckRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		t.Error(err)
+	}
+	ack.Store(req.Sequence)
+	json.NewEncoder(w).Encode(sidecar.EventAckResponse{Generation: "test", AcknowledgedSequence: req.Sequence})
+}
+
 func TestUploadLimitDoesNotBlockLiveEvents(t *testing.T) {
 	const payload = "abcd"
 	for _, tc := range []struct {
@@ -81,12 +91,7 @@ func TestUploadLimitDoesNotBlockLiveEvents(t *testing.T) {
 					}
 					io.WriteString(w, `{"content_uri":"mxc://example.org/file"}`)
 				case "/rpc/events/ack":
-					var req sidecar.EventAckRequest
-					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-						t.Error(err)
-					}
-					ack.Store(req.Sequence)
-					json.NewEncoder(w).Encode(sidecar.EventAckResponse{Generation: "test", AcknowledgedSequence: req.Sequence})
+					acknowledgeTestEvent(t, w, r, &ack)
 				default:
 					b.inline.ServeHTTP(w, r)
 				}

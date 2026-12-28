@@ -109,7 +109,7 @@ func (ic *InlineClient) retryWorkspaceLinks(ctx context.Context) {
 			if remaining <= 0 {
 				break
 			}
-			remove := !space.Active
+			remove := link.PendingRemoval || !space.Active
 			if parsed, err := strconv.ParseInt(chatID, 10, 64); err == nil {
 				if dialog, known := ic.cachedDialog(parsed); known {
 					remove = remove || !ic.shouldProjectDialog(ctx, dialog) || (dialog.StructureKnown && (dialog.SpaceID == nil || *dialog.SpaceID != space.SpaceID))
@@ -128,15 +128,7 @@ func (ic *InlineClient) retryWorkspaceLinks(ctx context.Context) {
 					continue
 				}
 			}
-			if err := ic.sendWorkspaceLink(ctx, space.RoomID, link.RoomID, remove); err != nil {
-				continue
-			}
-			if remove {
-				delete(space.Links, chatID)
-			} else {
-				link.Attached = true
-				space.Links[chatID] = link
-			}
+			ic.applyWorkspaceLink(ctx, space, chatID, remove)
 		}
 	}
 	if err := ic.saveWorkspaceNavigation(ctx, spaces); err != nil {

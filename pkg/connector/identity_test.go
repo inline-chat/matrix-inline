@@ -86,9 +86,10 @@ type identityStateSend struct {
 }
 type identityMatrixAPI struct {
 	deliveryTestIntent
-	states  []identityStateSend
-	notices []string
-	failure error
+	states      []identityStateSend
+	notices     []string
+	failure     error
+	failureRoom id.RoomID
 }
 
 func (api *identityMatrixAPI) GetMXID() id.UserID { return "@bridge:example.org" }
@@ -100,7 +101,7 @@ func (api *identityMatrixAPI) SendMessage(_ context.Context, _ id.RoomID, _ even
 	return &mautrix.RespSendEvent{EventID: "$notice"}, nil
 }
 func (api *identityMatrixAPI) SendState(_ context.Context, room id.RoomID, typ event.Type, key string, content *event.Content, _ time.Time) (*mautrix.RespSendEvent, error) {
-	if api.failure != nil {
+	if api.failure != nil && (api.failureRoom == "" || api.failureRoom == room) {
 		return nil, api.failure
 	}
 	api.states = append(api.states, identityStateSend{room, typ, key, content})
@@ -497,8 +498,8 @@ func TestWorkspaceRevocationSurvivesReopenAndRetainsIndependentRoom(t *testing.T
 	}
 	client := &InlineClient{AccountID: "1", UserLogin: &bridgev2.UserLogin{UserLogin: login, Bridge: bridge}}
 	api.failure = errors.New("temporary Matrix outage")
-	if err := client.reconcileWorkspaceNavigation(t.Context(), &sidecar.AccountStateSnapshot{RemovedSpaceIDs: []int64{3}}); err == nil {
-		t.Fatal("failed navigation write hidden")
+	if err := client.reconcileWorkspaceNavigation(t.Context(), &sidecar.AccountStateSnapshot{RemovedSpaceIDs: []int64{3}}); err != nil {
+		t.Fatalf("workspace revocation blocked: %v", err)
 	}
 	db.RawDB.Close()
 	db = openTestBridgeDatabase(t, path)
