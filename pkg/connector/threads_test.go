@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -262,9 +265,32 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeConnectorSidecarResult(f.t, w, "chat_state", state)
 	case "/rpc/state/dialogs", "/rpc/dialogs":
+		var req sidecar.DialogsRequest
+		decode(&req)
+		var after int64
+		if req.Cursor != "" {
+			var err error
+			after, err = strconv.ParseInt(req.Cursor, 10, 64)
+			if err != nil {
+				f.t.Error(err)
+				return
+			}
+		}
+		limit := len(f.dialogs)
+		if req.Limit != nil {
+			limit = int(*req.Limit)
+		}
 		page := sidecar.DialogsPage{}
-		for _, dialog := range f.dialogs {
-			page.Dialogs = append(page.Dialogs, dialog)
+		for _, id := range slices.Sorted(maps.Keys(f.dialogs)) {
+			if id <= after {
+				continue
+			}
+			if len(page.Dialogs) == limit {
+				page.NextCursor = strconv.FormatInt(after, 10)
+				break
+			}
+			page.Dialogs = append(page.Dialogs, f.dialogs[id])
+			after = id
 		}
 		writeConnectorSidecarResult(f.t, w, "dialogs", page)
 	case "/rpc/chats/summaries":

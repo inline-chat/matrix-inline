@@ -106,8 +106,10 @@ The bridge only acknowledges the sequence after successful recovery. Matrix
 event size limits still apply to the displayed text.
 
 Dialog reconciliation uses stable chat-ID keyset pagination and persists its
-next cursor in login metadata. Activity reordering cannot skip rows, and large
-accounts resume from the last completed page after restart or RPC-budget yield.
+next cursor in login metadata. Activity reordering cannot skip rows. Only the
+live refresh counts against the Inline request budget when listing chats.
+Cached pages are local. After a restart or RPC-budget yield, the scan resumes
+from the last completed page.
 History coverage advances only after every message in a source-ID page has a
 durable Matrix mapping. Live arrivals do not advance this frontier. On the first
 upgrade, legacy greatest-ID checkpoints are rechecked from the oldest source
