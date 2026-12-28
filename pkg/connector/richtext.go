@@ -371,7 +371,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 	if units > maxInlineTextUTF16Units {
 		return "", nil, errInlineTextTooLong
 	}
-	if content.MsgType == event.MsgEmote && units > 0 {
+	if content.MsgType == event.MsgEmote && units > 0 && len(entities) < 1024 {
 		entities = append(entities, sidecar.MessageEntityRecord{Kind: "TYPE_ITALIC", Length: units})
 	}
 	sort.SliceStable(entities, func(i, j int) bool {

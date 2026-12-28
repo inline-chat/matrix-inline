@@ -448,6 +448,29 @@ func TestMatrixEmotesSentToInline(t *testing.T) {
 			}
 		})
 	}
+	t.Run("entity limit", func(t *testing.T) {
+		b := newThreadBridge(t)
+		msg := b.matrixReply("$wave", nil)
+		msg.ThreadRoot, msg.Content.RelatesTo = nil, nil
+		body := strings.Repeat("x", 1024)
+		msg.Content.MsgType, msg.Content.Body = event.MsgEmote, body
+		msg.Content.Format, msg.Content.FormattedBody = event.FormatHTML, strings.Repeat("<b>x</b>", 1024)
+		_, err := b.HandleMatrixMessage(t.Context(), msg)
+		mustNoError(t)(err)
+		if len(b.inline.sends) != 1 || b.inline.sends[0].Text != body {
+			t.Fatal("expected one send with the full emote text")
+		}
+		entities := b.inline.sends[0].Entities
+		if len(entities) != 1024 {
+			t.Fatalf("got %d entities, want 1024", len(entities))
+		}
+		for i, entity := range entities {
+			want := sidecar.MessageEntityRecord{Kind: "TYPE_BOLD", Offset: int64(i), Length: 1}
+			if entity != want {
+				t.Fatalf("entity %d = %+v, want %+v", i, entity, want)
+			}
+		}
+	})
 }
 
 func TestMatrixEmoteEditSentToInline(t *testing.T) {
