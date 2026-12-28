@@ -127,16 +127,6 @@ func rewriteLinkLabel(node *xhtml.Node, link string, messageLink func(string) st
 	}
 }
 
-func startsWithSummary(node *xhtml.Node) bool {
-	if node.DataAtom == atom.Details {
-		node = node.FirstChild
-		for node != nil && node.Type == xhtml.TextNode && strings.TrimSpace(node.Data) == "" {
-			node = node.NextSibling
-		}
-	}
-	return node != nil && node.DataAtom == atom.Summary && node.FirstChild != nil
-}
-
 // matrixTextToInline walks the Matrix HTML tree directly. Markdown is not an
 // intermediate representation, so literal punctuation and nested entities survive.
 func matrixTextToInline(content *event.MessageEventContent, caption bool, resolve func(id.UserID) *int64, messageLink func(string) string) (string, []sidecar.MessageEntityRecord, error) {
@@ -197,6 +187,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		next    int
 	}
 	var lists []openList
+	markerEnd := -1 // Where the last list marker ended: a collapsible title stays beside it.
 	var walk func(*xhtml.Node, int, bool, bool) error
 	walk = func(node *xhtml.Node, depth int, inPre, skipLinks bool) error {
 		if depth > 128 {
@@ -254,7 +245,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		heading := len(tag) == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6'
 		deferNestedBreak := tag == "hr" || tag == "details" || tag == "summary"
 		block := deferNestedBreak || heading || tag == "table" || tag == "caption" || tag == "tr" || tag == "p" || tag == "div" || tag == "blockquote" || tag == "li" || tag == "pre" || tag == "ul" || tag == "ol"
-		if block {
+		if block && (markerEnd < 0 || tag != "details" && tag != "summary" || strings.TrimSpace(body.String()[markerEnd:]) != "") {
 			newline()
 		}
 		attr := func(name string) string {
@@ -297,6 +288,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 				} else {
 					write("• ")
 				}
+				markerEnd = body.Len()
 			}
 		}
 		startByte, afterBlock := body.Len(), pendingBreak
@@ -364,8 +356,6 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 				}
 				cells++
 				cellStart, pendingBreak = units, false
-			} else if tag == "li" && startsWithSummary(child) && strings.TrimSpace(body.String()[startByte:]) == "" {
-				cellStart = units
 			}
 			if err := walk(child, depth+1, inPre || tag == "pre", skipLinks || tag == "pre" || tag == "code" || tag == "a"); err != nil {
 				return err
