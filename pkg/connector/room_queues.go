@@ -2,11 +2,11 @@ package connector
 
 import (
 	"context"
+	"sync"
 
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/event"
-	"maunium.net/go/mautrix/id"
 )
 
 func queueMatrixRooms(mx *matrix.Connector) {
@@ -24,25 +24,25 @@ func queueMatrixRooms(mx *matrix.Connector) {
 
 	// Bound the number of events held only in memory across all rooms.
 	slots := make(chan struct{}, 1024)
-	last := make(map[id.RoomID]chan struct{})
+	var last sync.Map // Room ID to the done channel of its newest event.
+	dispatch := limitTransfers(handlers)
 	enqueue := func(ctx context.Context, evt *event.Event) {
 		if evt.Mautrix.WasEncrypted {
 			// Mautrix redispatches plaintext within the encrypted event's turn.
-			handlers.Dispatch(ctx, evt)
+			dispatch(ctx, evt)
 			return
 		}
 
-		// Only the synchronous intake loop touches last.
 		slots <- struct{}{}
-		prev := last[evt.RoomID]
 		done := make(chan struct{})
-		last[evt.RoomID] = done
+		prev, busy := last.Swap(evt.RoomID, done)
 		go func() {
-			if prev != nil {
-				<-prev
+			if busy {
+				<-prev.(chan struct{})
 			}
-			handlers.Dispatch(ctx, evt)
+			dispatch(ctx, evt)
 			close(done)
+			last.CompareAndDelete(evt.RoomID, done)
 			<-slots
 		}()
 	}
@@ -52,5 +52,19 @@ func queueMatrixRooms(mx *matrix.Connector) {
 		if typ.Class != event.ToDeviceEventType {
 			intake.On(typ, enqueue)
 		}
+	}
+}
+
+func limitTransfers(handlers *appservice.EventProcessor) appservice.EventHandler {
+	// Each file transfer holds the whole file in memory more than once, so only two run at a time.
+	transfers := make(chan struct{}, 2)
+	return func(ctx context.Context, evt *event.Event) {
+		content := evt.Content.AsMessage()
+		// An edit changes only the caption, so it transfers no file.
+		if (evt.Type == event.EventSticker || content.MsgType.IsMedia()) && content.RelatesTo.GetReplaceID() == "" {
+			transfers <- struct{}{}
+			defer func() { <-transfers }()
+		}
+		handlers.Dispatch(ctx, evt)
 	}
 }
