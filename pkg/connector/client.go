@@ -137,6 +137,7 @@ type InlineClient struct {
 	seededMutes            map[int64]time.Time
 	pendingTags            map[int64]event.RoomTag
 	behindThreads          map[int64]networkid.MessageID
+	threadCursor           int64
 	replyThreads           map[networkid.MessageID]int64 // original message to reply thread
 	failedThreadLookups    map[int64]time.Time
 

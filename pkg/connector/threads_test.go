@@ -1868,3 +1868,33 @@ func TestFirstThreadSendWithIDOnlyConfirmation(t *testing.T) {
 		t.Fatalf("reply lost its link to the original event, %v", err)
 	}
 }
+
+func TestRefusedThreadDoesNotStarveOtherThreads(t *testing.T) {
+	b := newRefusalBridge(t, event.MembershipJoin)
+	ctx, must, db := t.Context(), mustNoError(t), b.UserLogin.Bridge.DB
+	dialog := sidecar.DialogRecord{ChatID: 8, StructureKnown: true}
+	b.inline.dialogs[8], b.dialogs[8] = dialog, dialog
+	key := b.portalKeyForChat(8)
+	must(db.Portal.Insert(ctx, &database.Portal{PortalKey: key, MXID: "!other:example.org", Metadata: &PortalMetadata{}}))
+	must(db.Message.Insert(ctx, &database.Message{ID: makeMessageID(8, 11), Room: key, SenderID: "7", MXID: "$other", Timestamp: time.Unix(100, 0)}))
+	b.inline.anchors[80] = sidecar.ReplyThreadAnchor{ChatID: 80, ParentChatID: 8, ParentMessageID: 11}
+	b.inline.messages[80] = []sidecar.MessageRecord{textMessage(80, 1, 500)}
+	b.markThread(80, makeMessageID(8, 11))
+	// The first page holds one reply, so this many take every page of a pass.
+	b.replies((threadCatchupPages-2)*threadHistoryPage + 2)
+
+	for range 3 {
+		// A new refused reply rewinds the thread and queues it again.
+		must(b.resetThreadCheckpoint(ctx, 70))
+		b.markThread(70, makeMessageID(7, 11))
+		must(b.drainReplyThreads(ctx))
+	}
+	select {
+	case body := <-b.sent:
+		if body != "80/1" {
+			t.Fatalf("sent %q, want 80/1", body)
+		}
+	default:
+		t.Fatal("the other room's thread never caught up")
+	}
+}
