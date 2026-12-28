@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
+	"golang.org/x/image/bmp"
 	"golang.org/x/image/tiff"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/appservice"
@@ -91,7 +92,7 @@ func TestStripJPEGDropsTrailersAndNeedsNoExifWhenUpright(t *testing.T) {
 	if err := jpeg.Encode(&encoded, image.NewGray(image.Rect(0, 0, 16, 8)), nil); err != nil {
 		t.Fatal(err)
 	}
-	data := append([]byte{0xFF, 0xD8}, jpegSegment(0xE1, "http://ns.adobe.com/xap/1.0/\x00<GPSLatitude/>")...)
+	data := append([]byte{0xFF, 0xD8}, jpegSegment(0xE1, "http://ns.adobe.com/xap/1.0/\x00<exif:GPSLatitude>12,34N</exif:GPSLatitude>")...)
 	data = append(data, jpegSegment(0xFE, "secret comment")...)
 	data = append(data, jpegSegment(0xE2, "MPF\x00gain map")...)
 	data = append(data, encoded.Bytes()[2:]...)
@@ -114,6 +115,17 @@ func TestStripJPEGDropsTrailersAndNeedsNoExifWhenUpright(t *testing.T) {
 	if _, err := stripJPEG(data[:len(data)/2]); err == nil {
 		t.Fatal("truncated JPEG accepted")
 	}
+
+	t.Run("zero height", func(t *testing.T) {
+		// The baseline frame header stores the height after the sample precision.
+		frame := jpegSegments(t, data)[0xC0][0]
+		binary.BigEndian.PutUint16(frame[1:], 0)
+		photo, ok := preparePhoto(data, "zero.jpg")
+		if !ok {
+			t.Fatal("zero-height JPEG would be sent with its location intact")
+		}
+		assertNoMetadata(t, photo.Data, "GPSLatitude")
+	})
 }
 
 func TestStripPNGKeepsProfileAndOrientation(t *testing.T) {
@@ -131,6 +143,9 @@ func TestStripPNGKeepsProfileAndOrientation(t *testing.T) {
 	photo, ok := preparePhoto(data, "shot.png")
 	if !ok || photo.MimeType != "image/png" || photo.FileName != "shot.png" {
 		t.Fatalf("preparePhoto() = %q %q %v", photo.MimeType, photo.FileName, ok)
+	}
+	if photo.Width != 4 || photo.Height != 2 {
+		t.Fatalf("size = %dx%d, want 4x2", photo.Width, photo.Height)
 	}
 	assertNoMetadata(t, photo.Data, "secret", "Canon", "tIME")
 	if !bytes.Contains(photo.Data, []byte("iCCP")) {
@@ -263,19 +278,18 @@ func TestImagesThatCantBePhotosGoAsFiles(t *testing.T) {
 	if err := gif.Encode(&animated, image.NewPaletted(image.Rect(0, 0, 2, 2), color.Palette{color.Black, color.White}), nil); err != nil {
 		t.Fatal(err)
 	}
-	// Only the conversion budget rejects these dimensions. A successful
-	// decoder makes a missing check visible without allocating 50 MP.
-	const huge = "test oversized BMP"
-	image.RegisterFormat("bmp", huge, func(io.Reader) (image.Image, error) {
-		return image.NewGray(image.Rect(0, 0, 1, 1)), nil
-	}, func(io.Reader) (image.Config, error) {
-		return image.Config{Width: 7071, Height: 7072}, nil
-	})
+	var huge bytes.Buffer
+	if err := bmp.Encode(&huge, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	header := huge.Bytes()
+	binary.LittleEndian.PutUint32(header[18:], 10000) // claims 10000x10000
+	binary.LittleEndian.PutUint32(header[22:], 10000)
 	for name, data := range map[string][]byte{
 		"gif":     animated.Bytes(),
 		"svg":     []byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`),
 		"garbage": []byte("not an image"),
-		"huge":    []byte(huge),
+		"huge":    header,
 	} {
 		if _, ok := preparePhoto(data, "x"); ok {
 			t.Fatalf("%s prepared as a photo, want a file", name)

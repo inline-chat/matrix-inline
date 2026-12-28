@@ -55,7 +55,7 @@ var convertMu sync.Mutex
 
 func preparePhoto(data []byte, fileName string) (preparedPhoto, bool) {
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+	if err != nil {
 		return preparedPhoto{}, false
 	}
 	switch format {
@@ -72,7 +72,7 @@ func preparePhoto(data []byte, fileName string) (preparedPhoto, bool) {
 		}
 		return preparedPhoto{Data: out, MimeType: "image/png", FileName: photoFileName(fileName, ".png"), Width: cfg.Width, Height: cfg.Height}, true
 	case "heic", "avif", "webp", "bmp", "tiff":
-		if cfg.Width*cfg.Height > maxConvertPixels {
+		if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width*cfg.Height > maxConvertPixels {
 			return preparedPhoto{}, false
 		}
 		return convertPhoto(data, format, fileName)
