@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -30,6 +31,69 @@ func TestMatrixListsHeadingsAndQuotesReachInline(t *testing.T) {
 	}
 	if kinds["TYPE_BOLD"] != "Plan" || kinds["TYPE_BLOCKQUOTE"] != "quoted" {
 		t.Fatalf("entities = %+v", entities)
+	}
+}
+
+func TestMatrixTextAfterBlockStartsOnNewLine(t *testing.T) {
+	for html, want := range map[string]string{
+		`<p>Paid: $10</p>25 orders pending.`:            "Paid: $10\n25 orders pending.",
+		`<del><p>Paid: $10</p></del>25`:                 "Paid: $10\n25",
+		`<ol><li>Paid: $10</li></ol>25 orders pending.`: "1. Paid: $10\n25 orders pending.",
+		`<ul><li>one</li></ul>two`:                      "• one\ntwo",
+		`<blockquote>Approved</blockquote>No, hold it.`: "Approved\nNo, hold it.",
+		`<h2>Plan</h2>Details`:                          "Plan\nDetails",
+		`<pre><code>run</code></pre>Done`:               "run\nDone",
+		"<p>one</p>\ntwo":                               "one\ntwo",
+		`<p>one</p> <p>two</p>`:                         "one \ntwo",
+		"<ul><li>one</li></ul>\t<p>two</p>":             "• one\t\ntwo",
+		"<p>one</p>  \n<p>two</p>":                      "one  \ntwo",
+		`<p>one</p> `:                                   "one ",
+		`<p>one</p><!--note--><br>two`:                  "one\ntwo",
+		"<p>one</p><span>\ntwo</span>":                  "one\ntwo",
+		`<p>one</p><br><br>two`:                         "one\n\ntwo",
+		`<p>one</p><br>two`:                             "one\ntwo",
+	} {
+		content := &event.MessageEventContent{MsgType: event.MsgText, Format: event.FormatHTML, FormattedBody: html}
+		text, _, err := matrixTextToInline(content, false, nil, nil)
+		if err != nil || text != want {
+			t.Errorf("%s => %q (want %q), err=%v", html, text, want, err)
+		}
+	}
+}
+
+func TestMatrixEntityAfterBlock(t *testing.T) {
+	for html, kind := range map[string]string{
+		"<strong>two</strong>":                        "TYPE_BOLD",
+		"<strong><br>two</strong>":                    "TYPE_BOLD",
+		"https://matrix.to/#/!room:example.org/$root": "TYPE_TEXT_URL",
+	} {
+		content := &event.MessageEventContent{MsgType: event.MsgText, Format: event.FormatHTML,
+			FormattedBody: "<p>😀</p>" + html}
+		text, entities, err := matrixTextToInline(content, false, nil, func(string) string { return "two" })
+		if err != nil || text != "😀\ntwo" || len(entities) != 1 ||
+			entities[0].Kind != kind || entities[0].Offset != 3 || entities[0].Length != 3 {
+			t.Errorf("%s => %q, entities = %+v, err=%v", content.FormattedBody, text, entities, err)
+		}
+	}
+	href := "https://example.org"
+	bold := sidecar.MessageEntityRecord{Kind: "TYPE_BOLD", Offset: 4, Length: 3}
+	for _, tc := range []struct {
+		block, want string
+		entities    []sidecar.MessageEntityRecord
+	}{
+		{"<p>😀</p>", "😀 \ntwo", []sidecar.MessageEntityRecord{
+			bold, {Kind: "TYPE_TEXT_URL", Offset: 4, Length: 3, Value: &href},
+		}},
+		{"<table><tr><td>😀</td></tr></table>", "😀\n two", []sidecar.MessageEntityRecord{
+			{Kind: "TYPE_TEXT_URL", Offset: 3, Length: 4, Value: &href}, bold,
+		}},
+	} {
+		content := &event.MessageEventContent{MsgType: event.MsgText, Format: event.FormatHTML,
+			FormattedBody: tc.block + `<a href="https://example.org"> <b>two</b></a>`}
+		text, entities, err := matrixTextToInline(content, false, nil, nil)
+		if err != nil || text != tc.want || !reflect.DeepEqual(entities, tc.entities) {
+			t.Errorf("%s => %q, entities = %+v, err=%v", content.FormattedBody, text, entities, err)
+		}
 	}
 }
 

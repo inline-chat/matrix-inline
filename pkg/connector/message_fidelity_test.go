@@ -387,10 +387,12 @@ func TestMatrixTableCellsAndEmojiRetainTextAndOffsets(t *testing.T) {
 func TestMatrixEmojiCaptionAndTableSections(t *testing.T) {
 	for html, want := range map[string]string{
 		`12<table><tr><td>34</td></tr></table>56`:                        "12\n34\n56",
+		"<table><tr><td>1</td></tr></table>\t<b>2</b>":                   "1\n\t2",
 		`<img data-mx-emoticon src="mxc://example/one">`:                 ":unnamed-emoji:",
 		`<img data-mx-emoticon src="mxc://example/one" alt=":success:">`: ":success:",
 		`<img data-mx-emoticon title=":retry:" src="mxc://example/one">`: ":retry:",
 		`<img alt="&lt;img&gt;" src="https://invalid.example/photo">`:    "<img>",
+		`<table><tr><td><p>1</p></td><td> <b>2</b></td></tr></table>`:    "1\t 2",
 		`<table><caption>Amounts</caption><tr><td><p>1</p></td><td><p>2</p></td><td></td></tr><tfoot><tr><td>Total</td><td>3</td></tr></tfoot></table>`: "Amounts\n1\t2\t\nTotal\t3",
 		`<mx-reply><img data-mx-emoticon alt=":quoted:"></mx-reply><b>hello</b> <img data-mx-emoticon alt=":new:">`:                                     "hello :new:",
 	} {
