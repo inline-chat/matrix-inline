@@ -97,6 +97,9 @@ and reading a thread the account never opened changes nothing in Inline.
   and aren't posted again. Clearing or deleting the thread later removes them
   there too. Losing access to a thread does not authorize redacting its
   replies from the shared parent timeline.
+- If Matrix refuses a thread's original message, the thread can't appear under
+  it. A thread never opened in Inline then isn't shown when hidden chats are
+  excluded, even replies from other people.
 - A quiet thread loads once its original message is in Matrix. The bridge looks
   for these during paginated dialog scans. Large accounts may need several passes.
 - In a new room, a thread starts with its first replies, up to
@@ -361,11 +364,15 @@ by transaction or confirmed Inline ID. Incoming messages still arrive.
 Inline’s copy of text sent or edited from Matrix sets the baseline. Only
 later changes in Inline appear as edits.
 
-A failing source event is replayed with backoff rather than skipped. An update
-for a message that is no longer in history, or a profile update for a user not
-in durable state, has nothing to project and is acknowledged. So is an event
-type from a newer adapter that this connector doesn't know; it is logged once
-per type. Malformed events still stall the stream.
+A failing source event is replayed with backoff rather than skipped, unless
+Matrix permanently refuses the message or edit. Lifting the block doesn't
+normally bring a skipped message back, but a later history sync or resync can.
+A later read can cover a skipped message.
+
+An update for a message that is no longer in history, or a profile update for a
+user not in durable state, has nothing to project and is acknowledged. So is an
+event type from a newer adapter that this connector doesn't know; it is logged
+once per type. Malformed events still stall the stream.
 
 Source read intents are stored durably per login and account namespace. With the
 supported double-puppet transport, the bridge sends private read/fully-read
