@@ -318,7 +318,7 @@ func (ic *InlineClient) projectsTo(ctx context.Context, place chatPlace, dialog 
 		return false, nil
 	case place.unlisted && ic.effectiveHiddenDialogsPolicy() != hiddenDialogsInclude:
 		return false, nil
-	case dialog == nil:
+	case dialog == nil || (!ic.dmOnly && !dialog.StructureKnown && dialog.ChatListHidden == nil):
 		return ic.projectsUnlisted(ctx, place.key)
 	default:
 		return ic.shouldProjectDialog(ctx, *dialog), nil
