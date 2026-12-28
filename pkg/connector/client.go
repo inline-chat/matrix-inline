@@ -610,10 +610,6 @@ func (ic *InlineClient) handleMatrixMediaMessage(ctx context.Context, msg *bridg
 			kind = "document"
 		}
 	}
-	if kind == "document" {
-		// Inline percent-decodes document names once.
-		fileName = strings.ReplaceAll(fileName, "%", "%25")
-	}
 	request := sidecar.UploadRequest{Peer: sidecar.ChatPeer(chatID), Kind: kind, FileName: optionalString(fileName), MimeType: optionalString(mimeType), SizeBytes: uint64Ptr(uint64(len(data))), Caption: nonemptyCaption(caption), Entities: entities, ExternalID: matrixExternalID(msg), RandomID: matrixRandomID(msg), ReplyToMessageID: reply}
 	if msg.Content.Info != nil {
 		request.Width = uint32PtrFromInt(msg.Content.Info.Width)
