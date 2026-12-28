@@ -224,7 +224,9 @@ app didn't mark as links. Unicode ranges use checked UTF-16 coordinates.
 
 Text and captions from Matrix are accepted up to Inline's 100,000 UTF-16 unit
 limit. Inline text that would not fit in a Matrix event first loses its
-formatting, then is cut with a notice pointing to Inline for the rest.
+formatting, then is cut with a notice pointing to Inline for the rest. Any
+buttons stay below the notice. If their list is too long to fit, its web links
+show as `Only in Inline: <label>`, without their addresses.
 Custom-emoji reactions and polls fail with an explicit status instead of being
 dropped.
 
@@ -333,8 +335,8 @@ ID and label. It cannot grant access. The bridge looks up the current message
 in Inline and accepts only one matching callback.
 
 - Destructive actions, buttons asking for confirmation, forms and widgets
-  require Inline. Web buttons can appear as links. Sticker events, truncated
-  messages or messages bridged before this version may lack codes.
+  require Inline. Web buttons can appear as links. Sticker events or messages
+  bridged before this version may lack codes.
 - A successful press means Inline accepted the interaction. The bridge cannot
   safely attribute a bot's toast or alert to a message because interaction IDs
   are scoped to each bot. Check Inline for the bot's answer.

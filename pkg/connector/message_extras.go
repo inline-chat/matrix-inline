@@ -111,11 +111,12 @@ func vCardCaption(data []byte) string {
 
 // appendInlineActionsNotice lists a bot message's buttons and explains how
 // to press callbacks. Buttons that open a web page become links.
-func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, portal *bridgev2.Portal, chatID, messageID int64, revision *int64, actions []sidecar.MessageActionRecord) {
+func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, portal *bridgev2.Portal, chatID, messageID int64, revision *int64, actions []sidecar.MessageActionRecord) string {
 	if converted == nil || len(converted.Parts) == 0 || converted.Parts[0].Content == nil {
-		return
+		return ""
 	}
 	plain := make([]string, 0, len(actions))
+	compact := make([]string, 0, len(actions))
 	rich := make([]string, 0, len(actions))
 	callback := slices.ContainsFunc(actions, func(a sidecar.MessageActionRecord) bool {
 		return a.Kind == "callback" && a.ActionID != "" && strings.TrimSpace(a.Label) != ""
@@ -144,21 +145,23 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, portal *bri
 			}
 			pressable = true
 			plain = append(plain, label)
+			compact = append(compact, label)
 			rich = append(rich, html.EscapeString(label))
 			continue
 		}
 		linked = true
 		plain = append(plain, linkPrefix+label+" ("+href+")")
+		compact = append(compact, "Only in Inline: "+label)
 		rich = append(rich, linkPrefix+`<a href="`+html.EscapeString(href)+`">`+html.EscapeString(label)+`</a>`)
 	}
 	content := converted.Parts[0].Content
 	if len(plain) == 0 {
-		return
+		return ""
 	}
 	switch content.MsgType {
 	case event.MsgText, event.MsgNotice, event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile:
 	default:
-		return
+		return ""
 	}
 	if (content.URL != "" || content.File != nil) && content.Body == content.FileName {
 		content.Body, content.Format, content.FormattedBody = "", "", ""
@@ -187,7 +190,12 @@ func appendInlineActionsNotice(converted *bridgev2.ConvertedMessage, portal *bri
 		content.FormattedBody += "<em>" + strings.ReplaceAll(notice, "\n", "<br>") + "</em>"
 	}
 	if content.Body != "" {
-		content.Body += "\n\n"
+		prefix = "\n\n" + prefix
 	}
-	content.Body += prefix + strings.Join(plain, sep) + suffix
+	notice := prefix + strings.Join(plain, sep) + suffix
+	if jsonStringLen(notice) > maxMatrixTextBytes-jsonStringLen(matrixTextCutOffNotice) && jsonStringLen(content.Body+notice) > maxMatrixTextBytes {
+		notice = prefix + strings.Join(compact, sep) + suffix
+	}
+	content.Body += notice
+	return notice
 }

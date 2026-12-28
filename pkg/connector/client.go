@@ -3999,9 +3999,9 @@ func convertInlineMessage(ctx context.Context, portal *bridgev2.Portal, intent b
 	applyInlineMediaPresentation(converted, data, true)
 	applyInlineRecordEntities(ctx, portal, converted, data)
 	applyInlineForwardNotice(ctx, portal, converted, data.Metadata.Forward)
-	appendInlineActionsNotice(converted, portal, data.ChatID, data.MessageID, data.Metadata.Revision, data.Metadata.Actions)
+	actions := appendInlineActionsNotice(converted, portal, data.ChatID, data.MessageID, data.Metadata.Revision, data.Metadata.Actions)
 	applyInlineLinkPreviews(ctx, portal, intent, converted, data.Metadata.Attachments)
-	fitInlineTextForMatrix(converted)
+	fitInlineTextForMatrix(converted, actions)
 	setInlineMessageFingerprint(converted, data)
 	return converted, nil
 }
@@ -4030,9 +4030,9 @@ func convertInlineMessageEdit(ctx context.Context, portal *bridgev2.Portal, inte
 	}
 	applyInlineRecordEntities(ctx, portal, converted, data)
 	applyInlineForwardNotice(ctx, portal, converted, data.Metadata.Forward)
-	appendInlineActionsNotice(converted, portal, data.ChatID, data.MessageID, data.Metadata.Revision, data.Metadata.Actions)
+	actions := appendInlineActionsNotice(converted, portal, data.ChatID, data.MessageID, data.Metadata.Revision, data.Metadata.Actions)
 	applyInlineLinkPreviews(ctx, portal, intent, converted, data.Metadata.Attachments)
-	fitInlineTextForMatrix(converted)
+	fitInlineTextForMatrix(converted, actions)
 	setInlineMessageFingerprint(converted, data)
 	return &bridgev2.ConvertedEdit{ModifiedParts: []*bridgev2.ConvertedEditPart{converted.Parts[0].ToEditPart(existing[0])}}, nil
 }

@@ -566,18 +566,18 @@ const matrixTextCutOffNotice = "\n\n… (message cut off, open Inline to read th
 // fitInlineTextForMatrix keeps converted text under maxMatrixTextBytes. It
 // drops the formatted body first and cuts the plain body only when that alone
 // is still too long.
-func fitInlineTextForMatrix(converted *bridgev2.ConvertedMessage) {
+func fitInlineTextForMatrix(converted *bridgev2.ConvertedMessage, actions string) {
 	if converted == nil {
 		return
 	}
 	for _, part := range converted.Parts {
 		if part != nil && part.Content != nil {
-			fitMatrixContentText(part.Content)
+			fitMatrixContentText(part.Content, actions)
 		}
 	}
 }
 
-func fitMatrixContentText(content *event.MessageEventContent) bool {
+func fitMatrixContentText(content *event.MessageEventContent, actions string) bool {
 	if jsonStringLen(content.Body)+jsonStringLen(content.FormattedBody) <= maxMatrixTextBytes {
 		return false
 	}
@@ -586,7 +586,7 @@ func fitMatrixContentText(content *event.MessageEventContent) bool {
 	if jsonStringLen(content.Body) <= maxMatrixTextBytes {
 		return true
 	}
-	budget := maxMatrixTextBytes - jsonStringLen(matrixTextCutOffNotice)
+	budget := maxMatrixTextBytes - jsonStringLen(matrixTextCutOffNotice) - jsonStringLen(actions)
 	used, cut := 0, 0
 	for offset, r := range content.Body {
 		size := jsonRuneLen(r, utf8.RuneLen(r))
@@ -596,11 +596,7 @@ func fitMatrixContentText(content *event.MessageEventContent) bool {
 		used += size
 		cut = offset + utf8.RuneLen(r)
 	}
-	lastLine := strings.LastIndexByte(content.Body[:cut], '\n') + 1
-	if line := content.Body[lastLine:]; len(line) > 10 && line[0] == '[' && line[9:11] == "] " && validButtonCode(line[1:9]) {
-		cut = lastLine
-	}
-	content.Body = strings.TrimRightFunc(content.Body[:cut], func(r rune) bool { return r == ' ' || r == '\n' || r == '\t' }) + matrixTextCutOffNotice
+	content.Body = strings.TrimRightFunc(content.Body[:cut], func(r rune) bool { return r == ' ' || r == '\n' || r == '\t' }) + matrixTextCutOffNotice + actions
 	return true
 }
 

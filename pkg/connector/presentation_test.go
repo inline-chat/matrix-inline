@@ -229,6 +229,36 @@ func TestURLButtonsBecomeLinks(t *testing.T) {
 	if links.Parts[0].Content.Body != "Ready\n\nLinks: Docs (https://inline.chat/docs)" {
 		t.Fatalf("links-only body = %q", links.Parts[0].Content.Body)
 	}
+
+	const baseURL = "https://example.org/"
+	url := baseURL + strings.Repeat("x", 1989-len(baseURL))
+	actions := make([]sidecar.MessageActionRecord, 14)
+	for i := range actions {
+		actions[i] = sidecar.MessageActionRecord{Kind: "open_url", Label: "Docs", URL: &url}
+	}
+	*content = event.MessageEventContent{MsgType: event.MsgText, Body: "Ready"}
+	linksNotice := appendInlineActionsNotice(converted, nil, 7, 11, nil, actions)
+	fitInlineTextForMatrix(converted, linksNotice)
+	if got := strings.Count(content.Body, "Docs ("+url+")"); got != 14 {
+		t.Fatalf("got %d Docs links, want 14 when the whole message fits", got)
+	}
+
+	url = baseURL + strings.Repeat("x", 2000)
+	actions = append(actions,
+		sidecar.MessageActionRecord{Kind: "callback", ActionID: "approve", Label: "Approve"},
+		sidecar.MessageActionRecord{Kind: "callback", ActionID: "deny", Label: "Deny"},
+	)
+	*content = event.MessageEventContent{MsgType: event.MsgText, Body: strings.Repeat("x", 30_000)}
+	notice := appendInlineActionsNotice(converted, nil, 7, 11, nil, actions)
+	fitInlineTextForMatrix(converted, notice)
+	want := matrixTextCutOffNotice + "\n\nButtons (reply with !inline inline-press <code>):\n" +
+		strings.Repeat("Only in Inline: Docs\n", 14) + "[5153c944] Approve\n[d1aebbce] Deny"
+	if !strings.HasSuffix(content.Body, want) {
+		t.Fatalf("expected 14 Inline-only links and both press lines, got ending %q", strings.TrimLeft(content.Body, "x"))
+	}
+	if len(mustConnectorJSON(t, content.Body)) > maxMatrixTextBytes+2 {
+		t.Fatal("cut body with buttons exceeds the Matrix limit")
+	}
 }
 
 func TestChatLinksPointAtBridgedRooms(t *testing.T) {

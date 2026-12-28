@@ -167,21 +167,26 @@ func TestLongInlineTextIsCutToFitAMatrixEvent(t *testing.T) {
 		t.Fatalf("short message = %#v, %v", short, err)
 	}
 
-	t.Run("partial press line", func(t *testing.T) {
+	t.Run("buttons", func(t *testing.T) {
 		b := newThreadBridge(t)
 		data := b.original()
-		const whole = "\n\nButtons (reply with !inline inline-press <code>):\n[abc8cba0] Deny"
-		const partial = "\n[00000000] Approve"
-		data.Content.Text = strings.Repeat("x", maxMatrixTextBytes-jsonStringLen(whole+partial+matrixTextCutOffNotice))
 		data.Metadata.Actions = []sidecar.MessageActionRecord{
+			{Kind: "callback", ActionID: "yes", Label: "Yes, proceed"},
 			{Kind: "callback", ActionID: "no", Label: "Deny"},
-			{Kind: "callback", ActionID: "yes", Label: "Approve all"},
-			{Kind: "callback", ActionID: "approve", Label: "Approve all pending requests in this conversation"},
 		}
-		converted, err := convertInlineMessage(t.Context(), b.room, &b.matrix.out, data)
-		mustNoError(t)(err)
-		if got := converted.Parts[0].Content.Body; got != data.Content.Text+whole+matrixTextCutOffNotice {
-			t.Fatalf("button lines after cut = %q", strings.TrimPrefix(got, data.Content.Text))
+		const buttons = "\n\nButtons (reply with !inline inline-press <code>):\n[369a2c3d] Yes, proceed\n[abc8cba0] Deny"
+		room := maxMatrixTextBytes - jsonStringLen(buttons)
+		for _, size := range []int{room, room + 1, 30_000} {
+			data.Content.Text = strings.Repeat("x", size)
+			converted, err := convertInlineMessage(t.Context(), b.room, &b.matrix.out, data)
+			mustNoError(t)(err)
+			want := data.Content.Text + buttons
+			if size > room {
+				want = data.Content.Text[:room-jsonStringLen(matrixTextCutOffNotice)] + matrixTextCutOffNotice + buttons
+			}
+			if got := converted.Parts[0].Content.Body; got != want {
+				t.Errorf("%d bytes of text, got ending %q", size, strings.TrimLeft(got, "x"))
+			}
 		}
 	})
 
@@ -223,7 +228,7 @@ func TestLongFormattedInlineTextDropsFormattingBeforeCutting(t *testing.T) {
 		Format:        event.FormatHTML,
 		FormattedBody: "<b>" + strings.Repeat("x", 20_000) + "</b>",
 	}
-	if !fitMatrixContentText(content) {
+	if !fitMatrixContentText(content, "") {
 		t.Fatal("fitMatrixContentText() = false, want the formatted body dropped")
 	}
 	if content.FormattedBody != "" || content.Body != strings.Repeat("x", 20_000) {

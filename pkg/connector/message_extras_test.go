@@ -118,4 +118,13 @@ func TestBotButtonsAreListed(t *testing.T) {
 	if len(edit.ModifiedParts) != 1 || edit.ModifiedParts[0].Content.Body != "Deploy?\n\n"+heading+"\n[08689239] Retry" {
 		t.Fatalf("unexpected edit: %+v", edit)
 	}
+
+	data.Content.Text = strings.Repeat("计划&", 5_000)
+	edit, err = convertInlineMessageEdit(t.Context(), b.room, &b.matrix.out, []*database.Message{row}, data)
+	mustNoError(t)(err)
+	body := edit.ModifiedParts[0].Content.Body
+	if !strings.HasSuffix(body, matrixTextCutOffNotice+"\n\n"+heading+"\n[08689239] Retry") ||
+		len(mustConnectorJSON(t, body)) > maxMatrixTextBytes+2 {
+		t.Fatal("long edit must fit Matrix and keep the complete Retry line")
+	}
 }
