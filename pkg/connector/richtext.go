@@ -679,18 +679,19 @@ const maxMatrixTextBytes = 28_000
 
 const matrixTextCutOffNotice = "\n\n… (message cut off, open Inline to read the rest)"
 
-// fitInlineTextForMatrix reports only cuts to the plain body. Dropping
-// formatting alone still leaves the complete text available for edits.
-func fitInlineTextForMatrix(content *event.MessageEventContent) bool {
+// fitInlineTextForMatrix keeps converted text under maxMatrixTextBytes and
+// reports only cuts to the plain body. Dropping formatting alone still leaves
+// the complete text available for edits.
+func fitInlineTextForMatrix(content *event.MessageEventContent, actions string) bool {
 	if content == nil {
 		return false
 	}
 	body := content.Body
-	fitMatrixContentText(content)
+	fitMatrixContentText(content, actions)
 	return content.Body != body
 }
 
-func fitMatrixContentText(content *event.MessageEventContent) bool {
+func fitMatrixContentText(content *event.MessageEventContent, actions string) bool {
 	if jsonStringLen(content.Body)+jsonStringLen(content.FormattedBody) <= maxMatrixTextBytes {
 		return false
 	}
@@ -699,7 +700,7 @@ func fitMatrixContentText(content *event.MessageEventContent) bool {
 	if jsonStringLen(content.Body) <= maxMatrixTextBytes {
 		return true
 	}
-	budget := maxMatrixTextBytes - jsonStringLen(matrixTextCutOffNotice)
+	budget := maxMatrixTextBytes - jsonStringLen(matrixTextCutOffNotice) - jsonStringLen(actions)
 	used, cut := 0, 0
 	for offset, r := range content.Body {
 		size := jsonRuneLen(r, utf8.RuneLen(r))
@@ -709,11 +710,7 @@ func fitMatrixContentText(content *event.MessageEventContent) bool {
 		used += size
 		cut = offset + utf8.RuneLen(r)
 	}
-	lastLine := strings.LastIndexByte(content.Body[:cut], '\n') + 1
-	if line := content.Body[lastLine:]; len(line) > 10 && line[0] == '[' && line[9:11] == "] " && validButtonCode(line[1:9]) {
-		cut = lastLine
-	}
-	content.Body = strings.TrimRightFunc(content.Body[:cut], func(r rune) bool { return r == ' ' || r == '\n' || r == '\t' }) + matrixTextCutOffNotice
+	content.Body = strings.TrimRightFunc(content.Body[:cut], func(r rune) bool { return r == ' ' || r == '\n' || r == '\t' }) + matrixTextCutOffNotice + actions
 	return true
 }
 

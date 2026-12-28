@@ -4059,9 +4059,9 @@ func convertInlineMessage(ctx context.Context, portal *bridgev2.Portal, intent b
 	applyInlineMediaPresentation(converted, data, true)
 	applyInlineRecordEntities(ctx, portal, converted, data)
 	applyInlineForwardNotice(ctx, portal, converted, data.Metadata.Forward)
-	appendInlineActionsNotice(converted, portal, data.ChatID, data.MessageID, data.Metadata.Revision, data.Metadata.Actions)
+	actions := appendInlineActionsNotice(converted, portal, data.ChatID, data.MessageID, data.Metadata.Revision, data.Metadata.Actions)
 	applyInlineLinkPreviews(ctx, portal, intent, converted, data.Metadata.Attachments)
-	finalizeInlineMessage(converted, data)
+	finalizeInlineMessage(converted, data, actions)
 	return converted, nil
 }
 
@@ -4089,19 +4089,19 @@ func convertInlineMessageEdit(ctx context.Context, portal *bridgev2.Portal, inte
 	}
 	applyInlineRecordEntities(ctx, portal, converted, data)
 	applyInlineForwardNotice(ctx, portal, converted, data.Metadata.Forward)
-	appendInlineActionsNotice(converted, portal, data.ChatID, data.MessageID, data.Metadata.Revision, data.Metadata.Actions)
+	actions := appendInlineActionsNotice(converted, portal, data.ChatID, data.MessageID, data.Metadata.Revision, data.Metadata.Actions)
 	applyInlineLinkPreviews(ctx, portal, intent, converted, data.Metadata.Attachments)
-	finalizeInlineMessage(converted, data)
+	finalizeInlineMessage(converted, data, actions)
 	return &bridgev2.ConvertedEdit{ModifiedParts: []*bridgev2.ConvertedEditPart{converted.Parts[0].ToEditPart(existing[0])}}, nil
 }
 
-func finalizeInlineMessage(converted *bridgev2.ConvertedMessage, data sidecar.MessageRecord) {
+func finalizeInlineMessage(converted *bridgev2.ConvertedMessage, data sidecar.MessageRecord, actions string) {
 	if converted == nil {
 		return
 	}
 	for _, part := range converted.Parts {
 		if part != nil {
-			cut := fitInlineTextForMatrix(part.Content)
+			cut := fitInlineTextForMatrix(part.Content, actions)
 			part.DBMetadata = &MessageMetadata{InlineFingerprint: inlineMessageFingerprint(data), MediaHandled: data.Content.Type == "media", SourceRevision: data.Metadata.Revision, SourceEditTimestamp: data.Metadata.EditTimestamp, MatrixContent: cloneMatrixContent(part.Content), MatrixBodyCut: &cut, MediaIdentity: inlineMediaIdentity(data.Content), PreviewDigest: inlinePreviewDigest(data)}
 		}
 	}
