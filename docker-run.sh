@@ -87,9 +87,8 @@ function generate_registration_from_config {
 		exit 1
 	fi
 
-	user_regex=$(echo "${username_tpl}" | sed 's/{{\.}}/.+/g')
-	user_regex="@${user_regex}:${hs_domain}"
-	user_regex=$(echo "${user_regex}" | sed 's/\./\\./g')
+	user_regex=$(printf '%s\n' "@${username_tpl}:${hs_domain}" | sed 's/[][\\.^$*+?(){}|]/\\&/g; s/\\{\\{[^}]*}\\}/.+/')
+	user_regex="^${user_regex}$"
 
 	APP_ID="${app_id}" \
 	APP_URL="${app_url}" \
