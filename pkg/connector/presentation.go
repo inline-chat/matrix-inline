@@ -205,10 +205,30 @@ func matrixLinkEventID(value string, room id.RoomID) id.EventID {
 	return id.EventID(eventID)
 }
 
+func (ic *InlineClient) matrixChatLink(ctx context.Context, portal *bridgev2.Portal, value string) string {
+	path, ok := strings.CutPrefix(value, "https://matrix.to/#/")
+	if !ok {
+		return ""
+	}
+	roomID, err := url.PathUnescape(path)
+	if err != nil || !strings.HasPrefix(roomID, "!") {
+		return ""
+	}
+	target, err := portal.Bridge.GetPortalByMXID(ctx, id.RoomID(roomID))
+	if err != nil {
+		return ""
+	}
+	chatID, err := ic.validateMessagePortal(target)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("inline://chat/%d", chatID)
+}
+
 func (ic *InlineClient) matrixMessageLinkResolver(ctx context.Context, portal *bridgev2.Portal) func(string) string {
 	return func(value string) string {
 		if matrixEventLinks.FindString(value) != value {
-			return ""
+			return ic.matrixChatLink(ctx, portal, value)
 		}
 		eventID := matrixLinkEventID(value, portal.MXID)
 		if eventID == "" {
