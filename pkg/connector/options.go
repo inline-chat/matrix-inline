@@ -253,11 +253,22 @@ func (ic *InlineClient) inheritedMute(ctx context.Context, chatID int64) (bool, 
 		if dialog.NotificationMode != nil {
 			return *dialog.NotificationMode == string(sidecar.DialogNotificationNone), nil
 		}
-		parent, err := ic.savedParentChatID(ctx, dialog)
-		if err != nil || parent == nil {
+		if dialog.ParentChatID != nil {
+			chatID = *dialog.ParentChatID
+			continue
+		}
+		if dialog.StructureKnown || !ic.bridgeReady() {
+			break
+		}
+		portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(chatID))
+		if err != nil || portal == nil {
 			return false, err
 		}
-		chatID = *parent
+		meta, _ := portal.Metadata.(*PortalMetadata)
+		if meta == nil || meta.InlineParentChatID == nil {
+			break
+		}
+		chatID = *meta.InlineParentChatID
 	}
 	return false, nil
 }

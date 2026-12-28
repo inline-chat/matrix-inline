@@ -11,7 +11,6 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -969,7 +968,7 @@ func (ic *InlineClient) HandleMatrixMembership(ctx context.Context, msg *bridgev
 	case bridgev2.Kick, bridgev2.RevokeInvite:
 		request := sidecar.RemoveChatParticipantRequest{ChatID: chatID, UserID: userID}
 		// Removing a direct entry can succeed while a group still grants access.
-		groups, lookupErr := ic.participantGroups(ctx, request)
+		groups, lookupErr := ic.Sidecar.ParticipantGroups(ctx, request)
 		if lookupErr != nil {
 			return nil, inlineMutationError(actionChat, lookupErr)
 		}
@@ -989,45 +988,6 @@ func (ic *InlineClient) HandleMatrixMembership(ctx context.Context, msg *bridgev
 		return nil, inlineMutationError(actionChat, err)
 	}
 	return &bridgev2.MatrixMembershipResult{}, nil
-}
-
-// Inline grants access through the thread and its root, not intermediate parents.
-func (ic *InlineClient) participantGroups(ctx context.Context, request sidecar.RemoveChatParticipantRequest) ([]string, error) {
-	groups, err := ic.Sidecar.ParticipantGroups(ctx, request)
-	if err != nil {
-		return nil, err
-	}
-	root := request.ChatID
-	for depth := 0; depth < 16; depth++ {
-		dialog, known, err := ic.storedDialog(ctx, root)
-		if err != nil {
-			return nil, err
-		}
-		if !known {
-			if cached, ok := ic.cachedDialog(root); ok {
-				dialog = cached
-			}
-		}
-		parent, err := ic.savedParentChatID(ctx, dialog)
-		if err != nil {
-			return nil, err
-		}
-		if parent == nil {
-			if root == request.ChatID {
-				return groups, nil
-			}
-			request.ChatID = root
-			inherited, err := ic.Sidecar.ParticipantGroups(ctx, request)
-			if err != nil {
-				return nil, err
-			}
-			groups = append(groups, inherited...)
-			slices.Sort(groups)
-			return slices.Compact(groups), nil
-		}
-		root = *parent
-	}
-	return nil, errors.New("could not resolve Inline thread root")
 }
 
 func (ic *InlineClient) HandleMatrixDeleteChat(ctx context.Context, msg *bridgev2.MatrixDeleteChat) error {

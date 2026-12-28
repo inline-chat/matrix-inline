@@ -179,7 +179,7 @@ Creation types are `thread` (ordinary private chat), `private_channel`, and
 as the parent. Source permissions decide creation and participant access.
 Native child creation and true group-DM creation are not advertised.
 
-If you remove someone who has thread access through a group, the bridge
+If you remove someone in a group on the thread itself, the bridge
 leaves Inline unchanged and names the groups to remove them from in Inline.
 It tries to add them back to the Matrix room because they still have access.
 

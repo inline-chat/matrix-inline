@@ -3625,13 +3625,7 @@ mod tests {
                 }
             })
         });
-        let client = InlineClient::builder().backend(backend).build().spawn();
-        client
-            .connect(ConnectRequest::new(AuthCredential::AccessToken {
-                token: AuthToken::try_new("token").unwrap(),
-            }))
-            .await
-            .unwrap();
+        let client = connected_client(backend).await;
         let clear = |id, days, threads| {
             SidecarCommand::ClearHistory(ClearHistoryRequest {
                 chat_id: InlineId::new(id),
