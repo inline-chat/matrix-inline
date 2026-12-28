@@ -25,7 +25,17 @@ func queueMatrixRooms(mx *matrix.Connector) {
 	// Bound the number of events held only in memory across all rooms.
 	slots := make(chan struct{}, 1024)
 	var last sync.Map // Room ID to the done channel of its newest event.
-	dispatch := limitTransfers(handlers)
+	// Each file transfer holds the whole file in memory more than once, so only two run at a time.
+	transfers := make(chan struct{}, 2)
+	dispatch := func(ctx context.Context, evt *event.Event) {
+		content := evt.Content.AsMessage()
+		// An edit changes only the caption, so it transfers no file.
+		if (evt.Type == event.EventSticker || content.MsgType.IsMedia()) && content.RelatesTo.GetReplaceID() == "" {
+			transfers <- struct{}{}
+			defer func() { <-transfers }()
+		}
+		handlers.Dispatch(ctx, evt)
+	}
 	enqueue := func(ctx context.Context, evt *event.Event) {
 		if evt.Mautrix.WasEncrypted {
 			// Mautrix redispatches plaintext within the encrypted event's turn.
@@ -52,19 +62,5 @@ func queueMatrixRooms(mx *matrix.Connector) {
 		if typ.Class != event.ToDeviceEventType {
 			intake.On(typ, enqueue)
 		}
-	}
-}
-
-func limitTransfers(handlers *appservice.EventProcessor) appservice.EventHandler {
-	// Each file transfer holds the whole file in memory more than once, so only two run at a time.
-	transfers := make(chan struct{}, 2)
-	return func(ctx context.Context, evt *event.Event) {
-		content := evt.Content.AsMessage()
-		// An edit changes only the caption, so it transfers no file.
-		if (evt.Type == event.EventSticker || content.MsgType.IsMedia()) && content.RelatesTo.GetReplaceID() == "" {
-			transfers <- struct{}{}
-			defer func() { <-transfers }()
-		}
-		handlers.Dispatch(ctx, evt)
 	}
 }
