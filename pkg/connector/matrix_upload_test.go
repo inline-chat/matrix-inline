@@ -2,7 +2,6 @@ package connector
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -46,6 +45,7 @@ func TestUploadLimitDoesNotBlockLiveEvents(t *testing.T) {
 		{"at limit", 4, 200, "", false},
 		{"library refusal", 3, 200, "", false},
 		{"homeserver refusal", 4, 413, "M_TOO_LARGE", false},
+		{"upload forbidden", 4, 403, "M_FORBIDDEN", false},
 		{"proxy refusal", 4, 413, "", false},
 		{"temporary refusal", 4, 413, "M_TOO_LARGE", true},
 		{"rate limit", 4, 429, "M_LIMIT_EXCEEDED", true},
@@ -56,7 +56,6 @@ func TestUploadLimitDoesNotBlockLiveEvents(t *testing.T) {
 			ctx := t.Context()
 			b.storeNamespace, b.sidecarEventGeneration = "fixture", "test"
 			var downloads, uploads atomic.Int32
-			var ack atomic.Uint64
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/file":
@@ -80,13 +79,6 @@ func TestUploadLimitDoesNotBlockLiveEvents(t *testing.T) {
 						return
 					}
 					io.WriteString(w, `{"content_uri":"mxc://example.org/file"}`)
-				case "/rpc/events/ack":
-					var req sidecar.EventAckRequest
-					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-						t.Error(err)
-					}
-					ack.Store(req.Sequence)
-					json.NewEncoder(w).Encode(sidecar.EventAckResponse{Generation: "test", AcknowledgedSequence: req.Sequence})
 				default:
 					b.inline.ServeHTTP(w, r)
 				}
@@ -106,34 +98,28 @@ func TestUploadLimitDoesNotBlockLiveEvents(t *testing.T) {
 			ghost, err := b.UserLogin.Bridge.GetGhostByID(ctx, "7")
 			mustNoError(t)(err)
 			ghost.Intent = &matrixUploadIntent{MatrixAPI: ghost.Intent, uploader: app.BotIntent()}
-			receive := func(seq uint64, m sidecar.MessageRecord) error {
-				return b.handleSequencedSidecarEvent(ctx, &sidecar.EventEnvelope{
-					SessionNamespace: "fixture", Generation: "test", Reliability: sidecar.EventLossless, Sequence: &seq,
-					Event: sidecar.ClientEvent{Type: "MessageStored", MessageStored: &sidecar.MessageStoredEvent{Message: m}},
-				})
-			}
 			file := textMessage(7, 12, 2000)
 			file.Content = sidecar.MessageContent{Type: "media", Kind: "document", FileName: stringPtr("report.pdf"), Caption: stringPtr("Quarterly report"), URL: srv.URL + "/file"}
-			err = receive(1, file)
+			err = b.receive(1, file)
 			if tc.retry {
-				if err == nil || ack.Load() != 0 || b.lastSidecarSequence != 0 {
-					t.Fatalf("temporary refusal advanced delivery: %v / %d", err, ack.Load())
+				if err == nil || b.inline.ack.Load() != 0 || b.lastSidecarSequence != 0 {
+					t.Fatalf("temporary refusal advanced delivery: %v / %d", err, b.inline.ack.Load())
 				}
 				b.matrix.out.take()
-				err = receive(1, file)
+				err = b.receive(1, file)
 			}
 			mustNoError(t)(err)
-			if ack.Load() != 1 {
+			if b.inline.ack.Load() != 1 {
 				t.Fatal("missing media acknowledgement")
 			}
 			b.stored(file)
-			mustNoError(t)(receive(2, textMessage(7, 13, 2001)))
+			mustNoError(t)(b.receive(2, textMessage(7, 13, 2001)))
 			sent := b.matrix.out.take()
-			if len(sent) != 2 || sent[1].message.Body != "7/13" || ack.Load() != 2 || b.lastSidecarSequence != 2 {
-				t.Fatalf("got %d events, cursor %d, ack %d", len(sent), b.lastSidecarSequence, ack.Load())
+			if len(sent) != 2 || sent[1].message.Body != "7/13" || b.inline.ack.Load() != 2 || b.lastSidecarSequence != 2 {
+				t.Fatalf("got %d events, cursor %d, ack %d", len(sent), b.lastSidecarSequence, b.inline.ack.Load())
 			}
 			first := sent[0].message
-			if tc.limit < 4 || (!tc.retry && tc.status == 413) {
+			if tc.limit < 4 || (!tc.retry && tc.status != 200) {
 				if first.MsgType != event.MsgNotice || first.Body != "[Inline media unavailable: report.pdf]\nQuarterly report" || first.File != nil || first.URL != "" {
 					t.Fatalf("wrong unavailable notice: %+v", first)
 				}

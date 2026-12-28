@@ -4,6 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"github.com/inline-chat/matrix-inline/pkg/sidecar"
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 )
 
 // verifyMessageDelivery requires a durable projection, rather than trusting
@@ -24,4 +30,48 @@ func (ic *InlineClient) verifyMessageDelivery(ctx context.Context, chatID, messa
 		}
 	}
 	return nil
+}
+
+type matrixSendErrorKey struct{}
+
+// HandleMatrixSendError preserves the reason before mautrix turns a permanent
+// send failure into an ignored event. Leave retries to the sidecar replay.
+func (ic *InlineClient) HandleMatrixSendError(ctx context.Context, sendErr *bridgev2.MatrixSendError) bool {
+	if dst, ok := ctx.Value(matrixSendErrorKey{}).(*error); ok {
+		*dst = sendErr.Err
+	}
+	return false
+}
+
+func matrixRefusedForGood(err error) bool {
+	var mxErr mautrix.RespError
+	if errors.As(err, &mxErr) && mxErr.CanRetry {
+		return false
+	}
+	// Match mautrix's blockBubblingEventError, plus permanent size limits.
+	return errors.Is(err, mautrix.MForbidden) || errors.Is(err, mautrix.MNotFound) ||
+		errors.Is(err, mautrix.MBadJSON) || errors.Is(err, mautrix.MInvalidParam) ||
+		errors.Is(err, mautrix.MBadState) || matrixUploadTooLarge(err)
+}
+
+func (ic *InlineClient) reportRefusedMessage(ctx context.Context, room id.RoomID, msg sidecar.MessageRecord, reason error) {
+	login := ic.UserLogin
+	login.Log.Warn().Err(reason).Int64("chat_id", msg.ChatID).Int64("message_id", msg.MessageID).
+		Int64("sender_id", msg.SenderID).Msg("Skipping Inline message refused by Matrix")
+
+	if _, reported := ic.refusedRooms.LoadOrStore(room, struct{}{}); reported {
+		return
+	}
+	management, err := login.User.GetManagementRoom(ctx)
+	if err == nil {
+		body := fmt.Sprintf("Matrix refused a message or edit in %s, so it was skipped. Your other chats still work. Further refusals in that room are only in the bridge log.",
+			room.URI().MatrixToURL())
+		_, err = login.Bridge.Bot.SendMessage(ctx, management, event.EventMessage, &event.Content{
+			Parsed: &event.MessageEventContent{MsgType: event.MsgNotice, Body: body},
+		}, nil)
+	}
+	if err != nil {
+		ic.refusedRooms.Delete(room)
+		login.Log.Warn().Err(err).Msg("Failed to send Matrix refusal notice")
+	}
 }

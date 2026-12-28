@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -133,6 +134,7 @@ func (i *threadIntent) take() []sentEvent {
 
 // fakeInline is an adapter with a few chats in it.
 type fakeInline struct {
+	ack         atomic.Uint64
 	pinRequests []sidecar.PinMessageRequest
 	pins        map[int64][]int64
 	pinError    string
@@ -176,6 +178,11 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	switch r.URL.Path {
+	case "/rpc/events/ack":
+		var req sidecar.EventAckRequest
+		decode(&req)
+		f.ack.Store(req.Sequence)
+		json.NewEncoder(w).Encode(sidecar.EventAckResponse{Generation: "test", AcknowledgedSequence: req.Sequence})
 	case "/rpc/chat/participants":
 		var request sidecar.ChatParticipantsRequest
 		decode(&request)
