@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.mau.fi/util/variationselector"
 	"maunium.net/go/mautrix/bridgev2"
@@ -24,9 +26,10 @@ func normalizeReaction(reaction string) string {
 // matrixLocationText turns an m.location event into a description and an
 // Apple Maps link, which opens in Maps on Apple devices and on the web
 // elsewhere.
-func matrixLocationText(content *event.MessageEventContent) (string, error) {
+func matrixLocationText(content *event.MessageEventContent, source event.Content, relayed bool) (string, error) {
 	geo := strings.TrimPrefix(strings.TrimSpace(content.GeoURI), "geo:")
-	coords := strings.Split(strings.SplitN(geo, ";", 2)[0], ",")
+	coordinates, _, _ := strings.Cut(geo, ";")
+	coords := strings.Split(coordinates, ",")
 	if len(coords) < 2 {
 		return "", errors.New("This location has no coordinates")
 	}
@@ -35,12 +38,61 @@ func matrixLocationText(content *event.MessageEventContent) (string, error) {
 	if latErr != nil || lonErr != nil || lat < -90 || lat > 90 || lon < -180 || lon > 180 {
 		return "", errors.New("This location has invalid coordinates")
 	}
-	link := fmt.Sprintf("https://maps.apple.com/?ll=%.6f,%.6f", lat, lon)
-	description := strings.TrimSpace(content.Body)
-	if description == "" || strings.Contains(description, "geo:") {
-		return link, nil
+	text := fmt.Sprintf("https://maps.apple.com/?ll=%.6f,%.6f", lat, lon)
+	uri := "geo:" + coordinates
+	body, relayLine := content.Body, ""
+	if relayed {
+		original := source.AsMessage().Body
+		relayLine = strings.TrimSpace(strings.ReplaceAll(body, original, locationBodyDescription(original, uri)))
+		body = ""
 	}
-	return description + "\n" + link, nil
+	if desc := locationDescription(source.Raw, body, uri); desc != "" {
+		text = desc + "\n" + text
+	}
+	if relayLine != "" {
+		text = relayLine + "\n" + text
+	}
+	return text, nil
+}
+
+func locationDescription(raw map[string]any, body, uri string) string {
+	for _, key := range []string{"m.location", "org.matrix.msc3488.location"} {
+		location, _ := raw[key].(map[string]any)
+		description, _ := location["description"].(string)
+		if desc := locationBodyDescription(description, uri); desc != "" {
+			return desc
+		}
+	}
+	return locationBodyDescription(body, uri)
+}
+
+// Match complete coordinates and parameters without swallowing adjacent prose.
+const geoToken = `\bgeo:-?\d+(?:\.\d+)?(?:,-?\d+(?:\.\d+)?){1,2}(?:;[A-Za-z0-9-]+=[\w%+-]+(?:\.[\w%+-]+)*)*`
+const locationToken = `(?:\(` + geoToken + `\)|` + geoToken + `)`
+
+var locationURI = regexp.MustCompile(`(?m)^[ \t]*` + locationToken + `[ \t]*(?:\r?\n)?|[ \t]*` + locationToken)
+
+// The Matrix JS SDK wraps the description in quotes and adds a timestamp.
+var locationStandardBody = regexp.MustCompile(`^(?:(?:User )?Location(?: "((?s:.*))")?|Location was shared at)\s+(` + locationToken + `)(?: at (\S+))?$`)
+
+func locationBodyDescription(body, uri string) string {
+	matches := func(token string) bool {
+		coordinates, _, _ := strings.Cut(strings.Trim(token, " \t\r\n()"), ";")
+		return coordinates == uri
+	}
+	body = strings.TrimSpace(body)
+	if m := locationStandardBody.FindStringSubmatch(body); m != nil && matches(m[2]) {
+		if _, err := time.Parse(time.RFC3339, m[3]); m[3] == "" || err == nil {
+			body = m[1]
+		}
+	}
+	body = locationURI.ReplaceAllStringFunc(body, func(token string) string {
+		if matches(token) {
+			return ""
+		}
+		return token
+	})
+	return strings.TrimSpace(body)
 }
 
 func isMatrixVCard(content *event.MessageEventContent) bool {
