@@ -491,8 +491,8 @@ func (ic *InlineClient) catchUpThread(ctx context.Context, place chatPlace, chat
 				return errors.New("thread history returned a foreign message")
 			}
 			if _, ok := bridged[msg.MessageID]; !ok {
-				result, delivery := ic.deliverInlineMessage(ctx, place, msg)
-				if delivery.echoPending {
+				result, pending := ic.deliverInlineMessage(ctx, place, msg)
+				if pending {
 					return nil
 				}
 				if err := eventHandlingResultError("thread reply", result); err != nil {

@@ -187,7 +187,7 @@ func TestLatePreviewEditsOnlyMessagesBridgedSincePreviews(t *testing.T) {
 		wantEdit bool
 	}{"bridged before previews": {"", false}, "no preview yet": {bridged, true}, "same preview": {withPreview, false}} {
 		existing := &database.Message{Metadata: &MessageMetadata{InlineFingerprint: inlineMessageFingerprint(data), PreviewDigest: test.digest}}
-		result, err := new(inlineDelivery).upsertExistingInlineMessage(context.Background(), testPortal("7"), nil, []*database.Message{existing}, data)
+		result, err := upsertExistingInlineMessage(context.Background(), testPortal("7"), nil, []*database.Message{existing}, data)
 		if err != nil {
 			t.Fatal(err)
 		}

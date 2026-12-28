@@ -2700,11 +2700,8 @@ func (ic *InlineClient) sendMissedEdits(ctx context.Context, chatID int64) error
 		if err != nil || existing == nil {
 			return err
 		}
-		place := chatPlace{key: existing.Room, threadRoot: existing.ThreadRoot}
-		result, delivery := ic.deliverInlineMessage(ctx, place, msg)
-		// mautrix already posted a notice for a conversion error.
-		if !delivery.editConversionFailed && retry == nil {
-			retry = eventHandlingResultError("missed edit", result)
+		if err := ic.deliverMissedEdit(ctx, existing, msg); retry == nil {
+			retry = err
 		}
 		return nil
 	})
@@ -2717,6 +2714,31 @@ func (ic *InlineClient) sendMissedEdits(ctx context.Context, chatID int64) error
 		}
 	}
 	return errors.Join(err, retry)
+}
+
+func (ic *InlineClient) deliverMissedEdit(ctx context.Context, existing *database.Message, msg sidecar.MessageRecord) error {
+	place := chatPlace{key: existing.Room, threadRoot: existing.ThreadRoot}
+	evt := ic.remoteMessageEvent(msg)
+	// Suppress mautrix's conversion notice on retries. Ignored subevents count
+	// as successful, so retain the error for the comparison.
+	var conversionErr error
+	convert := inlineEditConverter(func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, parts []*database.Message, data sidecar.MessageRecord) (*bridgev2.ConvertedEdit, error) {
+		edit, err := convertInlineMessageEdit(ctx, portal, intent, parts, data)
+		if err != nil {
+			conversionErr = err
+			return nil, bridgev2.ErrIgnoringRemoteEvent
+		}
+		return edit, nil
+	})
+	evt.HandleExistingFunc = convert.upsert
+	ic.metadataSaveMu.Lock()
+	active := ic.comparingEdits == msg.ChatID
+	ic.metadataSaveMu.Unlock()
+	if !active {
+		return nil
+	}
+	result, _ := ic.deliverMessageEvent(ctx, place, evt)
+	return errors.Join(conversionErr, eventHandlingResultError("missed edit", result))
 }
 
 func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64, deliver func(context.Context, sidecar.MessageRecord) error) error {
@@ -3823,9 +3845,9 @@ func (ic *InlineClient) projectInlineMessage(ctx context.Context, msg sidecar.Me
 			}
 		}
 	}
-	result, delivery := ic.deliverInlineMessage(ctx, place, msg)
-	if !historyDeliveryAccepted(result) || delivery.echoPending {
-		return result, delivery.echoPending
+	result, echoPending := ic.deliverInlineMessage(ctx, place, msg)
+	if !historyDeliveryAccepted(result) || echoPending {
+		return result, echoPending
 	}
 	if err := ic.syncReplyThread(ctx, msg); err != nil {
 		return bridgev2.EventHandlingResultFailed.WithError(err), false
@@ -3833,45 +3855,32 @@ func (ic *InlineClient) projectInlineMessage(ctx context.Context, msg sidecar.Me
 	return result, false
 }
 
-type inlineDelivery struct {
-	echoPending          bool
-	editConversionFailed bool
-}
-
 // deliverInlineMessage puts a message in its place and checks that it got there.
 // echoPending means it's a Matrix send whose own confirmation will place it.
-func (ic *InlineClient) deliverInlineMessage(ctx context.Context, place chatPlace, msg sidecar.MessageRecord) (result bridgev2.EventHandlingResult, delivery inlineDelivery) {
-	evt := &simplevent.Message[sidecar.MessageRecord]{
-		EventMeta: simplevent.EventMeta{
-			Type:         bridgev2.RemoteEventMessageUpsert,
-			PortalKey:    place.key,
-			CreatePortal: !place.threaded(),
-			Sender: bridgev2.EventSender{
-				Sender:   makeUserID(strconv.FormatInt(msg.SenderID, 10)),
-				IsFromMe: msg.IsOutgoing,
-			},
-			Timestamp: inlineTimestamp(msg.Timestamp),
-		},
-		Data:               msg,
-		ID:                 makeMessageID(msg.ChatID, msg.MessageID),
-		ConvertMessageFunc: ic.convertForPlace(place, &delivery.echoPending),
-		HandleExistingFunc: delivery.upsertExistingInlineMessage,
-	}
+func (ic *InlineClient) deliverInlineMessage(ctx context.Context, place chatPlace, msg sidecar.MessageRecord) (result bridgev2.EventHandlingResult, echoPending bool) {
+	return ic.deliverMessageEvent(ctx, place, ic.remoteMessageEvent(msg))
+}
+
+func (ic *InlineClient) deliverMessageEvent(ctx context.Context, place chatPlace, evt *simplevent.Message[sidecar.MessageRecord]) (result bridgev2.EventHandlingResult, echoPending bool) {
+	msg := evt.Data
+	evt.PortalKey = place.key
 	evt.TransactionID, _ = ic.pendingEcho(place, msg)
+	evt.CreatePortal = !place.threaded()
+	evt.ConvertMessageFunc = ic.convertForPlace(place, &echoPending)
 	result = ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, evt)
-	if !historyDeliveryAccepted(result) || delivery.echoPending {
-		return result, delivery
+	if !historyDeliveryAccepted(result) || echoPending {
+		return result, echoPending
 	}
 	// Completion must have produced a durable, same-portal mapping. In particular,
 	// an ignored event can mean either an existing message or a missing room.
 	if err := ic.verifyMessageDelivery(ctx, msg.ChatID, msg.MessageID); err != nil {
-		return bridgev2.EventHandlingResultFailed.WithError(err), delivery
+		return bridgev2.EventHandlingResultFailed.WithError(err), false
 	}
 	if evt.TransactionID != "" {
 		ic.takePendingSend(evt.TransactionID)
 	}
 	// Live delivery never advances the historical coverage frontier.
-	return result, delivery
+	return result, false
 }
 
 func (ic *InlineClient) persistHistoryCheckpoint(ctx context.Context, chatID, messageID int64) error {
@@ -4014,7 +4023,34 @@ func (ic *InlineClient) queueInlineTyping(evt *sidecar.TypingEvent) bridgev2.Eve
 	})
 }
 
-func (d *inlineDelivery) upsertExistingInlineMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data sidecar.MessageRecord) (bridgev2.UpsertResult, error) {
+func (ic *InlineClient) remoteMessageEvent(msg sidecar.MessageRecord) *simplevent.Message[sidecar.MessageRecord] {
+	return &simplevent.Message[sidecar.MessageRecord]{
+		EventMeta: simplevent.EventMeta{
+			Type:         bridgev2.RemoteEventMessageUpsert,
+			PortalKey:    ic.portalKeyForChat(msg.ChatID),
+			CreatePortal: true,
+			Sender: bridgev2.EventSender{
+				Sender:   makeUserID(strconv.FormatInt(msg.SenderID, 10)),
+				IsFromMe: msg.IsOutgoing,
+			},
+			Timestamp: inlineTimestamp(msg.Timestamp),
+		},
+		Data:               msg,
+		ID:                 makeMessageID(msg.ChatID, msg.MessageID),
+		ConvertMessageFunc: convertInlineMessage,
+		HandleExistingFunc: upsertExistingInlineMessage,
+		ConvertEditFunc:    convertInlineMessageEdit,
+		TargetMessage:      makeMessageID(msg.ChatID, msg.MessageID),
+	}
+}
+
+func upsertExistingInlineMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data sidecar.MessageRecord) (bridgev2.UpsertResult, error) {
+	return inlineEditConverter(convertInlineMessageEdit).upsert(ctx, portal, intent, existing, data)
+}
+
+type inlineEditConverter func(context.Context, *bridgev2.Portal, bridgev2.MatrixAPI, []*database.Message, sidecar.MessageRecord) (*bridgev2.ConvertedEdit, error)
+
+func (convert inlineEditConverter) upsert(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data sidecar.MessageRecord) (bridgev2.UpsertResult, error) {
 	if len(existing) == 0 {
 		return bridgev2.UpsertResult{ContinueMessageHandling: true}, nil
 	}
@@ -4037,15 +4073,8 @@ func (d *inlineDelivery) upsertExistingInlineMessage(ctx context.Context, portal
 	}
 	return bridgev2.UpsertResult{SubEvents: []bridgev2.RemoteEvent{&simplevent.Message[sidecar.MessageRecord]{
 		EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventEdit, PortalKey: portal.PortalKey, Sender: bridgev2.EventSender{Sender: makeUserID(strconv.FormatInt(data.SenderID, 10)), IsFromMe: data.IsOutgoing}, Timestamp: inlineTimestamp(inlineEditTimestamp(data))},
-		Data:      data, TargetMessage: makeMessageID(data.ChatID, data.MessageID), ConvertEditFunc: d.convertEdit,
+		Data:      data, TargetMessage: makeMessageID(data.ChatID, data.MessageID), ConvertEditFunc: convert,
 	}}}, nil
-}
-
-// mautrix propagates a failed edit subevent's success flag but drops its error.
-func (d *inlineDelivery) convertEdit(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data sidecar.MessageRecord) (*bridgev2.ConvertedEdit, error) {
-	edit, err := convertInlineMessageEdit(ctx, portal, intent, existing, data)
-	d.editConversionFailed = err != nil
-	return edit, err
 }
 
 // adoptInlineCopyOfMatrixText recognises Inline's copy of text this bridge sent

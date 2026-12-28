@@ -119,7 +119,7 @@ func TestFormattingOnlyEditAndStaleSourceRevision(t *testing.T) {
 	changed.Metadata.Revision = fidelityInt(4)
 	changed.Metadata.EditTimestamp = fidelityInt(101)
 	changed.Metadata.Entities = []sidecar.MessageEntityRecord{{Kind: "TYPE_BOLD", Offset: 0, Length: 4}}
-	result, err := new(inlineDelivery).upsertExistingInlineMessage(t.Context(), portal, nil, []*database.Message{row}, changed)
+	result, err := upsertExistingInlineMessage(t.Context(), portal, nil, []*database.Message{row}, changed)
 	if err != nil || len(result.SubEvents) != 1 {
 		t.Fatalf("format-only edit = %+v, %v", result, err)
 	}
@@ -129,20 +129,20 @@ func TestFormattingOnlyEditAndStaleSourceRevision(t *testing.T) {
 	}
 	conflict := original
 	conflict.Content.Text = "different content at the same accepted revision"
-	result, err = new(inlineDelivery).upsertExistingInlineMessage(t.Context(), portal, nil, []*database.Message{row}, conflict)
+	result, err = upsertExistingInlineMessage(t.Context(), portal, nil, []*database.Message{row}, conflict)
 	if err != nil || len(result.SubEvents) != 0 {
 		t.Fatalf("same-revision conflict = %+v, %v", result, err)
 	}
 	stale := original
 	stale.Metadata.Revision = fidelityInt(2)
 	stale.Content.Text = "older"
-	result, err = new(inlineDelivery).upsertExistingInlineMessage(t.Context(), portal, nil, []*database.Message{row}, stale)
+	result, err = upsertExistingInlineMessage(t.Context(), portal, nil, []*database.Message{row}, stale)
 	if err != nil || len(result.SubEvents) != 0 {
 		t.Fatalf("stale result = %+v, %v", result, err)
 	}
 	unversioned := original
 	unversioned.Metadata = sidecar.MessageMetadata{}
-	result, err = new(inlineDelivery).upsertExistingInlineMessage(t.Context(), portal, nil, []*database.Message{row}, unversioned)
+	result, err = upsertExistingInlineMessage(t.Context(), portal, nil, []*database.Message{row}, unversioned)
 	if err != nil || len(result.SubEvents) != 0 {
 		t.Fatalf("unversioned replay = %+v, %v", result, err)
 	}

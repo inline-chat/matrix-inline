@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -302,7 +303,8 @@ func TestReconcileHiddenChatMissedEdit(t *testing.T) {
 	b.wantEdit(b.matrix.out.take(), "$root", "Use gate B")
 }
 
-func TestHiddenChatMissedEditContinuesAfterFailure(t *testing.T) {
+func twoMissedEdits(t *testing.T) (*threadBridge, id.EventID) {
+	t.Helper()
 	b := newThreadBridge(t)
 	later := textMessage(7, 12, 101)
 	b.stored(later)
@@ -316,28 +318,78 @@ func TestHiddenChatMissedEditContinuesAfterFailure(t *testing.T) {
 	b.stored(later)
 	b.setParentHidden(false)
 
+	return b, target
+}
+
+func TestHiddenChatMissedEditContinuesAfterFailure(t *testing.T) {
+	b, target := twoMissedEdits(t)
 	b.matrix.out.failEdit = "$root"
 	mustNoError(t)(b.syncDialogs(t.Context(), false))
-	b.wantEdit(b.matrix.out.take(), target, later.Content.Text)
+	b.wantEdit(b.matrix.out.take(), target, "See you there")
 	b.matrix.out.failEdit = ""
 	mustNoError(t)(b.syncDialogs(t.Context(), false))
-	b.wantEdit(b.matrix.out.take(), "$root", earlier.Content.Text)
+	b.wantEdit(b.matrix.out.take(), "$root", "Use gate B")
 	b.wantNoEditRetry()
 }
 
-func TestHiddenChatMissedEditDownloadFailureNoticesOnce(t *testing.T) {
-	b := hiddenChatWithEdit(t)
+func TestHiddenChatStopsSendingMissedEditsWhenHiddenAgain(t *testing.T) {
+	b, target := twoMissedEdits(t)
+	b.matrix.out.afterEdit = func() { b.setParentHidden(true) }
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	sent := b.matrix.out.take()
+	if len(sent) != 1 {
+		t.Fatalf("sent %d edits, want only the first before the chat was hidden", len(sent))
+	}
+	b.wantEdit(sent, "$root", "Use gate B")
+	b.matrix.out.afterEdit = nil
+	b.setParentHidden(false)
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	b.wantEdit(b.matrix.out.take(), target, "See you there")
+	b.wantNoEditRetry()
+}
+
+func TestHiddenChatMissedEditsRetryWithoutNotices(t *testing.T) {
+	b, target := twoMissedEdits(t)
+	var available atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !available.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Write([]byte("photo"))
+	}))
+	defer server.Close()
+	b.inline.messages[7][0].Content = sidecar.MessageContent{Type: "media", Kind: "photo", URL: server.URL + "/photo.jpg", FileName: stringPtr("photo.jpg")}
+	b.matrix.out.failEdit = target
+	for range 3 {
+		mustNoError(t)(b.syncDialogs(t.Context(), false))
+	}
+	if sent := b.matrix.out.take(); len(sent) != 0 {
+		t.Fatalf("sent %d events during three failed syncs, want no notices", len(sent))
+	}
+	b.matrix.out.failEdit = ""
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	b.wantEdit(b.matrix.out.take(), target, "See you there")
+	available.Store(true)
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	sent := b.matrix.out.take()
+	b.wantEdit(sent, "$root", "photo.jpg")
+	if sent[0].message.NewContent.URL != "mxc://test/upload" {
+		t.Fatal("missing uploaded photo")
+	}
+	b.wantNoEditRetry()
+}
+
+func TestLiveEditDownloadFailurePostsNotice(t *testing.T) {
+	b := newThreadBridge(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer server.Close()
-	edited := &b.inline.messages[7][0]
+	edited := textMessage(7, 11, 100)
 	edited.Content = sidecar.MessageContent{Type: "media", Kind: "photo", URL: server.URL + "/photo.jpg"}
-	b.stored(*edited)
-	b.setParentHidden(false)
-	for range 3 {
-		mustNoError(t)(b.syncDialogs(t.Context(), false))
-	}
+	edited.Metadata.Revision = int64Ptr(2)
+	b.queueInlineMessage(t.Context(), edited)
 	if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].message == nil || sent[0].message.MsgType != event.MsgNotice || sent[0].message.Body != "An error occurred while processing an incoming edit" {
 		t.Fatalf("sent %+v, want one edit error notice", sent)
 	}
