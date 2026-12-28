@@ -1473,11 +1473,9 @@ async fn handle_command(
                             .collect(),
                     ))
                 }
-                _ => Err(ClientRequestError::Backend(
-                    inline_client::BackendError::new(
-                        ClientErrorCategory::ProtocolMismatch,
-                        "unexpected GetChatParticipants result",
-                    ),
+                _ => Err(request_error(
+                    ClientErrorCategory::ProtocolMismatch,
+                    "unexpected GetChatParticipants result",
                 )),
             }
         }
@@ -3406,6 +3404,17 @@ mod tests {
         }
     }
 
+    async fn connected_client(backend: InMemoryBackend) -> InlineClient {
+        let client = InlineClient::builder().backend(backend).build().spawn();
+        client
+            .connect(ConnectRequest::new(AuthCredential::AccessToken {
+                token: AuthToken::try_new("token").unwrap(),
+            }))
+            .await
+            .unwrap();
+        client
+    }
+
     #[tokio::test]
     async fn participant_groups_filters_by_user_and_rejects_wrong_result() {
         let backend = InMemoryBackend::new();
@@ -3442,13 +3451,7 @@ mod tests {
                 ))
             })
         });
-        let client = InlineClient::builder().backend(backend).build().spawn();
-        client
-            .connect(ConnectRequest::new(AuthCredential::AccessToken {
-                token: AuthToken::try_new("token").unwrap(),
-            }))
-            .await
-            .unwrap();
+        let client = connected_client(backend).await;
         let groups = |chat_id, user_id| {
             handle_command(
                 &client,
@@ -3505,13 +3508,7 @@ mod tests {
                 }
             })
         });
-        let client = InlineClient::builder().backend(backend).build().spawn();
-        client
-            .connect(ConnectRequest::new(AuthCredential::AccessToken {
-                token: AuthToken::try_new("token").unwrap(),
-            }))
-            .await
-            .unwrap();
+        let client = connected_client(backend).await;
         let pins = |id| {
             handle_command(
                 &client,

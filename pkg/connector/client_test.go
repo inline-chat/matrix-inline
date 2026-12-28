@@ -634,28 +634,50 @@ func (i *membershipIntent) EnsureJoined(_ context.Context, room id.RoomID, _ ...
 }
 
 func TestMatrixGroupMemberRemoval(t *testing.T) {
-	const design = "Nothing changed in Inline. Ava is here through the group Design. Remove them from the group in Inline. If they were also added to the thread directly, remove them here again afterwards."
+	const design = "Nothing changed in Inline. Ava is here through the group Design. Remove them from the group in Inline. This room may still list them afterwards. Remove them here again only if Inline still lists them as a direct participant in this thread."
+	const both = "Nothing changed in Inline. Ava is here through the groups Design, Research. Remove them from those groups in Inline. This room may still list them afterwards. Remove them here again only if Inline still lists them as a direct participant in this thread."
+	const denied = "You don't have permission to do that in this Inline chat."
 	for _, tc := range []struct {
 		name    string
-		groups  []string
+		groups  map[int64][]string
 		joinErr error
 		want    string
 		reason  event.MessageStatusReason
 	}{
-		{"one group", []string{"Design"}, nil, design, event.MessageStatusUnsupported},
-		{"two groups", []string{"Design", "Research"}, nil, "Nothing changed in Inline. Ava is here through the groups Design, Research. Remove them from those groups in Inline. If they were also added to the thread directly, remove them here again afterwards.", event.MessageStatusUnsupported},
-		{"join failed", []string{"Design"}, errors.New("join refused"), design, event.MessageStatusUnsupported},
-		{"lookup failed", nil, nil, "You don't have permission to do that in this Inline chat.", event.MessageStatusNoPermission},
+		{"one group", map[int64][]string{7: {"Design"}}, nil, design, event.MessageStatusUnsupported},
+		{"two groups", map[int64][]string{7: {"Design", "Research"}}, nil, both, event.MessageStatusUnsupported},
+		{"root group", map[int64][]string{7: {}, 9: {"Design"}}, nil, design, event.MessageStatusUnsupported},
+		{"overlapping groups", map[int64][]string{7: {"Design", "Research"}, 9: {"Design"}}, nil, both, event.MessageStatusUnsupported},
+		{"join failed", map[int64][]string{7: {"Design"}}, errors.New("join refused"), design, event.MessageStatusUnsupported},
+		{"lookup failed", map[int64][]string{7: nil}, nil, denied, event.MessageStatusNoPermission},
+		{"root lookup failed", map[int64][]string{7: {}, 9: nil}, nil, denied, event.MessageStatusNoPermission},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			inline := &fakeInline{t: t}
+			if _, nested := tc.groups[9]; nested {
+				inline.dialogs = map[int64]sidecar.DialogRecord{
+					7: {ChatID: 7, ParentChatID: int64Ptr(8)},
+					8: {ChatID: 8, ParentChatID: int64Ptr(9)},
+				}
+			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
+				case "/rpc/state/chat":
+					inline.ServeHTTP(w, r)
 				case "/rpc/chat/participants/groups":
-					if tc.groups == nil {
+					var request sidecar.RemoveChatParticipantRequest
+					if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+						t.Error(err)
+					}
+					groups, ok := tc.groups[request.ChatID]
+					if !ok || request.UserID != 42 {
+						t.Errorf("unexpected group lookup: %+v", request)
+					}
+					if groups == nil {
 						writeConnectorSidecarError(t, w, "PermissionDenied", "lookup refused")
 						return
 					}
-					writeConnectorSidecarResult(t, w, "participant_groups", tc.groups)
+					writeConnectorSidecarResult(t, w, "participant_groups", groups)
 				case "/rpc/chat/participants/remove":
 					t.Error("unexpected participant removal")
 					writeConnectorSidecarError(t, w, "NotFound", "User is not a participant of this chat")
@@ -681,7 +703,7 @@ func TestMatrixGroupMemberRemoval(t *testing.T) {
 			if !errors.As(err, &status) || status.Status != event.MessageStatusFail || !status.IsCertain || !status.SendNotice || status.ErrorReason != tc.reason || status.Message != tc.want {
 				t.Errorf("error = %v, notice = %q, want %q", err, status.Message, tc.want)
 			}
-			if tc.groups == nil {
+			if tc.reason == event.MessageStatusNoPermission {
 				if len(intent.rooms) != 0 {
 					t.Errorf("joined after failed lookup: %v", intent.rooms)
 				}

@@ -192,6 +192,21 @@ func (ic *InlineClient) storedDialog(ctx context.Context, chatID int64) (sidecar
 	return *state.Dialog, true, nil
 }
 
+func (ic *InlineClient) savedParentChatID(ctx context.Context, dialog sidecar.DialogRecord) (*int64, error) {
+	if dialog.ParentChatID != nil || dialog.StructureKnown || !ic.bridgeReady() {
+		return dialog.ParentChatID, nil
+	}
+	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(dialog.ChatID))
+	if err != nil || portal == nil {
+		return nil, err
+	}
+	meta, _ := portal.Metadata.(*PortalMetadata)
+	if meta == nil {
+		return nil, nil
+	}
+	return meta.InlineParentChatID, nil
+}
+
 // findReplyThread returns what a reply thread hangs off, or nil for any other
 // chat. Inline only describes chats the account has opened, so for the rest it
 // uses what the parent message said, and asks Inline last.
