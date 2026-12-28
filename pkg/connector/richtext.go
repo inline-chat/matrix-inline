@@ -380,9 +380,14 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		}
 		return nil
 	}
-	for _, node := range nodes {
+	for i, node := range nodes {
 		if err := walk(node, 0, false, false); err != nil {
 			return "", nil, err
+		}
+		// ParseFragment detaches its top-level nodes, so a table here
+		// has no NextSibling even when more text follows.
+		if node.DataAtom == atom.Table && i+1 < len(nodes) {
+			newline()
 		}
 	}
 	text = body.String()

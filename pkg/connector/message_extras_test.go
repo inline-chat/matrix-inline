@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -74,13 +75,23 @@ func TestMatrixEntityAfterBlock(t *testing.T) {
 			t.Errorf("%s => %q, entities = %+v, err=%v", content.FormattedBody, text, entities, err)
 		}
 	}
-	for _, block := range []string{"<p>😀</p>", "<table><tr><td>😀</td></tr></table>"} {
+	href := "https://example.org"
+	bold := sidecar.MessageEntityRecord{Kind: "TYPE_BOLD", Offset: 4, Length: 3}
+	for _, tc := range []struct {
+		block, want string
+		entities    []sidecar.MessageEntityRecord
+	}{
+		{"<p>😀</p>", "😀 \ntwo", []sidecar.MessageEntityRecord{
+			bold, {Kind: "TYPE_TEXT_URL", Offset: 4, Length: 3, Value: &href},
+		}},
+		{"<table><tr><td>😀</td></tr></table>", "😀\n two", []sidecar.MessageEntityRecord{
+			{Kind: "TYPE_TEXT_URL", Offset: 3, Length: 4, Value: &href}, bold,
+		}},
+	} {
 		content := &event.MessageEventContent{MsgType: event.MsgText, Format: event.FormatHTML,
-			FormattedBody: block + `<a href="https://example.org"> <b>two</b></a>`}
+			FormattedBody: tc.block + `<a href="https://example.org"> <b>two</b></a>`}
 		text, entities, err := matrixTextToInline(content, false, nil, nil)
-		if err != nil || text != "😀 \ntwo" || len(entities) != 2 ||
-			entities[0].Kind != "TYPE_BOLD" || entities[1].Kind != "TYPE_TEXT_URL" ||
-			entities[0].Offset != 4 || entities[1].Offset != 4 || entities[0].Length != 3 || entities[1].Length != 3 {
+		if err != nil || text != tc.want || !reflect.DeepEqual(entities, tc.entities) {
 			t.Errorf("%s => %q, entities = %+v, err=%v", content.FormattedBody, text, entities, err)
 		}
 	}
