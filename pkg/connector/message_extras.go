@@ -58,11 +58,13 @@ func isMatrixVCard(content *event.MessageEventContent) bool {
 
 // vCardCaption summarizes a contact card as a few readable lines: the name,
 // phone numbers and email addresses. Other fields stay in the attached file.
+// A file with several contacts gets only their count.
 func vCardCaption(data []byte) string {
 	text := strings.ReplaceAll(string(data), "\r\n", "\n")
 	// Folded lines continue with a leading space or tab.
 	text = strings.NewReplacer("\n ", "", "\n\t", "").Replace(text)
 	var name string
+	var cards int
 	var phones, emails []string
 	for _, line := range strings.Split(text, "\n") {
 		key, value, ok := strings.Cut(line, ":")
@@ -78,6 +80,8 @@ func vCardCaption(data []byte) string {
 			continue
 		}
 		switch key {
+		case "VERSION": // each contact has exactly one
+			cards++
 		case "FN":
 			if name == "" {
 				name = value
@@ -91,6 +95,9 @@ func vCardCaption(data []byte) string {
 				emails = append(emails, value)
 			}
 		}
+	}
+	if cards > 1 {
+		return fmt.Sprintf("%d contacts", cards)
 	}
 	lines := []string{"Contact: " + name}
 	if name == "" {
