@@ -30,7 +30,7 @@ func queueMatrixRooms(mx *matrix.Connector) {
 	dispatch := func(ctx context.Context, evt *event.Event) {
 		content := evt.Content.AsMessage()
 		// An edit changes only the caption, so it transfers no file.
-		if (evt.Type == event.EventSticker || content.MsgType.IsMedia()) && content.RelatesTo.GetReplaceID() == "" {
+		if (evt.Type == event.EventSticker || content.MsgType.IsMedia()) && content.RelatesTo.GetReplaceID() == "" && !mautrixDiscards(mx, evt) {
 			transfers <- struct{}{}
 			defer func() { <-transfers }()
 		}
@@ -63,4 +63,20 @@ func queueMatrixRooms(mx *matrix.Connector) {
 			intake.On(typ, enqueue)
 		}
 	}
+}
+
+// mautrixDiscards follows shouldIgnoreEvent and handleRoomEvent in mautrix's bridgev2/matrix/matrix.go.
+// It exists so that a file mautrix drops never waits for a transfer slot.
+func mautrixDiscards(mx *matrix.Connector, evt *event.Event) bool {
+	if evt.Sender == mx.Bot.UserID || mx.Bridge.IsGhostMXID(evt.Sender) {
+		return true
+	}
+	if evt.Content.Raw[appservice.DoublePuppetKey] == mx.AS.DoublePuppetValue {
+		ts, ok := evt.Content.Raw[appservice.DoublePuppetTSKey].(float64)
+		if !ok || int64(ts) == evt.Timestamp {
+			return true
+		}
+	}
+	return !mx.Config.Bridge.Permissions.Get(evt.Sender).SendEvents ||
+		(!evt.Mautrix.WasEncrypted && mx.Config.Encryption.Require)
 }

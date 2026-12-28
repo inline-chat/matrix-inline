@@ -22,6 +22,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/commands"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/matrix"
+	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
@@ -144,7 +145,7 @@ func TestMatrixRoomQueuesTypes(t *testing.T) {
 type roomCrypto struct {
 	matrix.Crypto
 	plainQueued chan struct{}
-	file        *event.Event
+	plaintext   map[id.EventID]*event.Event
 }
 
 func (c roomCrypto) Decrypt(ctx context.Context, encrypted *event.Event) (*event.Event, error) {
@@ -153,7 +154,7 @@ func (c roomCrypto) Decrypt(ctx context.Context, encrypted *event.Event) (*event
 	case <-time.After(3 * time.Second):
 		return nil, context.DeadlineExceeded
 	}
-	decrypted := c.file
+	decrypted := c.plaintext[encrypted.ID]
 	if decrypted == nil {
 		decrypted = roomMessage(encrypted.RoomID, "secret")
 	}
@@ -252,18 +253,54 @@ func TestMatrixRoomQueuesReleaseIdleRooms(t *testing.T) {
 	}
 }
 
+type roomGhostMatrix struct {
+	*threadMatrix
+	mx *matrix.Connector
+}
+
+func (m roomGhostMatrix) ParseGhostMXID(sender id.UserID) (networkid.UserID, bool) {
+	return m.mx.ParseGhostMXID(sender)
+}
+
 func TestMatrixRoomQueuesMediaLimit(t *testing.T) {
-	for _, kind := range []event.Type{event.EventMessage, event.EventEncrypted, event.EventSticker} {
-		t.Run(kind.Type, func(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		kind              event.Type
+		sender            id.UserID
+		markerTS          float64
+		discard           bool
+		requireEncryption bool
+	}{
+		{name: event.EventMessage.Type, kind: event.EventMessage},
+		{name: event.EventEncrypted.Type, kind: event.EventEncrypted},
+		{name: event.EventSticker.Type, kind: event.EventSticker},
+		{name: "ghost", kind: event.EventMessage, sender: "@inline_42:example.org", discard: true},
+		{name: "bot", kind: event.EventMessage, sender: "@bot:example.org", discard: true},
+		{name: "double_puppet", kind: event.EventMessage, markerTS: 123, discard: true},
+		{name: "copied_marker", kind: event.EventMessage, markerTS: 122},
+		{name: "no_permission", kind: event.EventMessage, sender: "@blocked:example.org", discard: true},
+		{name: "unencrypted", kind: event.EventMessage, requireEncryption: true, discard: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			b := newThreadBridge(t)
 			br := b.UserLogin.Bridge
 			for chat, room := range map[int64]id.RoomID{8: "!one:example.org", 9: "!two:example.org", 10: "!other:example.org"} {
 				mustNoError(t)(br.DB.Portal.Insert(t.Context(), &database.Portal{PortalKey: b.portalKeyForChat(chat), MXID: room, Metadata: &PortalMetadata{}}))
 			}
 			mx, handlers := roomProcessor(t, b, false)
+			br.Matrix = roomGhostMatrix{b.matrix, mx}
+			mx.AS.DoublePuppetValue = "inline-test"
+			mx.Config.Bridge.Permissions["@blocked:example.org"] = &bridgeconfig.PermissionLevelBlock
+			mx.Config.Encryption.Require = tc.requireEncryption
+			after := make(chan struct{})
 			done := make(chan id.EventID, 5)
 			for _, typ := range []event.Type{event.EventMessage, event.EventSticker} {
-				handlers.On(typ, func(_ context.Context, e *event.Event) { done <- e.ID })
+				handlers.On(typ, func(_ context.Context, e *event.Event) {
+					if e.ID == "$after" {
+						close(after)
+					}
+					done <- e.ID
+				})
 			}
 			held, release := make(chan int64, 4), make(chan struct{})
 			thirdUpload := make(chan struct{}, 2)
@@ -302,15 +339,37 @@ func TestMatrixRoomQueuesMediaLimit(t *testing.T) {
 			mustNoError(t)(err)
 			br.Bot = &fakeAppserviceIntent{MatrixAPI: br.Bot, api: &appservice.IntentAPI{Client: client}}
 			b.Sidecar = sidecar.NewClient(server.URL)
-			mx.EventProcessor.Start(t.Context())
-			defer mx.EventProcessor.Stop()
 			file := func(room id.RoomID, name string) *event.Event {
 				e := roomMessage(room, name)
 				e.Content.AsMessage().MsgType = event.MsgFile
 				e.Content.AsMessage().URL = id.ContentURIString("mxc://test/" + name)
 				return e
 			}
-			for i, e := range []*event.Event{file("!one:example.org", "one"), file("!two:example.org", "two")} {
+			first := []*event.Event{file("!one:example.org", "one"), file("!two:example.org", "two")}
+			third := file(b.room.MXID, "third")
+			following := roomMessage(b.room.MXID, "after")
+			if tc.requireEncryption || tc.kind == event.EventEncrypted {
+				ready := make(chan struct{})
+				close(ready)
+				plaintext := make(map[id.EventID]*event.Event)
+				mx.Crypto = roomCrypto{plainQueued: ready, plaintext: plaintext}
+				encrypt := func(e *event.Event) *event.Event {
+					plaintext[e.ID] = e
+					return &event.Event{ID: e.ID, RoomID: e.RoomID, Sender: e.Sender, Type: event.EventEncrypted, Content: event.Content{Parsed: &event.EncryptedEventContent{}}}
+				}
+				if tc.requireEncryption {
+					// Only the third file should be rejected.
+					for i, e := range first {
+						first[i] = encrypt(e)
+					}
+					following = encrypt(following)
+				} else {
+					third = encrypt(third)
+				}
+			}
+			mx.EventProcessor.Start(t.Context())
+			defer mx.EventProcessor.Stop()
+			for i, e := range first {
 				mx.AS.Events <- e
 				select {
 				case chat := <-held:
@@ -321,22 +380,43 @@ func TestMatrixRoomQueuesMediaLimit(t *testing.T) {
 					t.Fatalf("%s never reached upload", e.ID)
 				}
 			}
-			third := file(b.room.MXID, "third")
-			switch kind {
-			case event.EventEncrypted:
-				ready := make(chan struct{})
-				close(ready)
-				mx.Crypto = roomCrypto{plainQueued: ready, file: third}
-				third = roomMessage(b.room.MXID, "third")
-				third.Content = event.Content{Parsed: &event.EncryptedEventContent{}}
-			case event.EventSticker:
+			if tc.sender != "" {
+				third.Sender = tc.sender
+			}
+			if tc.markerTS != 0 {
+				third.Timestamp = 123
+				third.Content.Raw = map[string]any{
+					appservice.DoublePuppetKey:   mx.AS.DoublePuppetValue,
+					appservice.DoublePuppetTSKey: tc.markerTS,
+				}
+			}
+			if tc.kind == event.EventSticker {
 				// The portal sets MsgType while mautrix checkpoints read it asynchronously.
 				third.Mautrix.CheckpointSent = true
 				third.Content.AsMessage().MsgType = ""
 			}
-			third.Type = kind
+			third.Type = tc.kind
 			mx.AS.Events <- third
-			mx.AS.Events <- roomMessage(b.room.MXID, "after")
+			mx.AS.Events <- following
+			if tc.discard {
+				select {
+				case <-after:
+				case <-time.After(3 * time.Second):
+					t.Error("discarded file blocked the following text while both transfer slots were held")
+				}
+				unblock()
+				for range 4 {
+					select {
+					case <-done:
+					case <-time.After(3 * time.Second):
+						t.Fatal("events did not finish after release")
+					}
+				}
+				if sends := b.inline.sends; len(sends) != 1 || sends[0].Text != "after" || downloads.Load() != 2 {
+					t.Fatalf("got sends %+v and %d downloads", sends, downloads.Load())
+				}
+				return
+			}
 			mx.AS.Events <- roomMessage("!other:example.org", "other")
 			wantHandled(t, done, "$other")
 			if sends := b.inline.sends; len(sends) != 1 || sends[0].Text != "other" {
