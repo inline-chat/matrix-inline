@@ -69,8 +69,9 @@ default (normally 1), enough to rename the room and remove ordinary members. A
 login muted by hand (a level below 0) stays muted. Existing rooms get this at
 their next sync, hidden ones once bridged again or when a workspace role changes.
 Syncs also reset hand-set levels for renaming and removing. A room where that
-level would also allow bans or other room settings keeps its levels. Workspace
-admins and owners listed as participants are at 50, so remove them in Inline.
+level would also allow bans, other room settings or deleting other people's
+messages keeps its levels. Workspace admins and owners listed as participants
+are at 50, so remove them in Inline.
 If Inline refuses a change, the bridge restores the name or the removed person
 at once.
 
