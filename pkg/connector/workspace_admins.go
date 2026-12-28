@@ -25,6 +25,35 @@ type deleteGrant struct {
 	Inherited bool  `json:"inherited,omitempty"`
 }
 
+func (ic *InlineClient) allowRoomActions(members *bridgev2.ChatMemberList) {
+	if members == nil {
+		return
+	}
+	if members.PowerLevels == nil {
+		members.PowerLevels = &bridgev2.PowerLevelOverrides{}
+	}
+	previous := members.PowerLevels.Custom
+	members.PowerLevels.Custom = func(pl *event.PowerLevelsEventContent) bool {
+		// The workspace rule goes first, as it can lower a demoted admin.
+		changed := previous != nil && previous(pl)
+		// Matrix only lets someone remove members below their own level.
+		level := max(pl.UsersDefault+1, 0)
+		if level >= min(pl.Ban(), pl.StateDefault()) || level == pl.Redact() {
+			return changed
+		}
+		for eventType, required := range pl.Events {
+			if required == level && eventType != event.StateRoomName.Type { // Don't unlock other events.
+				return changed
+			}
+		}
+		bot, user := ic.UserLogin.Bridge.Bot.GetMXID(), ic.UserLogin.UserMXID
+		levels := bridgev2.PowerLevelOverrides{Events: map[event.Type]int{event.StateRoomName: level}, Kick: &level}
+		changed = levels.Apply(bot, pl) || changed
+		current := pl.GetUserLevel(user)
+		return current >= 0 && current == pl.UsersDefault && pl.EnsureUserLevelAs(bot, user, level) || changed
+	}
+}
+
 // applyWorkspaceDeleteRule makes the room match Inline's delete rule, so
 // Matrix clients only offer deleting someone else's message to admins. If the
 // roles can't be read, the room keeps its levels and Inline still enforces it.

@@ -8,7 +8,7 @@ adapter accepts `X-Inline-Protocol-Version: 8` on bare `/rpc/*` requests and
 checks the versioned envelope on `/rpc`. Use `/health` to check the process.
 `/status` and account RPCs need the login namespace. Use the
 [account probe](smoke-test.md#local-checks) to supply it privately.
-The paired update adds thread, chat and participant group lookups, pins,
+The paired update adds thread and chat lookups, pins,
 acks, bot button presses, history clears and a typed child-thread refusal.
 
 Back up both databases before upgrading. Native client structure and directory
@@ -77,6 +77,16 @@ grants and changes to other levels alone. This includes separate reply rooms
 and existing hidden rooms. An incomplete list or unknown role cannot confirm
 a demotion. A room admin must review grants made before this upgrade, when the
 bridge didn't record who it promoted.
+
+In group chats, logged-in users get one Matrix power level above the room
+default (normally 1), enough to rename the room and remove ordinary members. A
+login set by hand to any level below the room default stays there. Existing
+rooms get this at their next sync, hidden ones once bridged again or when a
+workspace role changes. Syncs also reset hand-set levels for renaming and
+removing. A room where that level would also allow bans, other room settings or
+deleting other people's messages keeps its levels. Workspace admins and owners
+listed as participants are at 50, so remove them in Inline. If Inline refuses a
+change, the bridge restores the name or the removed person at once.
 
 Existing rooms previously classified as group DMs require an explicit repair:
 
@@ -195,9 +205,9 @@ For `public_channel`, leave the list empty because everyone in the workspace
 can join. Source permissions decide creation and participant access.
 Native child creation and true group-DM creation are not advertised.
 
-If you remove someone in a group on the thread itself, the bridge
-leaves Inline unchanged and names the groups to remove them from in Inline.
-It tries to add them back to the Matrix room because they still have access.
+Removing someone in Matrix removes their own access to the chat. If a workspace
+group in that chat still lets them in, the bridge says so and adds them back to
+the Matrix room. Change the group in Inline.
 
 Deleting a thread or channel room from Matrix deletes it in Inline for every
 participant, so rooms offer only "delete for everyone". A "delete for me"

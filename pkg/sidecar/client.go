@@ -255,14 +255,6 @@ func (c *Client) AddChatParticipant(ctx context.Context, request AddChatParticip
 	return c.doRPC(ctx, http.MethodPost, "/rpc/chat/participants/add", request, "empty", nil)
 }
 
-func (c *Client) ParticipantGroups(ctx context.Context, request RemoveChatParticipantRequest) ([]string, error) {
-	var result []string
-	if err := c.doRPC(ctx, http.MethodPost, "/rpc/chat/participants/groups", request, "participant_groups", &result); err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
 func (c *Client) RemoveChatParticipant(ctx context.Context, request RemoveChatParticipantRequest) error {
 	return c.doRPC(ctx, http.MethodPost, "/rpc/chat/participants/remove", request, "empty", nil)
 }

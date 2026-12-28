@@ -260,15 +260,6 @@ func TestClientParticipantsAndChatCreation(t *testing.T) {
 				t.Fatalf("add participant request = %#v, want chat 7 user 42", request)
 			}
 			writeRPCResult(t, w, "empty", struct{}{})
-		case "/rpc/chat/participants/groups":
-			var request RemoveChatParticipantRequest
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				t.Fatalf("decode participant groups request: %v", err)
-			}
-			if r.Method != http.MethodPost || request.ChatID != 7 || request.UserID != 42 {
-				t.Fatalf("participant groups = %s %#v, want POST chat 7 user 42", r.Method, request)
-			}
-			writeRPCResult(t, w, "participant_groups", []string{"Design", "Research"})
 		case "/rpc/chat/participants/remove":
 			var request RemoveChatParticipantRequest
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -389,10 +380,6 @@ func TestClientParticipantsAndChatCreation(t *testing.T) {
 	}
 	if err := client.AddChatParticipant(context.Background(), AddChatParticipantRequest{ChatID: 7, UserID: 42}); err != nil {
 		t.Fatalf("AddChatParticipant() error = %v", err)
-	}
-	groups, err := client.ParticipantGroups(context.Background(), RemoveChatParticipantRequest{ChatID: 7, UserID: 42})
-	if err != nil || len(groups) != 2 || groups[0] != "Design" || groups[1] != "Research" {
-		t.Fatalf("ParticipantGroups() = %v, %v", groups, err)
 	}
 	if err := client.RemoveChatParticipant(context.Background(), RemoveChatParticipantRequest{ChatID: 7, UserID: 42}); err != nil {
 		t.Fatalf("RemoveChatParticipant() error = %v", err)

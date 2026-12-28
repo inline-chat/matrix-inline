@@ -1,10 +1,10 @@
 package connector
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 	"maunium.net/go/mautrix"
@@ -81,7 +81,10 @@ func inlineMutationError(action inlineAction, err error) bridgev2.MessageStatus 
 		if action == actionPin {
 			return final(event.MessageStatusGenericError, "This message or chat is no longer available to you in Inline.")
 		}
-		if action == actionSend || action == actionChat || action == actionClear {
+		if action == actionChat {
+			return final(event.MessageStatusGenericError, "Inline couldn't make this change. The chat or person may be unavailable, or you may not have permission.")
+		}
+		if action == actionSend || action == actionClear {
 			return final(event.MessageStatusGenericError, "This chat is no longer available in Inline.")
 		}
 		if action == actionAck {
@@ -175,13 +178,10 @@ func inlineRespError(err error) error {
 var errInlineUnavailable = bridgev2.RespError{ErrCode: "FI.MAU.INLINE.SIDECAR_UNAVAILABLE", StatusCode: http.StatusInternalServerError,
 	Err: "The bridge can't reach Inline right now. Try again later."}
 
-func groupMemberError(name string, groups []string) error {
-	source, target := "the group", "the group"
-	if len(groups) > 1 {
-		source, target = "the groups", "those groups"
-	}
-	message := fmt.Sprintf("Nothing changed in Inline. %s is here through %s %s. Remove them from %s in Inline. This room may still list them afterwards. Remove them here again only if Inline still lists them as a direct participant in this thread.", name, source, `"`+strings.Join(groups, `", "`)+`"`, target)
-	return bridgev2.WrapErrorInStatus(errors.New("Inline group membership grants thread access")).
+// groupMemberError is for removing someone a group still lets in.
+func groupMemberError(name string) error {
+	message := fmt.Sprintf("%s is still in this chat because they belong to a group that's in it. Remove them from the group in Inline.", cmp.Or(name, "This person"))
+	return bridgev2.WrapErrorInStatus(errors.New("Inline group membership grants chat access")).
 		WithStatus(event.MessageStatusFail).WithIsCertain(true).WithSendNotice(true).
 		WithErrorReason(event.MessageStatusUnsupported).WithMessage(message)
 }

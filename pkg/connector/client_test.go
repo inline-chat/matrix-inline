@@ -678,83 +678,83 @@ func (i *membershipIntent) EnsureJoined(_ context.Context, room id.RoomID, _ ...
 }
 
 func TestMatrixGroupMemberRemoval(t *testing.T) {
-	const design = "Nothing changed in Inline. Ava is here through the group \"Design\". Remove them from the group in Inline. This room may still list them afterwards. Remove them here again only if Inline still lists them as a direct participant in this thread."
-	const both = "Nothing changed in Inline. Ava is here through the groups \"Design\", \"Research\". Remove them from those groups in Inline. This room may still list them afterwards. Remove them here again only if Inline still lists them as a direct participant in this thread."
+	const stillIn = "Ava is still in this chat because they belong to a group that's in it. Remove them from the group in Inline."
 	for _, tc := range []struct {
-		name         string
-		groups       []string
-		joinErr      error
-		want         string
-		wantRemovals int
+		name      string
+		refusal   string // error category of the removal
+		home      bool
+		remaining []int64 // people in the chat afterwards
+		listFails bool
+		joinErr   error
+		want      string
+		rejoins   int
 	}{
-		{"direct member", []string{}, nil, "", 1},
-		{"two groups", []string{"Design", "Research"}, nil, both, 0},
-		{"join failed", []string{"Design"}, errors.New("join refused"), design, 0},
-		{"lookup failed", nil, nil, "", 0},
+		{name: "own access", remaining: []int64{1}},
+		{name: "own access and a group", remaining: []int64{1, 42}, want: stillIn, rejoins: 1},
+		{name: "group only", refusal: "NotFound", remaining: []int64{1, 42}, want: stillIn, rejoins: 1},
+		{name: "rejoin fails", refusal: "NotFound", remaining: []int64{1, 42}, joinErr: errors.New("join refused"), want: stillIn, rejoins: 1},
+		{name: "home chat of someone else", refusal: "NotFound", home: true, remaining: []int64{1, 42}, want: "Inline couldn't make this change. The chat or person may be unavailable, or you may not have permission.", rejoins: 1},
+		{name: "not allowed", refusal: "PermissionDenied", remaining: []int64{1, 42}, want: "You don't have permission to do that in this Inline chat.", rejoins: 1},
+		{name: "check fails", listFails: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var removals int
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var request sidecar.RemoveChatParticipantRequest
-				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-					t.Error(err)
-				}
-				if request.ChatID != 7 || request.UserID != 42 {
-					t.Errorf("%s request = %+v, want chat 7 user 42", r.URL.Path, request)
-				}
 				switch r.URL.Path {
-				case "/rpc/chat/participants/groups":
-					if tc.groups == nil {
-						writeConnectorSidecarError(t, w, "PermissionDenied", "lookup refused")
+				case "/rpc/chat/participants/remove":
+					var request sidecar.RemoveChatParticipantRequest
+					if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.ChatID != 7 || request.UserID != 42 {
+						t.Errorf("remove request = %+v, %v, want chat 7 user 42", request, err)
+					}
+					removals++
+					if tc.refusal != "" {
+						writeConnectorSidecarError(t, w, tc.refusal, "refused")
 						return
 					}
-					writeConnectorSidecarResult(t, w, "participant_groups", tc.groups)
-				case "/rpc/chat/participants/remove":
-					removals++
 					writeConnectorSidecarResult(t, w, "empty", struct{}{})
+				case "/rpc/chat/participants":
+					if tc.listFails {
+						writeConnectorSidecarError(t, w, "Network", "unavailable")
+						return
+					}
+					var page sidecar.ChatParticipantsPage
+					for _, userID := range tc.remaining {
+						page.Participants = append(page.Participants, sidecar.ChatParticipantRecord{UserID: userID})
+					}
+					writeConnectorSidecarResult(t, w, "chat_participants", page)
 				default:
 					t.Errorf("unexpected path %s", r.URL.Path)
 				}
 			}))
 			defer server.Close()
 
-			ic := &InlineClient{Sidecar: sidecar.NewClient(server.URL)}
-			portal := testPortal("7")
-			portal.MXID = "!thread:example.org"
+			b := newThreadBridge(t)
+			b.Sidecar = sidecar.NewClient(server.URL)
+			dialog := sidecar.DialogRecord{ChatID: 7, Kind: "chat", StructureKnown: true}
+			if !tc.home {
+				dialog.SpaceID = int64Ptr(3)
+			}
+			b.rememberDialog(dialog)
 			intent := &membershipIntent{err: tc.joinErr}
-			ghost := &bridgev2.Ghost{Ghost: &database.Ghost{ID: makeUserID("42"), Name: "Ava"}, Intent: intent}
-			_, err := ic.HandleMatrixMembership(context.Background(), &bridgev2.MatrixMembershipChange{
+			_, err := b.HandleMatrixMembership(t.Context(), &bridgev2.MatrixMembershipChange{
 				MatrixRoomMeta: bridgev2.MatrixRoomMeta[*event.MemberEventContent]{
-					MatrixEventBase: bridgev2.MatrixEventBase[*event.MemberEventContent]{Portal: portal},
+					MatrixEventBase: bridgev2.MatrixEventBase[*event.MemberEventContent]{Portal: b.room},
 				},
-				Target: ghost,
+				Target: &bridgev2.Ghost{Ghost: &database.Ghost{ID: makeUserID("42"), Name: "Ava"}, Intent: intent},
 				Type:   bridgev2.Kick,
 			})
-			if removals != tc.wantRemovals {
-				t.Errorf("removals = %d, want %d", removals, tc.wantRemovals)
+			if removals != 1 {
+				t.Errorf("removals = %d, want 1", removals)
 			}
-			var status bridgev2.MessageStatus
-			switch {
-			case tc.groups == nil:
-				var lookupErr *sidecar.Error
-				if !errors.As(err, &status) || status.Status != event.MessageStatusFail || !errors.As(status, &lookupErr) || lookupErr.Category != "PermissionDenied" {
-					t.Errorf("error = %v, want failed status wrapping PermissionDenied", err)
-				}
-			case len(tc.groups) == 0:
+			if tc.want == "" {
 				if err != nil {
-					t.Errorf("direct member removal: %v", err)
+					t.Errorf("removal: %v", err)
 				}
-			default:
-				if !errors.As(err, &status) || status.Status != event.MessageStatusFail || !status.IsCertain || !status.SendNotice || status.ErrorReason != event.MessageStatusUnsupported || status.Message != tc.want {
-					t.Errorf("error = %v, notice = %q, want %q", err, status.Message, tc.want)
-				}
+			} else if status := (bridgev2.MessageStatus{}); !errors.As(err, &status) || status.Status != event.MessageStatusFail || !status.IsCertain || !status.SendNotice || status.Message != tc.want {
+				t.Errorf("error = %v, notice = %q, want %q", err, status.Message, tc.want)
 			}
-			if len(tc.groups) == 0 {
-				if len(intent.rooms) != 0 {
-					t.Errorf("unexpected joins: %v", intent.rooms)
-				}
-			} else if len(intent.rooms) != 1 || intent.rooms[0] != portal.MXID {
-				t.Errorf("joins = %v, want [%s]", intent.rooms, portal.MXID)
+			if len(intent.rooms) != tc.rejoins || (tc.rejoins > 0 && intent.rooms[0] != b.room.MXID) {
+				t.Errorf("rejoined %v, want %d in %s", intent.rooms, tc.rejoins, b.room.MXID)
 			}
 		})
 	}
@@ -839,18 +839,19 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 		failLookup                              bool
 		firstRename, chatTemplate, adapterEmoji string
 	}
+	const emptyName = "Inline thread names cannot be empty"
 	for _, test := range []struct {
 		name, cachedEmoji, oldTitle, input, wantTitle, wantEmoji, wantErr string
 		setup
 	}{
 		{"uncached", "", "Launch", "🚀 Renamed", "Renamed", "", "", setup{}},
 		{"lookup failure", "", "Launch", "🚀 Renamed", "", "", "fetch Inline chat 7 state", setup{failLookup: true}},
-		{"whitespace with lookup failure", "", "Launch", " \t ", "", "", "cannot be empty", setup{failLookup: true}},
+		{"whitespace with lookup failure", "", "Launch", " \t ", "", "", emptyName, setup{failLookup: true}},
 		{"cached", "🚀", "Launch", " 🚀 Renamed ", "Renamed", "", "", setup{}},
 		{"no prefix", "🚀", "Launch", " Renamed ", "Renamed", "", "", setup{}},
 		{"no space", "🚀", "Launch", "🚀Renamed", "Renamed", "", "", setup{}},
 		{"caret after emoji", "🚀", "Launch", "🚀^Renamed", "^Renamed", "", "", setup{}},
-		{"emoji only", "🚀", "Launch", "🚀", "", "", "cannot be empty", setup{}},
+		{"emoji only", "🚀", "Launch", "🚀", "", "", emptyName, setup{}},
 		{"unchanged prefix", "🚀", "🔥 Hotfix", "🔥 Hotfix done", "🔥 Hotfix done", "", "", setup{chatTemplate: "{{.Title}}"}},
 		{"stored pair", "🌲🚀", "Launch", "🌲🚀 Roadmap", "Roadmap", "", "", setup{}},
 		{"change emoji", "🚀", "Launch", "🌲 Launch", "Launch", "🌲", "", setup{}},
@@ -913,6 +914,13 @@ func TestMatrixChatManagementCallsSidecar(t *testing.T) {
 			if test.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), test.wantErr) || changed || updated.ChatID != 0 || room.NameSet {
 					t.Fatalf("rename = %v, %v, title %v; want %q without update", changed, err, updated.Title, test.wantErr)
+				}
+				if test.wantErr == emptyName {
+					status := bridgev2.WrapErrorInStatus(err)
+					message := status.ToMSSEvent(&bridgev2.MessageStatusEventInfo{}).Message
+					if !status.SendNotice || !status.IsCertain || status.Status != event.MessageStatusFail || message != emptyName {
+						t.Errorf("status = %s, notice = %v, certain = %v, message = %q", status.Status, status.SendNotice, status.IsCertain, message)
+					}
 				}
 				return
 			}
@@ -1688,6 +1696,7 @@ func TestInlineMutationErrorsAreClassifiedWithFixedMessages(t *testing.T) {
 		"child threads":  {actionChat, &sidecar.Error{Category: "InvalidInput", Reason: "ChildThreads", Message: "raw"}, event.MessageStatusFail, event.MessageStatusUnsupported, true, "This chat still has child threads. Nothing was deleted. Review them in Inline before deleting this chat."},
 		"invalid":        {actionReact, &sidecar.Error{Category: "InvalidInput", Message: "raw"}, event.MessageStatusFail, event.MessageStatusUnsupported, true, "Inline doesn't accept this reaction."},
 		"gone":           {actionEdit, &sidecar.Error{Category: "NotFound", Message: "raw"}, event.MessageStatusFail, event.MessageStatusGenericError, true, "That message no longer exists in Inline."},
+		"chat change":    {actionChat, &sidecar.Error{Category: "NotFound", Message: "raw"}, event.MessageStatusFail, event.MessageStatusGenericError, true, "Inline couldn't make this change. The chat or person may be unavailable, or you may not have permission."},
 		"session":        {actionSend, &sidecar.Error{Category: "AuthExpired", Message: "raw"}, event.MessageStatusFail, event.MessageStatusNoPermission, true, "Your Inline session expired. Log in to the bridge again."},
 		"rate limited":   {actionSend, &sidecar.Error{Category: "RateLimited", Message: "raw", RetryAfterSeconds: &retryAfter}, event.MessageStatusRetriable, event.MessageStatusNetworkError, true, "Inline is limiting requests. Try again in 7 seconds."},
 		"timeout":        {actionSend, &sidecar.Error{Category: "Timeout", Message: "raw"}, event.MessageStatusRetriable, event.MessageStatusNetworkError, false, "Couldn't reach Inline. Try again."},
