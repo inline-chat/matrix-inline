@@ -144,25 +144,39 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			return "", nil, fmt.Errorf("Matrix formatted message is too large")
 		}
 		var err error
-		root := &xhtml.Node{Type: xhtml.ElementNode, Data: "div", DataAtom: atom.Div}
-		nodes, err = xhtml.ParseFragment(strings.NewReader(content.FormattedBody), root)
+		nodes, err = xhtml.ParseFragment(strings.NewReader(content.FormattedBody), &xhtml.Node{Type: xhtml.ElementNode, Data: "div", DataAtom: atom.Div})
 		if err != nil {
 			return "", nil, fmt.Errorf("parse Matrix formatted text: %w", err)
-		}
-		// ParseFragment detaches the nodes. Restore sibling links for block breaks.
-		for _, node := range nodes {
-			root.AppendChild(node)
 		}
 	} else if !utf8.ValidString(text) {
 		return "", nil, fmt.Errorf("Inline text must be valid UTF-8")
 	}
 	var body strings.Builder
 	units := int64(0)
-	write := func(value string) { body.WriteString(value); units += int64(utf16Length(value)) }
 	// Keep an initial paragraph inside its cell instead of breaking the row.
 	cellStart := int64(-1)
+	needsBreak := func() bool {
+		return units != cellStart && body.Len() > 0 && !strings.HasSuffix(body.String(), "\n")
+	}
+	// Wait for rendered content: comments and inline wrappers can hide a break.
+	pendingBreak := false
+	write := func(value string) int64 {
+		if pendingBreak {
+			if rest := strings.TrimLeft(value, " \t"); rest != "" {
+				if !strings.HasPrefix(rest, "\n") {
+					body.WriteByte('\n')
+					units++
+				}
+				pendingBreak = false
+			}
+		}
+		start := units
+		body.WriteString(value)
+		units += int64(utf16Length(value))
+		return start
+	}
 	newline := func() {
-		if units != cellStart && body.Len() > 0 && !strings.HasSuffix(body.String(), "\n") {
+		if needsBreak() {
 			write("\n")
 		}
 	}
@@ -195,8 +209,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 					start, end := match[2], match[3]
 					if href := messageLink(node.Data[start:end]); href != "" && linkEnds.MatchString(node.Data[end:]) {
 						write(node.Data[last:start])
-						offset := units
-						write(href)
+						offset := write(href)
 						entities = append(entities, sidecar.MessageEntityRecord{Kind: "TYPE_TEXT_URL", Offset: offset, Length: units - offset, Value: &href})
 						last = end
 					}
@@ -273,8 +286,8 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 				}
 			}
 		}
-		start := units
-		entity := sidecar.MessageEntityRecord{Offset: start}
+		startByte, afterBlock := body.Len(), pendingBreak
+		entity := sidecar.MessageEntityRecord{Offset: units}
 		if heading {
 			entity.Kind = "TYPE_BOLD"
 		}
@@ -344,18 +357,21 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			}
 			cellStart = previousStart
 		}
-		entity.Length = units - start
+		// A separator emitted inside an inline wrapper belongs outside its entity.
+		if afterBlock && strings.HasPrefix(body.String()[startByte:], "\n") {
+			entity.Offset++
+		}
+		entity.Length = units - entity.Offset
 		if entity.Kind != "" && entity.Length > 0 {
 			entities = append(entities, entity)
 			if len(entities) > 2048 {
 				return fmt.Errorf("Matrix formatted text has too many entities")
 			}
 		}
-		if next := node.NextSibling; block && tag != "tr" && next != nil {
-			// Nested blocks and tables already added a break unconditionally.
-			// For other top-level blocks, keep an existing break single.
-			explicitBreak := next.DataAtom == atom.Br || (next.Type == xhtml.TextNode && strings.HasPrefix(next.Data, "\n"))
-			if depth > 0 || tag == "table" || !explicitBreak {
+		if block && tag != "tr" {
+			if depth == 0 {
+				pendingBreak = needsBreak()
+			} else if node.NextSibling != nil {
 				newline()
 			}
 		}

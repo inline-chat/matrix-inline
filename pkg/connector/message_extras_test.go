@@ -42,12 +42,35 @@ func TestMatrixTextAfterBlockStartsOnNewLine(t *testing.T) {
 		`<h2>Plan</h2>Details`:                          "Plan\nDetails",
 		`<pre><code>run</code></pre>Done`:               "run\nDone",
 		"<p>one</p>\ntwo":                               "one\ntwo",
+		`<p>one</p> <p>two</p>`:                         "one \ntwo",
+		"<ul><li>one</li></ul>\t<p>two</p>":             "• one\t\ntwo",
+		"<p>one</p>  \n<p>two</p>":                      "one  \ntwo",
+		`<p>one</p> `:                                   "one ",
+		`<p>one</p><!--note--><br>two`:                  "one\ntwo",
+		"<p>one</p><span>\ntwo</span>":                  "one\ntwo",
+		`<p>one</p><br><br>two`:                         "one\n\ntwo",
 		`<p>one</p><br>two`:                             "one\ntwo",
 	} {
 		content := &event.MessageEventContent{MsgType: event.MsgText, Format: event.FormatHTML, FormattedBody: html}
 		text, _, err := matrixTextToInline(content, false, nil, nil)
 		if err != nil || text != want {
 			t.Errorf("%s => %q (want %q), err=%v", html, text, want, err)
+		}
+	}
+}
+
+func TestMatrixEntityAfterBlock(t *testing.T) {
+	for html, kind := range map[string]string{
+		"<strong>two</strong>":                        "TYPE_BOLD",
+		"<strong><br>two</strong>":                    "TYPE_BOLD",
+		"https://matrix.to/#/!room:example.org/$root": "TYPE_TEXT_URL",
+	} {
+		content := &event.MessageEventContent{MsgType: event.MsgText, Format: event.FormatHTML,
+			FormattedBody: "<p>😀</p>" + html}
+		text, entities, err := matrixTextToInline(content, false, nil, func(string) string { return "two" })
+		if err != nil || text != "😀\ntwo" || len(entities) != 1 ||
+			entities[0].Kind != kind || entities[0].Offset != 3 || entities[0].Length != 3 {
+			t.Errorf("%s => %q, entities = %+v, err=%v", content.FormattedBody, text, entities, err)
 		}
 	}
 }
