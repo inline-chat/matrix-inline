@@ -72,6 +72,8 @@ func TestMatrixHorizontalRulesAndDetails(t *testing.T) {
 		{"Batch 41<hr>", "Batch 41\n---", nil},
 		{"<p>a</p>\n<hr>\n<p>b</p>", "a\n---\nb", nil},
 		{"See<details><summary>Batch 41</summary>23 units left</details>Done", "See\nBatch 41\n23 units left\nDone", nil},
+		{"<ul><li><details><summary>Batch 41</summary>23 left</details></li><li>Other</li></ul>", "• Batch 41\n23 left\n• Other", nil},
+		{"<ul><li><details></details></li><li>Other</li></ul>", "• \n• Other", nil},
 		{"<details>\n<summary>T</summary>\ntext\n</details>\nDone", "\nT\ntext\n\nDone", nil},
 		{"<b>😀<hr>23</b><hr><i>left</i>", "😀\n---\n23\n---\nleft", []sidecar.MessageEntityRecord{
 			{Kind: "TYPE_BOLD", Offset: 0, Length: 9},

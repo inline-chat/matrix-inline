@@ -354,6 +354,8 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 				}
 				cells++
 				cellStart, pendingBreak = units, false
+			} else if tag == "li" && units == entity.Offset && (child.DataAtom == atom.Details || child.DataAtom == atom.Summary) {
+				cellStart = units
 			}
 			if err := walk(child, depth+1, inPre || tag == "pre", skipLinks || tag == "pre" || tag == "code" || tag == "a"); err != nil {
 				return err
