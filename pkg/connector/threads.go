@@ -324,6 +324,20 @@ func (ic *InlineClient) projectsTo(ctx context.Context, place chatPlace, dialog 
 	}
 }
 
+// isReplyThread also asks Inline, for a room with no saved parent.
+func (ic *InlineClient) isReplyThread(ctx context.Context, chatID int64) (bool, error) {
+	if !ic.bridgeReady() {
+		return false, nil
+	}
+	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(chatID))
+	if err != nil {
+		return false, fmt.Errorf("look up Inline reply thread %d: %w", chatID, err)
+	}
+	dialog, _ := ic.cachedDialog(chatID)
+	thread, _, err := ic.findReplyThread(ctx, chatID, dialog, portal)
+	return thread != nil, err
+}
+
 // savedThreadPlace is the place a reply thread has, or had, in its parent's
 // room. Unlike placeChat it only uses saved state, so it also finds replies
 // whose original message or parent chat has since been hidden or deleted.

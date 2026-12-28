@@ -2420,8 +2420,8 @@ func (ic *InlineClient) reconcileBridgeStateSlice(ctx context.Context, afterChat
 		return false, err
 	}
 
-	// The first reconciliation page is a live dialogs RPC. Later pages, account
-	// state, chat state and cached history are served from the sidecar store.
+	// The first reconciliation page is a live dialogs RPC. The rest comes from the
+	// sidecar store, but reply threads can make live requests not counted here.
 	remainingRPCs := rpcBudget - 1
 	for _, dialog := range page.Dialogs {
 		if err := ctx.Err(); err != nil {
@@ -2619,7 +2619,7 @@ func (ic *InlineClient) fetchAllDialogsForReconciliation(ctx context.Context, af
 }
 
 func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64) error {
-	place, _, err := ic.savedThreadPlace(ctx, chatID)
+	threaded, err := ic.isReplyThread(ctx, chatID)
 	if err != nil {
 		return err
 	}
@@ -2650,7 +2650,7 @@ func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64
 				return errors.New("cached history returned a foreign chat")
 			}
 		}
-		if err := ic.replayCachedPage(ctx, chatID, page.Messages, place.threaded()); err != nil {
+		if err := ic.replayCachedPage(ctx, chatID, page.Messages, threaded); err != nil {
 			return err
 		}
 		after = pageMax

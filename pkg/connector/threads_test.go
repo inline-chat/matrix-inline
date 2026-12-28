@@ -871,13 +871,6 @@ func (b *threadBridge) followThread() {
 	}
 }
 
-func (b *threadBridge) wantNoEvents(stage string) {
-	b.t.Helper()
-	if sent := b.matrix.out.take(); len(sent) != 0 {
-		b.t.Errorf("%s sent %+v, want no events", stage, sent)
-	}
-}
-
 func TestRecoverUnfollowedThreadStaysDeleted(t *testing.T) {
 	t.Run("live", func(t *testing.T) {
 		b, _ := loadedThread(t, 3)
@@ -895,7 +888,7 @@ func TestRecoverUnfollowedThreadStaysDeleted(t *testing.T) {
 			t.Fatalf("sent %+v, want redaction of $sent4", sent)
 		}
 		must(b.reconcileSidecarState(ctx))
-		b.wantNoEvents("second recovery")
+		b.wantReplies()
 		b.followThread()
 		must(b.reconcileSidecarState(ctx))
 		b.wantReplies()
@@ -986,6 +979,10 @@ func TestRecoverUnfollowedThreadOwnRoom(t *testing.T) {
 			b.changeReplies()
 			if row == "listed" {
 				b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70, Title: optionalString("Replies")}
+			} else {
+				// Only the adapter's cache saw reply 3 before it was deleted.
+				b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70}
+				b.inline.cached[70] = append(b.inline.cached[70], textMessage(70, 3, 503))
 			}
 			must(b.reconcileSidecarState(ctx))
 			b.wantRecoveredReplies(room)
@@ -999,7 +996,7 @@ func TestRecoverUnfollowedThreadOwnRoom(t *testing.T) {
 			b.restart()
 			b.followThread()
 			must(b.reconcileSidecarState(ctx))
-			b.wantNoEvents("after follow")
+			b.wantReplies()
 		})
 	}
 }
