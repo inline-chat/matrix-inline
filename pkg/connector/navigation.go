@@ -272,23 +272,8 @@ func (ic *InlineClient) reconcileWorkspaceNavigation(ctx context.Context, snapsh
 					remove = remove || !ic.shouldProjectDialog(ctx, dialog) || (dialog.StructureKnown && (dialog.SpaceID == nil || *dialog.SpaceID != space.SpaceID))
 				}
 			}
-			if remove || !link.Attached {
-				if !remove {
-					parsed, err := strconv.ParseInt(chatID, 10, 64)
-					if err != nil || parsed <= 0 || ic.Sidecar == nil {
-						if firstErr == nil {
-							firstErr = fmt.Errorf("pending Inline navigation has no verifiable source chat")
-						}
-						continue
-					}
-					if _, err := ic.Sidecar.ChatParticipants(ctx, sidecar.ChatParticipantsRequest{ChatID: parsed}); err != nil {
-						if firstErr == nil {
-							firstErr = err
-						}
-						continue
-					}
-				}
-				ic.applyWorkspaceLink(ctx, space, chatID, remove)
+			if remove {
+				ic.applyWorkspaceLink(ctx, space, chatID, true)
 			}
 		}
 	}
@@ -390,25 +375,18 @@ func (ic *InlineClient) syncDialogWorkspaceLinkLocked(ctx context.Context, porta
 	}
 	for _, space := range spaces {
 		link, exists := space.Links[chatKey]
-		if !exists {
+		if !exists || link.PendingRemoval {
 			continue
 		}
-		// Only the bounded retry may clear an old room awaiting removal.
-		// A returning chat must not overwrite it with its new room.
-		if link.PendingRemoval {
-			return nil
-		}
 		if space != desired || link.RoomID != portal.MXID {
-			removed := ic.applyWorkspaceLink(ctx, space, chatKey, true)
+			ic.applyWorkspaceLink(ctx, space, chatKey, true)
 			if err := ic.saveWorkspaceNavigation(ctx, spaces); err != nil {
 				return err
 			}
-			if !removed {
-				return nil
-			}
 		}
 	}
-	if desired == nil {
+	// Preserve an old room awaiting removal in the destination Space.
+	if desired == nil || desired.Links[chatKey].PendingRemoval {
 		return nil
 	}
 	if desired.RoomID == "" {
@@ -428,7 +406,8 @@ func (ic *InlineClient) syncDialogWorkspaceLinkLocked(ctx context.Context, porta
 		return fmt.Errorf("Inline source access check is unavailable")
 	}
 	if _, err := ic.Sidecar.ChatParticipants(ctx, sidecar.ChatParticipantsRequest{ChatID: dialog.ChatID}); err != nil {
-		return fmt.Errorf("verify Inline chat access before adding workspace navigation: %w", err)
+		// A stale dialog may refer to a deleted chat during replay recovery.
+		return nil
 	}
 	desired.Links[chatKey] = WorkspaceRoomLink{RoomID: portal.MXID}
 	if err := ic.saveWorkspaceNavigation(ctx, spaces); err != nil {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -645,6 +646,89 @@ func TestWithholdingClearResultDoesNotAllowReplay(t *testing.T) {
 	}
 }
 
+func (b *threadBridge) seedWorkspace(link WorkspaceRoomLink, refresh bool) {
+	b.t.Helper()
+	space := &WorkspaceNavigation{SpaceID: 3, Active: true, RoomID: "!space:example.org"}
+	if link.RoomID != "" {
+		space.Links = map[string]WorkspaceRoomLink{"7": link}
+	}
+	mustNoError(b.t)(b.saveWorkspaceNavigation(b.t.Context(), map[string]*WorkspaceNavigation{"3": space}))
+	if !refresh {
+		return
+	}
+	key := networkid.PortalKey{ID: b.workspacePortalID(space.SpaceID), Receiver: b.UserLogin.ID}
+	mustNoError(b.t)(b.UserLogin.Bridge.DB.Portal.Insert(b.t.Context(), &database.Portal{PortalKey: key, MXID: space.RoomID, RoomType: database.RoomTypeSpace, Metadata: &PortalMetadata{}}))
+}
+
+func TestMovedChatWithRefusedRemoval(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pending=%t", pending), func(t *testing.T) {
+			b := newThreadBridge(t)
+			ctx, must := t.Context(), mustNoError(t)
+			must(b.saveWorkspaceNavigation(ctx, map[string]*WorkspaceNavigation{
+				"3": {SpaceID: 3, Active: true, RoomID: "!old:example.org"},
+				"4": {SpaceID: 4, Active: true, RoomID: "!new:example.org"},
+			}))
+			dialog := sidecar.DialogRecord{Kind: "chat", ChatID: 7, StructureKnown: true, SpaceID: int64Ptr(3)}
+			must(b.syncDialogWorkspaceLink(ctx, b.room, dialog))
+			api := &b.matrix.out.state
+			api.failureRoom, api.failure = "!old:example.org", errors.New("Matrix refused removal")
+			if pending {
+				dialog.SpaceID = nil
+				must(b.syncDialogWorkspaceLink(ctx, b.room, dialog))
+			}
+			dialog.SpaceID = int64Ptr(4)
+			must(b.syncDialogWorkspaceLink(ctx, b.room, dialog))
+			spaces := b.workspaceNavigationSnapshot()
+			if !spaces["3"].Links["7"].PendingRemoval || !spaces["4"].Links["7"].Attached {
+				t.Fatalf("after move: old=%+v new=%+v", spaces["3"].Links, spaces["4"].Links)
+			}
+		})
+	}
+}
+
+func TestReplayGapAfterRefusedWorkspaceAdd(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cached=%t", cached), func(t *testing.T) {
+			b := newThreadBridge(t)
+			ctx, must := t.Context(), mustNoError(t)
+			b.seedWorkspace(WorkspaceRoomLink{}, true)
+			dialog := sidecar.DialogRecord{Kind: "chat", ChatID: 7, StructureKnown: true, SpaceID: int64Ptr(3)}
+			b.rememberDialog(dialog)
+			b.matrix.out.state.failure = errors.New("Matrix refused add")
+			must(b.syncDialogWorkspaceLink(ctx, b.room, dialog))
+			if link := b.workspaceNavigationSnapshot()["3"].Links["7"]; link.RoomID != b.room.MXID || link.Attached {
+				t.Fatalf("expected pending add, got %+v", link)
+			}
+			b.matrix.out.state.failure = nil
+			b.inline.deleted[7] = true
+			delete(b.inline.dialogs, 7)
+			if !cached {
+				b.forgetDialog(7)
+			}
+			var ack atomic.Uint64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/rpc/state/account":
+					writeConnectorSidecarResult(t, w, "account_state", sidecar.AccountStateSnapshot{DeletedChatIDs: []int64{7}})
+				case "/rpc/events/ack":
+					acknowledgeTestEvent(t, w, r, &ack)
+				default:
+					b.inline.ServeHTTP(w, r)
+				}
+			}))
+			defer server.Close()
+			b.storeNamespace = "fixture"
+			b.Sidecar = sidecar.NewClient(server.URL).WithSessionNamespace("fixture")
+			latest := uint64(12)
+			must(b.recoverSidecarReplayGap(ctx, &sidecar.EventReplayUnavailableError{EventGeneration: "test", LatestSequence: &latest}))
+			if _, exists := b.workspaceNavigationSnapshot()["3"].Links["7"]; exists || ack.Load() != latest {
+				t.Fatalf("link remains=%t, ack=%d", exists, ack.Load())
+			}
+		})
+	}
+}
+
 func TestWorkspaceLinkRefusal(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -663,18 +747,15 @@ func TestWorkspaceLinkRefusal(t *testing.T) {
 			b := newThreadBridge(t)
 			ctx, must := t.Context(), mustNoError(t)
 			db := b.UserLogin.Bridge.DB
-			space := &WorkspaceNavigation{SpaceID: 3, Active: true, RoomID: "!space:example.org", Links: map[string]WorkspaceRoomLink{}}
-			if tc.link.RoomID != "" {
-				space.Links["7"] = tc.link
-			}
-			must(b.saveWorkspaceNavigation(ctx, map[string]*WorkspaceNavigation{"3": space}))
+			b.seedWorkspace(tc.link, tc.refresh)
 			dialog := sidecar.DialogRecord{Kind: "chat", ChatID: 7, StructureKnown: true, SpaceID: tc.spaceID}
 			b.rememberDialog(dialog)
 			b.matrix.out.state.failure = errors.New("Matrix refused Space change")
 			if tc.refresh {
-				key := networkid.PortalKey{ID: b.workspacePortalID(3), Receiver: b.UserLogin.ID}
-				must(db.Portal.Insert(ctx, &database.Portal{PortalKey: key, MXID: space.RoomID, RoomType: database.RoomTypeSpace, Metadata: &PortalMetadata{}}))
 				must(b.reconcileWorkspaceNavigation(ctx, &sidecar.AccountStateSnapshot{}))
+				if calls := b.inline.takeCalls(); !tc.remove && !slices.Equal(calls, []string{"/rpc/chat/participants"}) {
+					t.Fatalf("expected one access check, got %v", calls)
+				}
 			} else {
 				must(b.syncDialogWorkspaceLink(ctx, b.room, dialog))
 			}

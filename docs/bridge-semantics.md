@@ -38,7 +38,9 @@ workspace links retry in bounded passes even when the room is idle. If Matrix
 refuses to add a chat to a workspace Space or remove it, the bridge saves the
 pending change and continues processing live events. The link may be missing
 or stale until a retry succeeds, even across restarts. The bridge checks
-Inline chat access again before retrying an add.
+Inline chat access again before retrying an add. If it cannot verify access,
+it skips the add and continues processing deletions. When a chat moves, the
+bridge can link it in the new Space while removal from the old Space is pending.
 
 Workspace Spaces are scoped to the source account. Confirmed workspace
 removal schedules navigation cleanup. A temporary refresh failure retains
