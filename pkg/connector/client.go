@@ -2521,7 +2521,7 @@ func (ic *InlineClient) reconcileSidecarState(ctx context.Context) error {
 			}
 		}
 	}
-	return nil
+	return ic.reconcileUnfollowedThreads(ctx, dialogs)
 }
 
 func (ic *InlineClient) reconcileDialogState(ctx context.Context, dialog sidecar.DialogRecord) error {
@@ -2618,6 +2618,23 @@ func (ic *InlineClient) fetchAllDialogsForReconciliation(ctx context.Context, af
 }
 
 func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64) error {
+	// Live history leaves deleted replies in the adapter cache. Below the
+	// delivery checkpoint a missing Matrix mapping means we removed it.
+	var checkpoint int64
+	if ic.bridgeReady() {
+		portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(chatID))
+		if err != nil {
+			return err
+		}
+		dialog, _ := ic.cachedDialog(chatID)
+		if thread, _ := knownReplyThread(chatID, dialog, portal); thread != nil {
+			checkpoint, err = ic.loadHistoryCheckpoint(ctx, chatID)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
 	limit := uint32(reconciliationPageLimit)
 	after := int64(0)
 	for pageIndex := 0; pageIndex < reconciliationMaxPages; pageIndex++ {
@@ -2646,6 +2663,15 @@ func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64
 			}
 		}
 		for _, message := range page.Messages {
+			if message.MessageID <= checkpoint {
+				existing, err := ic.bridgedMessage(ctx, makeMessageID(chatID, message.MessageID))
+				if err != nil {
+					return err
+				}
+				if existing == nil {
+					continue
+				}
+			}
 			if err := eventHandlingResultError("reconciled message upsert", ic.queueInlineMessage(ctx, message)); err != nil {
 				return err
 			}

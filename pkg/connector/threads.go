@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
+	"go.mau.fi/util/dbutil"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -447,6 +448,115 @@ func (ic *InlineClient) threadFailure(chatID int64, err error) error {
 	}
 	ic.loginLog().Warn().Err(err).Int64("chat_id", chatID).Msg("Failed to load Inline reply thread")
 	ic.markThread(chatID, "")
+	return nil
+}
+
+// Threads without a real dialog don't receive Inline's normal catch-up.
+func (ic *InlineClient) reconcileUnfollowedThreads(ctx context.Context, dialogs []sidecar.DialogRecord) error {
+	portals, err := ic.UserLogin.Bridge.DB.Portal.GetAll(ctx)
+	if err != nil {
+		return err
+	}
+	byChat := make(map[int64]sidecar.DialogRecord, len(dialogs))
+	for _, dialog := range dialogs {
+		byChat[dialog.ChatID] = dialog
+	}
+	for _, portal := range portals {
+		chatID := portalChatID(portal.PortalKey)
+		dialog := byChat[chatID]
+		if chatID <= 0 || portal.PortalKey != ic.portalKeyForChat(chatID) || pinDialog(dialog) {
+			continue
+		}
+		ids, err := ic.bridgedMessageIDs(ctx, chatID)
+		if err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		thread, _, err := ic.findReplyThread(ctx, chatID, dialog, &bridgev2.Portal{Portal: portal})
+		if err != nil {
+			return err
+		}
+		if thread != nil {
+			if err := ic.reconcileLiveReplies(ctx, chatID, ids); err != nil {
+				return fmt.Errorf("reconcile Inline thread %d: %w", chatID, err)
+			}
+		}
+	}
+	return nil
+}
+
+// Snapshot all rooms before requesting history so later arrivals can't look deleted.
+func (ic *InlineClient) bridgedMessageIDs(ctx context.Context, chatID int64) ([]int64, error) {
+	rows, err := ic.UserLogin.Bridge.DB.Query(ctx, "SELECT DISTINCT id "+chatMessageFilter, ic.chatMessageArgs(chatID)...)
+	ids, err := dbutil.NewRowIterWithError(rows, dbutil.ScanSingleColumn[networkid.MessageID], err).AsList()
+	if err != nil {
+		return nil, err
+	}
+	var replies []int64
+	for _, id := range ids {
+		if chat, msg, err := parseMessageID(id); err == nil && chat == chatID && msg > 0 {
+			replies = append(replies, msg)
+		}
+	}
+	slices.Sort(replies)
+	return replies, nil
+}
+
+func (ic *InlineClient) reconcileLiveReplies(ctx context.Context, chatID int64, ids []int64) error {
+	project, err := ic.shouldProjectChat(ctx, chatID, false)
+	if err != nil {
+		return err
+	}
+	limit := uint32(reconciliationPageLimit)
+	for len(ids) > 0 {
+		high := ids[len(ids)-1]
+		req := sidecar.HistoryRequest{ChatID: chatID, Limit: &limit}
+		if before := high + 1; before > 0 {
+			req.BeforeMessageID = &before
+		}
+		page, err := ic.Sidecar.History(ctx, req)
+		if pauseErr := sleepWithContext(ctx, startupRPCThrottle); pauseErr != nil {
+			return pauseErr
+		}
+		if isFinalInlineError(err) {
+			ic.loginLog().Warn().Err(err).Int64("chat_id", chatID).Msg("Inline refused reply thread history")
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if page.HasMore && len(page.Messages) == 0 {
+			return errors.New("empty nonterminal thread history page")
+		}
+		ic.cacheUsers(page.Users)
+		live := make(map[int64]sidecar.MessageRecord, len(page.Messages))
+		oldest := high
+		for _, msg := range page.Messages {
+			if msg.ChatID != chatID || msg.MessageID <= 0 || msg.MessageID > high {
+				return errors.New("unexpected message in thread history")
+			}
+			oldest = min(oldest, msg.MessageID)
+			live[msg.MessageID] = msg
+		}
+		// Only the last page can settle IDs below its oldest reply.
+		start := 0
+		if page.HasMore {
+			start, _ = slices.BinarySearch(ids, oldest)
+		}
+		for _, id := range ids[start:] {
+			if msg, ok := live[id]; !ok {
+				err = eventHandlingResultError("reconciled reply delete", ic.queueInlineMessageDelete(ctx, chatID, id))
+			} else if project {
+				err = eventHandlingResultError("reconciled reply", ic.queueInlineMessage(ctx, msg))
+			}
+			if err != nil {
+				return err
+			}
+		}
+		ids = ids[:start]
+	}
 	return nil
 }
 
