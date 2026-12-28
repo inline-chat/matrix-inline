@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -416,9 +417,8 @@ func (ic *InlineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Po
 			event.MsgVideo: {
 				// Other videos arrive as files.
 				MimeTypes: map[string]event.CapabilitySupportLevel{
-					"video/mp4":       event.CapLevelFullySupported,
-					"video/quicktime": event.CapLevelFullySupported,
-					"video/*":         event.CapLevelPartialSupport,
+					"video/mp4": event.CapLevelFullySupported,
+					"video/*":   event.CapLevelPartialSupport,
 				},
 				Caption:          event.CapLevelFullySupported,
 				MaxCaptionLength: maxInlineTextUTF16Units,
@@ -611,6 +611,10 @@ func (ic *InlineClient) handleMatrixMediaMessage(ctx context.Context, msg *bridg
 	}
 	kind, fileName, mimeType := sidecarUploadKindForMatrix(msg.Content), sanitizeMatrixFileName(msg.Content.GetFileName()), matrixMediaMimeType(msg.Content)
 	var photo preparedPhoto
+	if kind == "video" && fileName != "" && !strings.EqualFold(path.Ext(fileName), ".mp4") {
+		// Inline refuses a video whose name doesn't end in .mp4.
+		fileName = strings.TrimSuffix(fileName, path.Ext(fileName)) + ".mp4"
+	}
 	if kind == "photo" {
 		var ok bool
 		if photo, ok = preparePhoto(data, fileName); ok {
@@ -4492,10 +4496,10 @@ func sidecarUploadKindForMatrix(content *event.MessageEventContent) string {
 	case event.MsgImage, event.CapMsgSticker:
 		return "photo"
 	case event.MsgVideo:
-		if inlinePlayableVideo(matrixMediaMimeType(content)) {
+		// Inline only takes MP4 videos. Others still arrive as files.
+		if matrixMediaMimeType(content) == "video/mp4" {
 			return "video"
 		}
-		// Inline's apps can't play it; a file still arrives.
 		return "document"
 	case event.MsgAudio:
 		if content.MSC3245Voice != nil && inlineVoiceMimeType(matrixMediaMimeType(content)) {
@@ -4509,23 +4513,23 @@ func sidecarUploadKindForMatrix(content *event.MessageEventContent) string {
 }
 
 func inlineVoiceMimeType(mimeType string) bool {
-	switch strings.ToLower(strings.TrimSpace(strings.SplitN(mimeType, ";", 2)[0])) {
+	switch baseMediaType(mimeType) {
 	case "audio/ogg", "audio/mp4", "audio/x-m4a":
 		return true
 	}
 	return false
 }
 
-func inlinePlayableVideo(mimeType string) bool {
-	switch strings.ToLower(strings.TrimSpace(strings.SplitN(mimeType, ";", 2)[0])) {
-	case "video/mp4", "video/quicktime", "video/x-m4v":
-		return true
-	}
-	return false
+func baseMediaType(mimeType string) string {
+	base, _, _ := strings.Cut(mimeType, ";")
+	return strings.ToLower(strings.TrimSpace(base))
 }
 
 func matrixMediaMimeType(content *event.MessageEventContent) string {
 	if content != nil && content.Info != nil && strings.TrimSpace(content.Info.MimeType) != "" {
+		if effectiveMatrixMessageType(content) == event.MsgVideo {
+			return baseMediaType(content.Info.MimeType)
+		}
 		return strings.TrimSpace(content.Info.MimeType)
 	}
 	switch effectiveMatrixMessageType(content) {

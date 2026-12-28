@@ -327,8 +327,11 @@ files with an image type go as photos unless their width and height add up to
 more than 15,000 pixels or one side is more than 20 times the other. In either
 case the bridge sends the stripped or converted image as a file. GIFs, SVGs,
 images that need conversion and exceed 50 megapixels, and anything that fails
-to decode go as files unchanged. Videos other than MP4 and QuickTime go as
-files because Inline's apps can't play them.
+to decode go as files unchanged.
+
+Inline only takes MP4 videos. A Matrix video with the type `video/mp4`, or with
+no type, goes as a video when it has a width, height and duration, and its name
+gets a `.mp4` ending if it lacks one. MOV, M4V and other videos arrive as files.
 
 A workspace Space shows the workspace photo, which is uploaded once per photo
 and removed when the photo is cleared. The connected account shows the user's

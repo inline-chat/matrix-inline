@@ -63,6 +63,10 @@ func TestRoomCapabilitiesOnlyAdvertiseWhatInlineAccepts(t *testing.T) {
 		if features.MaxTextLength != maxInlineTextUTF16Units {
 			t.Fatalf("max text length = %d, want %d", features.MaxTextLength, maxInlineTextUTF16Units)
 		}
+		video := features.File[event.MsgVideo].MimeTypes
+		if video["video/mp4"] != event.CapLevelFullySupported || video["video/*"] != event.CapLevelPartialSupport || len(video) != 2 {
+			t.Errorf("expected full video support only for MP4 and file fallback for other videos, got %v", video)
+		}
 		for msgType, file := range features.File {
 			if msgType == event.CapMsgSticker {
 				if file.Caption != event.CapLevelRejected {

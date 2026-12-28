@@ -316,10 +316,17 @@ func TestWebPProfileIsFound(t *testing.T) {
 }
 
 func TestUnplayableVideoGoesAsFile(t *testing.T) {
-	for mime, want := range map[string]string{"video/mp4": "video", "video/quicktime": "video", "video/webm": "document", "": "video"} {
-		content := &event.MessageEventContent{MsgType: event.MsgVideo, Info: &event.FileInfo{MimeType: mime}}
-		if got := sidecarUploadKindForMatrix(content); got != want {
-			t.Fatalf("kind for %q = %q, want %q", mime, got, want)
+	for _, test := range []struct{ name, mime, want string }{
+		{"clip.MP4", "video/mp4", "video"},
+		{"clip.mp4", "video/quicktime", "document"},
+		{"clip.mp4", "video/webm", "document"},
+		{"clip.mp4", "", "video"},
+		{"clip.mov", "video/mp4", "video"},
+		{"clip", "video/mp4", "video"},
+	} {
+		content := &event.MessageEventContent{MsgType: event.MsgVideo, FileName: test.name, Info: &event.FileInfo{MimeType: test.mime}}
+		if got := sidecarUploadKindForMatrix(content); got != test.want {
+			t.Errorf("kind for %q (%q) = %q, want %q", test.name, test.mime, got, test.want)
 		}
 	}
 }
