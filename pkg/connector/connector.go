@@ -215,8 +215,13 @@ func (ic *InlineConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilitie
 }
 
 func (ic *InlineConnector) GetName() bridgev2.BridgeName {
+	// Before Init, mautrix inserts the display name into unquoted example YAML.
+	displayName := defaultDisplayName
+	if ic.br != nil {
+		displayName = configString(ic.Config.DisplayName, defaultDisplayName)
+	}
 	return bridgev2.BridgeName{
-		DisplayName:          configString(ic.Config.DisplayName, defaultDisplayName),
+		DisplayName:          displayName,
 		NetworkURL:           configString(ic.Config.NetworkURL, defaultNetworkURL),
 		NetworkIcon:          id.ContentURIString(configString(ic.Config.NetworkIcon, defaultNetworkIcon)),
 		NetworkID:            defaultNetworkID,
@@ -262,7 +267,20 @@ displayname_template: "{{.Name}}"
 chat_name_template: "{{.Name}}"
 # Workspace Spaces: .Name, .ID
 workspace_name_template: "{{.Name}}"
-`, &ic.Config, nil
+`, &ic.Config, configupgrade.SimpleUpgrader(upgradeNetworkConfig)
+}
+
+func upgradeNetworkConfig(helper configupgrade.Helper) {
+	// Let the YAML decoder interpret each scalar using the destination field's type.
+	const scalar = configupgrade.Str | configupgrade.Int | configupgrade.Float | configupgrade.Bool | configupgrade.Timestamp
+	for _, key := range []string{
+		"displayname", "network_url", "network_icon", "sidecar_url",
+		"hidden_dialogs", "bridge_presence", "emoji_avatar_dir", "workspace_avatar_in_rooms",
+		"dm_only", "mute_channels_by_default", "archive_to_low_priority",
+		"displayname_template", "chat_name_template", "workspace_name_template",
+	} {
+		helper.Copy(scalar, key)
+	}
 }
 
 func (ic *InlineConnector) GetDBMetaTypes() database.MetaTypes {
