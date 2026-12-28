@@ -178,12 +178,34 @@ func TestMatrixLocationBecomesAMapLink(t *testing.T) {
 }
 
 func TestVCardCaptionIsReadable(t *testing.T) {
-	card := "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\n  Lovelace\r\nitem1.TEL;TYPE=CELL:+1 555 0100\r\nEMAIL:ada@example.com\r\nEND:VCARD\r\n"
-	if got := vCardCaption([]byte(card)); got != "Contact: Ada Lovelace\nPhone: +1 555 0100\nEmail: ada@example.com" {
+	card := "BEGIN:VCARD\r\nVERSION:2.1\r\nN:Lovelace;Ada;;;\r\n" +
+		"FN:Ada\ufeff\r\n  Lovelace\r\nitem1.TEL;TYPE=CELL:+1 555 0100\r\nEMAIL:ada@example.com\r\n" +
+		"NOTE;ENCODING=QUOTED-PRINTABLE:Log: BEGIN:VCARD END:VCARDTEL:+15550102=0A=\r\n" +
+		"BEGIN:VCARD\r\nEND:VCARD\r\n"
+	if got := vCardCaption([]byte(card)); got != "Contact: Ada\ufeff Lovelace\nPhone: +1 555 0100\nEmail: ada@example.com" {
 		t.Fatalf("caption = %q", got)
 	}
 	if !isMatrixVCard(&event.MessageEventContent{MsgType: event.MsgFile, Body: "ada.vcf"}) {
 		t.Fatal(".vcf file not recognized")
+	}
+}
+
+func TestVCardCaptionDoesNotMixContacts(t *testing.T) {
+	cards := "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada Example\r\nEMAIL:ada@example.org\r\nEND:VCARD\r\n" +
+		"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Zoe Example\r\nTEL:+15550102\r\nEMAIL:zoe@example.org\r\nEND:VCARD\r\n"
+	for _, tc := range []struct {
+		name string
+		file string
+	}{
+		{"missing VERSION", strings.Replace(cards, "VERSION:3.0\r\nFN:Zoe", "FN:Zoe", 1)},
+		{"byte order mark", "\ufeff" + cards},
+		{"cut-off Zoe", strings.TrimSuffix(cards, "END:VCARD\r\n")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := vCardCaption([]byte(tc.file)); got != "2 contacts" {
+				t.Fatalf("caption = %q", got)
+			}
+		})
 	}
 }
 

@@ -58,14 +58,16 @@ func isMatrixVCard(content *event.MessageEventContent) bool {
 
 // vCardCaption summarizes a contact card as a few readable lines: the name,
 // phone numbers and email addresses. Other fields stay in the attached file.
+// A file with several contacts gets only their count.
 func vCardCaption(data []byte) string {
 	text := strings.ReplaceAll(string(data), "\r\n", "\n")
 	// Folded lines continue with a leading space or tab.
-	text = strings.NewReplacer("\n ", "", "\n\t", "").Replace(text)
+	text = strings.NewReplacer("\n ", "", "\n\t", "", "=\nBEGIN:", "=BEGIN:").Replace(text)
 	var name string
+	var cards int
 	var phones, emails []string
 	for _, line := range strings.Split(text, "\n") {
-		key, value, ok := strings.Cut(line, ":")
+		key, value, ok := strings.Cut(strings.TrimPrefix(line, "\ufeff"), ":")
 		if !ok {
 			continue
 		}
@@ -74,10 +76,12 @@ func vCardCaption(data []byte) string {
 			key = key[dot+1:] // grouped property, e.g. item1.TEL
 		}
 		value = strings.TrimSpace(strings.NewReplacer(`\n`, " ", `\N`, " ", `\,`, ",", `\;`, ";", `\\`, `\`).Replace(value))
-		if value == "" {
+		if value == "" || key == "BEGIN" && !strings.EqualFold(value, "VCARD") {
 			continue
 		}
 		switch key {
+		case "BEGIN": // each contact starts with BEGIN:VCARD
+			cards++
 		case "FN":
 			if name == "" {
 				name = value
@@ -91,6 +95,9 @@ func vCardCaption(data []byte) string {
 				emails = append(emails, value)
 			}
 		}
+	}
+	if cards > 1 {
+		return fmt.Sprintf("%d contacts", cards)
 	}
 	lines := []string{"Contact: " + name}
 	if name == "" {
