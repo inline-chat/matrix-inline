@@ -211,8 +211,7 @@ cannot clear its parent room.
 
 ## Rich messages, edits and media
 
-Inline shows Matrix `/me` messages and edits in italics and preserves other
-supported formatting.
+Matrix `/me` messages and edits arrive in Inline as normal text.
 
 Supported formatting includes bold, italic, underline, strikethrough, code,
 preformatted text and safe links. Supported user mentions retain verified

@@ -418,59 +418,20 @@ func TestMatrixTableAndEmojiSentToInline(t *testing.T) {
 }
 
 func TestMatrixEmotesSentToInline(t *testing.T) {
-	italic := sidecar.MessageEntityRecord{Kind: "TYPE_ITALIC", Length: 8}
-	bold := sidecar.MessageEntityRecord{Kind: "TYPE_BOLD", Offset: 3, Length: 5}
-	for _, tt := range []struct {
-		name    string
-		msgType event.MessageType
-		html    string
-		want    []sidecar.MessageEntityRecord
-	}{
-		{"text", event.MsgText, "", nil},
-		{"emote", event.MsgEmote, "", []sidecar.MessageEntityRecord{italic}},
-		{"formatted emote", event.MsgEmote, "👋 <b>waves</b>", []sidecar.MessageEntityRecord{italic, bold}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			b := newThreadBridge(t)
-			msg := b.matrixReply("$wave", nil)
-			msg.ThreadRoot, msg.Content.RelatesTo = nil, nil
-			msg.Content.MsgType, msg.Content.Body = tt.msgType, "👋 waves"
-			if tt.html != "" {
-				msg.Content.Format, msg.Content.FormattedBody = event.FormatHTML, tt.html
-			}
-			resp, err := b.HandleMatrixMessage(t.Context(), msg)
-			mustNoError(t)(err)
-			if len(b.inline.sends) != 1 || b.inline.sends[0].Text != "👋 waves" || !slices.Equal(b.inline.sends[0].Entities, tt.want) {
-				t.Fatalf("sent %+v, want 👋 waves with %+v", b.inline.sends, tt.want)
-			}
-			if resp.DB.Metadata.(*MessageMetadata).MediaHandled {
-				t.Fatal("text marked as media")
-			}
-		})
+	b := newThreadBridge(t)
+	msg := b.matrixReply("$wave", nil)
+	msg.ThreadRoot, msg.Content.RelatesTo = nil, nil
+	msg.Content.MsgType, msg.Content.Body = event.MsgEmote, "👋 waves @alice"
+	msg.Content.Format, msg.Content.FormattedBody = event.FormatHTML, "👋 <b>waves</b> @alice"
+	resp, err := b.HandleMatrixMessage(t.Context(), msg)
+	mustNoError(t)(err)
+	want := []sidecar.MessageEntityRecord{{Kind: "TYPE_BOLD", Offset: 3, Length: 5}}
+	if len(b.inline.sends) != 1 || b.inline.sends[0].Text != "👋 waves @alice" || !slices.Equal(b.inline.sends[0].Entities, want) {
+		t.Fatalf("sent %+v", b.inline.sends)
 	}
-	t.Run("entity limit", func(t *testing.T) {
-		b := newThreadBridge(t)
-		msg := b.matrixReply("$wave", nil)
-		msg.ThreadRoot, msg.Content.RelatesTo = nil, nil
-		body := strings.Repeat("x", 1024)
-		msg.Content.MsgType, msg.Content.Body = event.MsgEmote, body
-		msg.Content.Format, msg.Content.FormattedBody = event.FormatHTML, strings.Repeat("<b>x</b>", 1024)
-		_, err := b.HandleMatrixMessage(t.Context(), msg)
-		mustNoError(t)(err)
-		if len(b.inline.sends) != 1 || b.inline.sends[0].Text != body {
-			t.Fatal("expected one send with the full emote text")
-		}
-		entities := b.inline.sends[0].Entities
-		if len(entities) != 1024 {
-			t.Fatalf("got %d entities, want 1024", len(entities))
-		}
-		for i, entity := range entities {
-			want := sidecar.MessageEntityRecord{Kind: "TYPE_BOLD", Offset: int64(i), Length: 1}
-			if entity != want {
-				t.Fatalf("entity %d = %+v, want %+v", i, entity, want)
-			}
-		}
-	})
+	if resp.DB.Metadata.(*MessageMetadata).MediaHandled {
+		t.Fatal("text marked as media")
+	}
 }
 
 func TestMatrixEmoteEditSentToInline(t *testing.T) {
@@ -479,8 +440,7 @@ func TestMatrixEmoteEditSentToInline(t *testing.T) {
 	edit.Content = &event.MessageEventContent{MsgType: event.MsgEmote, Body: "smiles"}
 	edit.ThreadRoot.Metadata = &MessageMetadata{MatrixContent: &event.MessageEventContent{MsgType: event.MsgEmote, Body: "waves"}}
 	mustNoError(t)(b.HandleMatrixEdit(t.Context(), &bridgev2.MatrixEdit{MatrixEventBase: edit.MatrixEventBase, EditTarget: edit.ThreadRoot}))
-	want := []sidecar.MessageEntityRecord{{Kind: "TYPE_ITALIC", Length: 6}}
-	if len(b.inline.edits) != 1 || b.inline.edits[0].Text != "smiles" || !slices.Equal(b.inline.edits[0].Entities, want) {
+	if len(b.inline.edits) != 1 || b.inline.edits[0].Text != "smiles" || len(b.inline.edits[0].Entities) != 0 {
 		t.Fatalf("edits = %+v", b.inline.edits)
 	}
 }
