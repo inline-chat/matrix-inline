@@ -566,3 +566,39 @@ func TestOpenRepliesWithholdsLinkWhenAudienceChanges(t *testing.T) {
 	}
 	b.wantNotice(sent[1:], managementRoom, "I couldn't verify that this room is still private, so I withheld the result.")
 }
+
+// Inline has no chat list entry for a thread this account never opened, so the
+// saved room is all there is to go by.
+func TestUnlistedReplyRoomFollowsLeavingAndDMOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		left, dmOnly bool
+		want         int
+	}{
+		{"joined", false, false, 1},
+		{"left", true, false, 0},
+		{"dm_only", false, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := nestedReplies(t)
+			delete(b.inline.dialogs, 80)
+			opened := b.openReplies(managementRoom, "$sent1")
+			if len(opened) != 2 {
+				t.Fatalf("open: %+v", opened)
+			}
+			if tc.left {
+				b.matrix.leftRoom = opened[0].room
+			}
+			b.dmOnly = tc.dmOnly
+			b.matrix.out.invitedRoom = ""
+			b.stored(textMessage(80, 2, 2200))
+			if sent := b.matrix.out.take(); len(sent) != tc.want || (tc.want == 0 && b.matrix.out.invitedRoom != "") {
+				t.Fatalf("sent %d messages, want %d; invited to %q", len(sent), tc.want, b.matrix.out.invitedRoom)
+			}
+			// What is already in Matrix still follows Inline's deletions.
+			if skip, err := b.skipHiddenChatRemoval(t.Context(), 80, "MessagesDeleted"); err != nil || skip {
+				t.Fatalf("deletion skipped=%t, %v", skip, err)
+			}
+		})
+	}
+}

@@ -367,6 +367,7 @@ type refusalBridge struct {
 	attempts atomic.Int32
 	canRetry atomic.Bool
 	status   atomic.Int32
+	whoami   atomic.Int32
 	sent     chan string
 }
 
@@ -386,6 +387,14 @@ func newRefusalBridge(t *testing.T, cached event.Membership) *refusalBridge {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rest, isRoom := strings.CutPrefix(r.URL.Path, "/_matrix/client/v3/rooms/")
 		if !isRoom {
+			if status := int(b.whoami.Load()); status != 0 && r.URL.Path == "/_matrix/client/v3/account/whoami" {
+				if r.URL.Query().Get("user_id") != string(ghostID) {
+					t.Errorf("asked about %q, want the sender", r.URL.Query().Get("user_id"))
+				}
+				w.WriteHeader(status)
+				fmt.Fprint(w, `{"errcode":"M_FORBIDDEN","error":"Application service cannot masquerade as this user"}`)
+				return
+			}
 			fmt.Fprint(w, "{}")
 			return
 		}
@@ -561,5 +570,32 @@ func TestIgnoredWithoutRefusal(t *testing.T) {
 	result, _ := b.deliverInlineMessage(t.Context(), place, b.remoteMessageEvent(reply))
 	if result.Error == nil || !strings.Contains(result.Error.Error(), "no durable Matrix mapping") || len(b.matrix.out.take()) != 0 {
 		t.Fatalf("missing parent room should require replay without a refusal notice: %+v", result)
+	}
+}
+
+// A ban is about one room. A registration that doesn't cover Inline's people is
+// about all of them, and gets the same error code.
+func TestRefusalInEveryRoomWaits(t *testing.T) {
+	original := textMessage(7, 11, 100)
+	edit := original
+	edit.Content.Text = "edited"
+	for name, message := range map[string]sidecar.MessageRecord{"message": textMessage(7, 12, 2000), "edit": edit} {
+		t.Run(name, func(t *testing.T) {
+			b := newRefusalBridge(t, event.MembershipJoin)
+			b.whoami.Store(http.StatusForbidden)
+			if err := b.receive(1, message); err == nil {
+				t.Fatal("message was given up on")
+			}
+			if sent := b.matrix.out.take(); len(sent) != 0 {
+				t.Fatalf("unexpected notice: %+v", sent)
+			}
+			b.whoami.Store(0)
+			b.status.Store(0)
+			mustNoError(t)(b.receive(1, message))
+			if len(b.sent) != 1 || <-b.sent != message.Content.Text {
+				t.Fatal("message is missing after the registration was corrected")
+			}
+			b.checkCursor(1)
+		})
 	}
 }

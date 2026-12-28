@@ -109,6 +109,19 @@ func (login *InlineCodeLogin) submitCode(ctx context.Context, input map[string]s
 		BridgeStateVersion: currentBridgeStateVersion,
 	}
 
+	// Logging in again replaces the metadata. The choice of hidden chats belongs
+	// to the account, not the session. RemovedChats doesn't carry over: only a
+	// live event clears it, and a new session never gets the ones it missed.
+	existing, err := login.User.Bridge.GetExistingUserLoginByID(ctx, networkid.UserLoginID(accountID))
+	if err != nil {
+		return nil, fmt.Errorf("failed to load the previous Inline login: %w", err)
+	}
+	if existing != nil && existing.UserMXID == login.User.MXID {
+		if previous, ok := existing.Metadata.(*UserLoginMetadata); ok && previous != nil {
+			meta.HiddenDialogs = previous.HiddenDialogs
+		}
+	}
+
 	ul, err := login.User.NewLogin(ctx, &database.UserLogin{
 		ID:            networkid.UserLoginID(accountID),
 		RemoteName:    inlineRemoteDisplayName,

@@ -213,3 +213,46 @@ func mustLoginJSON(t *testing.T, value any) json.RawMessage {
 	}
 	return data
 }
+
+// loginServer is an adapter that accepts any code for account 42.
+func loginServer(t *testing.T) *httptest.Server {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rpc/auth/verify" {
+			http.NotFound(w, r)
+			return
+		}
+		writeLoginRPCResult(t, w, "auth_verify", sidecar.AuthVerifyResult{UserID: 42, AccountNamespace: r.Header.Get("X-Inline-Session-Namespace")})
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestLoginAgainKeepsHiddenChatChoice(t *testing.T) {
+	for _, choice := range []hiddenDialogsPolicy{hiddenDialogsExclude, hiddenDialogsInclude, ""} {
+		t.Run("choice "+string(choice), func(t *testing.T) {
+			b := newThreadBridge(t)
+			must := mustNoError(t)
+			must(b.persistHiddenDialogsOverride(t.Context(), choice))
+			b.UserLogin.Metadata.(*UserLoginMetadata).RemovedChats = map[int64]bool{7: true}
+			login := &InlineCodeLogin{User: b.UserLogin.User, SidecarURL: loginServer(t).URL, StoreNamespace: "login-new", Kind: sidecar.AuthContactEmail, contact: "mo@example.com", challengeToken: "challenge"}
+			step, err := login.SubmitUserInput(t.Context(), map[string]string{"verification_code": "123456"})
+			must(err)
+			if step.Type != bridgev2.LoginStepTypeComplete {
+				t.Fatalf("login did not finish: %+v", step)
+			}
+			client := step.CompleteParams.UserLogin.Client.(*InlineClient)
+			client.Disconnect()
+			saved, err := b.UserLogin.Bridge.DB.UserLogin.GetByID(t.Context(), "42")
+			must(err)
+			meta := saved.Metadata.(*UserLoginMetadata)
+			_, override, _ := client.hiddenDialogsSettings()
+			if meta.HiddenDialogs != string(choice) || override != choice {
+				t.Errorf("saved %q, in use %q, want %q", meta.HiddenDialogs, override, choice)
+			}
+			// Nothing tells a new login that someone was added back meanwhile.
+			if meta.StoreNamespace != "login-new" || len(meta.RemovedChats) != 0 {
+				t.Errorf("new login kept old session state: %+v", meta)
+			}
+		})
+	}
+}

@@ -383,7 +383,20 @@ down:
 
 - Run `inline-status`.
 - Use `login` again from the bridge bot.
+- Logging in to the same account again keeps your `inline-hidden-chats` choice.
 - If the old login should be removed, run `logout <login ID>`.
+
+### Logout While The Adapter Is Down
+
+`logout` always removes the login from the bridge. If the adapter doesn't
+answer, the bridge can't end the Inline session. It then sends a notice to your
+management room, saves the logout and tries again every minute, also after a
+restart. To end the session yourself, open **Active Sessions** in Inline's
+settings and remove `matrix-inline bridge`.
+
+If the adapter answers but can't reach Inline, it deletes its copy of the
+session without ending it. Check **Active Sessions** if you logged out during an
+Inline outage.
 
 ### Messages Do Not Send
 
