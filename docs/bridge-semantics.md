@@ -176,9 +176,9 @@ email directory searches are not supported.
 
 Creation types are `thread` (ordinary private chat), `private_channel`, and
 `public_channel`. Workspace channel types require this login's Inline workspace
-as the parent. For a chat at Home or a private channel, add at least one other
-person. For a public channel, leave the list empty because everyone in the
-workspace can join. Source permissions decide creation and participant access.
+as the parent. For `thread` or `private_channel`, add at least one other person.
+For `public_channel`, leave the list empty because everyone in the workspace
+can join. Source permissions decide creation and participant access.
 Native child creation and true group-DM creation are not advertised.
 
 Deleting a thread or channel room from Matrix deletes it in Inline for every

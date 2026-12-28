@@ -570,6 +570,7 @@ func TestCreateGroupParticipants(t *testing.T) {
 	}{
 		{"thread", []networkid.UserID{"7"}, ""},
 		{"thread", nil, "at least 1 member"},
+		{"thread", []networkid.UserID{"042"}, "at least 1 member"},
 		{"private_channel", []networkid.UserID{"7"}, ""},
 		{"private_channel", nil, "at least 1 member"},
 		{"public_channel", []networkid.UserID{"7"}, "people"},
@@ -577,7 +578,7 @@ func TestCreateGroupParticipants(t *testing.T) {
 	} {
 		t.Run(test.kind, func(t *testing.T) {
 			b := newThreadBridge(t)
-			b.loggedIn = true
+			b.setLoggedIn(true)
 			b.UserLogin.Bridge.Network = &InlineConnector{}
 			people := b.UserLogin.Bridge.Network.GetCapabilities().Provisioning.GroupCreation[test.kind].Participants
 			wantPeople := test.kind != "public_channel"
@@ -592,11 +593,21 @@ func TestCreateGroupParticipants(t *testing.T) {
 			if test.kind != "thread" {
 				params.Parent = &networkid.PortalKey{ID: b.workspacePortalID(3), Receiver: b.UserLogin.ID}
 			}
-			_, err := provisionutil.CreateGroup(t.Context(), b.UserLogin, params)
+			response, err := provisionutil.CreateGroup(t.Context(), b.UserLogin, params)
 			calls := b.inline.takeCalls()
 			if test.wantError == "" {
-				if err != nil || len(calls) != 1 || calls[0] != "/rpc/chat/create-thread" {
+				if err != nil || len(b.inline.createChats) != 1 {
 					t.Fatalf("create group: %v, calls: %v", err, calls)
+				}
+				if response.MXID == "" || response.MXID == b.room.MXID || response.Portal.RoomType != database.RoomTypeDefault {
+					t.Fatalf("expected a new group room, got %s (%v)", response.MXID, response.Portal.RoomType)
+				}
+				request := b.inline.createChats[0]
+				if request.IsPublic != (test.kind == "public_channel") {
+					t.Fatalf("wrong visibility: %+v", request)
+				}
+				if params.Parent != nil && (request.SpaceID == nil || *request.SpaceID != 3) {
+					t.Fatalf("wrong workspace: %+v", request)
 				}
 				return
 			}
@@ -608,49 +619,16 @@ func TestCreateGroupParticipants(t *testing.T) {
 	}
 }
 
-func TestCreateChannelPreservesWorkspaceVisibilityAndValidatesBeforeMutation(t *testing.T) {
-	var requests []sidecar.CreateThreadRequest
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/rpc/chat/create-thread" {
-			t.Fatalf("unexpected %s", r.URL.Path)
-		}
-		var request sidecar.CreateThreadRequest
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-			t.Fatal(err)
-		}
-		requests = append(requests, request)
-		writeConnectorSidecarResult(t, w, "created_chat", sidecar.CreatedChat{ChatID: 7, Title: request.Title})
-	}))
-	defer server.Close()
-	client := &InlineClient{AccountID: "1", UserLogin: &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: "1"}}, Sidecar: sidecar.NewClient(server.URL)}
-	for _, kind := range []string{"public_channel", "private_channel"} {
-		params := &bridgev2.GroupCreateParams{
-			Type:   kind,
-			Name:   &event.RoomNameEventContent{Name: "Project"},
-			Parent: &networkid.PortalKey{ID: client.workspacePortalID(3), Receiver: "1"},
-		}
-		if kind == "private_channel" {
-			params.Participants = []networkid.UserID{"2"}
-		}
-		response, err := client.CreateGroup(t.Context(), params)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if response.PortalInfo.Type == nil || *response.PortalInfo.Type != database.RoomTypeDefault || response.PortalInfo.Members.OtherUserID != "" {
-			t.Fatal("created workspace channel looks like DM")
-		}
-	}
-	if len(requests) != 2 || !requests[0].IsPublic || requests[1].IsPublic || requests[0].SpaceID == nil || *requests[0].SpaceID != 3 || requests[1].SpaceID == nil || *requests[1].SpaceID != 3 {
-		t.Fatalf("wrong creation payload: %+v", requests)
-	}
+func TestCreateGroupValidatesParentBeforeMutation(t *testing.T) {
+	client := newThreadBridge(t)
 	if _, err := client.CreateGroup(t.Context(), &bridgev2.GroupCreateParams{Type: "thread", Name: &event.RoomNameEventContent{Name: "Child"}, Parent: &networkid.PortalKey{ID: "7"}}); err == nil {
 		t.Fatal("native child creation flattened into ordinary chat")
 	}
 	if _, err := client.CreateGroup(t.Context(), &bridgev2.GroupCreateParams{Type: "public_channel", Name: &event.RoomNameEventContent{Name: "No workspace"}}); err == nil {
 		t.Fatal("public workspace channel accepted without workspace")
 	}
-	if len(requests) != 2 {
-		t.Fatal("invalid shape reached source mutation")
+	if calls := client.inline.takeCalls(); len(calls) != 0 {
+		t.Fatalf("invalid shape reached Inline: %v", calls)
 	}
 }
 

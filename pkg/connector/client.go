@@ -331,6 +331,9 @@ func (ic *InlineClient) LogoutRemote(ctx context.Context) {
 }
 
 func (ic *InlineClient) IsThisUser(ctx context.Context, userID networkid.UserID) bool {
+	if parsed, err := parseInlineUserID(string(userID)); err == nil {
+		userID = makeUserID(strconv.FormatInt(parsed, 10))
+	}
 	return string(userID) == ic.AccountID || string(userID) == string(ic.UserLogin.ID)
 }
 
