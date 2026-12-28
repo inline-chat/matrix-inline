@@ -605,8 +605,11 @@ func (ic *InlineClient) handleMatrixMediaMessage(ctx context.Context, msg *bridg
 		var ok bool
 		if photo, ok = preparePhoto(data, fileName); ok {
 			data, fileName, mimeType = photo.Data, photo.FileName, photo.MimeType
+			long, short := max(photo.Width, photo.Height), min(photo.Width, photo.Height)
+			if long+short > maxPhotoDimensionSum || long > maxPhotoAspectRatio*short {
+				kind = "document"
+			}
 		} else {
-			// Inline only takes JPEG and PNG photos; the original still arrives as a file.
 			kind = "document"
 		}
 	}

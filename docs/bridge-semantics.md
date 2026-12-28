@@ -286,10 +286,10 @@ transparent), upright and with the source's colour profile, by decoders built
 into the bridge (WebAssembly; no system libraries needed). Matrix images and
 files with an image type go as photos unless their width and height add up to
 more than 15,000 pixels or one side is more than 20 times the other. In either
-case the bridge sends the original file unchanged. GIFs, SVGs, images that
-need conversion and exceed 50 megapixels, and anything that fails to decode
-also go as files. Videos other than MP4 and QuickTime go as files because
-Inline's apps can't play them.
+case the bridge sends the stripped or converted image as a file. GIFs, SVGs,
+images that need conversion and exceed 50 megapixels, and anything that fails
+to decode go as files unchanged. Videos other than MP4 and QuickTime go as
+files because Inline's apps can't play them.
 
 A workspace Space shows the workspace photo, which is uploaded once per photo
 and removed when the photo is cleared. The connected account shows the user's

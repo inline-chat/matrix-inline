@@ -38,7 +38,7 @@ type preparedPhoto struct {
 	Data          []byte
 	MimeType      string
 	FileName      string
-	Width, Height int // set when the image was re-encoded
+	Width, Height int
 }
 
 const (
@@ -58,23 +58,19 @@ func preparePhoto(data []byte, fileName string) (preparedPhoto, bool) {
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
 		return preparedPhoto{}, false
 	}
-	long, short := max(cfg.Width, cfg.Height), min(cfg.Width, cfg.Height)
-	if long+short > maxPhotoDimensionSum || long > maxPhotoAspectRatio*short {
-		return preparedPhoto{}, false
-	}
 	switch format {
 	case "jpeg":
 		out, err := stripJPEG(data)
 		if err != nil {
 			return preparedPhoto{}, false
 		}
-		return preparedPhoto{Data: out, MimeType: "image/jpeg", FileName: photoFileName(fileName, ".jpg")}, true
+		return preparedPhoto{Data: out, MimeType: "image/jpeg", FileName: photoFileName(fileName, ".jpg"), Width: cfg.Width, Height: cfg.Height}, true
 	case "png":
 		out, err := stripPNG(data)
 		if err != nil {
 			return preparedPhoto{}, false
 		}
-		return preparedPhoto{Data: out, MimeType: "image/png", FileName: photoFileName(fileName, ".png")}, true
+		return preparedPhoto{Data: out, MimeType: "image/png", FileName: photoFileName(fileName, ".png"), Width: cfg.Width, Height: cfg.Height}, true
 	case "heic", "avif", "webp", "bmp", "tiff":
 		if cfg.Width*cfg.Height > maxConvertPixels {
 			return preparedPhoto{}, false
