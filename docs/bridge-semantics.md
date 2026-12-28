@@ -216,11 +216,14 @@ preformatted text and safe links. Supported user mentions retain verified
 identity; unknown identities remain readable text. When Inline says a message
 mentions the logged-in user (a group mention, for one), the Matrix event
 mentions them too, never `@room`. A link to another Inline chat links to its
-room when that chat is bridged for the login. A link to an already bridged
-message in the same room opens it on the other side, keeping its label. Other
-Matrix message links are sent unchanged. Other `inline://` message links show as
-text, including those to the same batch of imported history and those the sending
-app didn't mark as links. Unicode ranges use checked UTF-16 coordinates.
+room when that chat is bridged for the login. In new messages and edits from
+Matrix, formatted links to those rooms open their Inline chats only when the
+URL has no query string. A link to an already bridged message in the same room
+opens it on the other side, keeping its label. Other Matrix room and message
+links are sent unchanged.
+Other `inline://` message links show as text, including those to the same
+batch of imported history and those the sending app didn't mark as links.
+Unicode ranges use checked UTF-16 coordinates.
 
 Text and captions from Matrix are accepted up to Inline's 100,000 UTF-16 unit
 limit. Inline text that would not fit in a Matrix event first loses its

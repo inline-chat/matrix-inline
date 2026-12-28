@@ -1386,7 +1386,31 @@ func TestThreadMessageLinks(t *testing.T) {
 	if text != prefix+"$a" || len(entities) != 1 || entities[0].Kind != "TYPE_CODE" {
 		t.Fatalf("code = %q with %+v", text, entities)
 	}
-	for _, link := range []string{prefix + "$missing", prefix + "$other", "https://matrix.to/#/!other:example.org/$a"} {
+	const roomLink = "https://matrix.to/#/!room:example.org"
+	if got := resolve(roomLink); got != "inline://chat/7" {
+		t.Errorf("%s resolved to %q, want inline://chat/7", roomLink, got)
+	}
+	msg := textMessage(7, 11, 100)
+	msg.Content.Text = "See Design by Friday"
+	msg.Metadata.Entities = []sidecar.MessageEntityRecord{{Kind: "TYPE_THREAD", Offset: 4, Length: 6, ChatID: fidelityInt(9)}}
+	converted, err := convertInlineMessage(ctx, b.room, nil, msg)
+	must(err)
+	text, entities, err = matrixTextToInline(converted.Parts[0].Content, false, nil, resolve)
+	must(err)
+	if text != msg.Content.Text || len(entities) != 1 || entities[0].Kind != "TYPE_TEXT_URL" {
+		t.Fatalf("chat link = %q with %+v", text, entities)
+	}
+	if got := optionalStringValue(entities[0].Value); got != "inline://chat/9" {
+		t.Errorf("Design links to %q, want inline://chat/9", got)
+	}
+
+	space := networkid.PortalKey{ID: b.workspacePortalID(3), Receiver: b.UserLogin.ID}
+	must(db.Portal.Insert(ctx, &database.Portal{PortalKey: space, MXID: "!space:example.org", Metadata: &PortalMetadata{}}))
+	for _, link := range []string{
+		prefix + "$missing", prefix + "$other", "https://matrix.to/#/!other:example.org/$a",
+		roomLink + "?via=example.org", "https://matrix.to/#/!space:example.org",
+		"https://examplematrix.to/#/!other:example.org",
+	} {
 		if got := resolve(link); got != "" {
 			t.Errorf("%s resolved to %s", link, got)
 		}
@@ -1401,6 +1425,9 @@ func TestThreadMessageLinks(t *testing.T) {
 	edit.ThreadRoot.Metadata = &MessageMetadata{MatrixContent: &event.MessageEventContent{MsgType: event.MsgText, Body: "old"}}
 	must(b.HandleMatrixEdit(ctx, &bridgev2.MatrixEdit{MatrixEventBase: edit.MatrixEventBase, EditTarget: edit.ThreadRoot}))
 	if len(b.inline.edits) != 1 || b.inline.edits[0].Text != second {
+		t.Fatalf("edits = %+v", b.inline.edits)
+	}
+	if links := b.inline.edits[0].Entities; len(links) != 1 || optionalStringValue(links[0].Value) != second {
 		t.Fatalf("edits = %+v", b.inline.edits)
 	}
 
@@ -1454,6 +1481,9 @@ func TestThreadMessageLinks(t *testing.T) {
 	must(db.Portal.Insert(ctx, &database.Portal{PortalKey: key, MXID: "!second:example.org", Metadata: &PortalMetadata{}}))
 	room, err := b.room.Bridge.GetExistingPortalByKey(ctx, key)
 	must(err)
+	if got := resolve("https://matrix.to/#/!second:example.org"); got != "" {
+		t.Errorf("resolved another login's room to %s", got)
+	}
 	const link = "https://matrix.to/#/!second:example.org/$a"
 	if got := client.matrixMessageLinkResolver(ctx, room)(link); got != "" {
 		t.Errorf("second login resolved %s to %s", link, got)
