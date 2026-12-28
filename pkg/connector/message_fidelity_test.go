@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -108,54 +109,60 @@ func TestInlineMentionsDoNotEscalateBroadcastOrUnknownIdentities(t *testing.T) {
 }
 
 func TestInlineEditOnlyNotifiesNewMentions(t *testing.T) {
-	br, login, _ := testBridgeLogin(t)
-	login.Client = &InlineClient{UserLogin: login, AccountID: "42"}
-	portal, err := br.GetPortalByKey(t.Context(), networkid.PortalKey{ID: "7", Receiver: login.ID})
-	mustNoError(t)(err)
-	target := &database.Message{
-		ID: makeMessageID(7, 10), Room: portal.PortalKey, MXID: "$target",
-		SenderID: "42", SenderMXID: login.UserMXID, Metadata: &MessageMetadata{},
-	}
-	mustNoError(t)(br.DB.Ghost.Insert(t.Context(), &database.Ghost{ID: target.SenderID}))
-	mustNoError(t)(br.DB.Message.Insert(t.Context(), target))
-	other := &database.Message{
-		ID: makeMessageID(7, 9), Room: portal.PortalKey, MXID: "$other",
-		SenderID: "44", SenderMXID: "@other:example.org", Metadata: &MessageMetadata{},
-	}
-	mustNoError(t)(br.DB.Ghost.Insert(t.Context(), &database.Ghost{ID: other.SenderID}))
-	mustNoError(t)(br.DB.Message.Insert(t.Context(), other))
-	source := sidecar.MessageRecord{
-		ChatID: 7, MessageID: 11, SenderID: 43,
-		Content: sidecar.MessageContent{Type: "text", Text: "Please review Alice"},
-		Metadata: sidecar.MessageMetadata{Entities: []sidecar.MessageEntityRecord{
-			{Kind: "TYPE_MENTION", Offset: 14, Length: 5, UserID: fidelityInt(42)},
-		}},
-	}
+	target := textMessage(7, 12, 101)
+	target.SenderID = 8
+	plain := textMessage(7, 13, 102)
+	mentioned := plain
+	mentioned.Content.Text = "Alice"
+	mentioned.Metadata.Entities = []sidecar.MessageEntityRecord{{Kind: "TYPE_MENTION", Length: 5, UserID: fidelityInt(8)}}
+	reply := plain
+	reply.ReplyToMessageID = &target.MessageID
+	mentionedReply := mentioned
+	mentionedReply.ReplyToMessageID = &target.MessageID
+	retained := mentioned
+	retained.Content.Text = "Alice!"
+
 	for _, test := range []struct {
-		name     string
-		previous *event.MessageEventContent
-		replyTo  networkid.MessageID
-		notify   bool
+		name   string
+		before []sidecar.MessageRecord
+		edit   sidecar.MessageRecord
+		notify bool
 	}{
-		{"added", &event.MessageEventContent{Body: "Please review"}, "", true},
-		{"retained", &event.MessageEventContent{Body: "Alice", Mentions: &event.Mentions{UserIDs: []id.UserID{login.UserMXID}}}, "", false},
-		{"reply to someone else", &event.MessageEventContent{Body: "Please review"}, other.ID, true},
-		{"reply to mentioned user", &event.MessageEventContent{Body: "Please review"}, target.ID, false},
-		{"no saved content", nil, "", false},
+		{"added", []sidecar.MessageRecord{plain}, mentioned, true},
+		{"retained", []sidecar.MessageRecord{mentioned}, retained, false},
+		{"no saved content", nil, mentioned, false},
+		{"reply to mentioned person", []sidecar.MessageRecord{target, reply}, mentionedReply, false},
+		{"removed then re-added", []sidecar.MessageRecord{target, mentionedReply, reply}, mentionedReply, true},
+		{"reply bridged before its target", []sidecar.MessageRecord{reply, target}, mentionedReply, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			row := &database.Message{ID: makeMessageID(7, 11), Room: portal.PortalKey, Metadata: &MessageMetadata{MatrixContent: test.previous}}
-			row.ReplyTo.MessageID = test.replyTo
-			edit, err := convertInlineMessageEdit(t.Context(), portal, nil, []*database.Message{row}, source)
-			if err != nil || len(edit.ModifiedParts) != 1 {
-				t.Fatalf("converted edit = %+v, %v", edit, err)
+			b := newThreadBridge(t)
+			b.users = map[int64]sidecar.UserRecord{8: {UserID: 8}}
+			for _, msg := range test.before {
+				b.stored(msg)
 			}
-			part := edit.ModifiedParts[0]
-			if !part.Content.Mentions.Has(login.UserMXID) {
-				t.Fatalf("edited content mentions = %+v", part.Content.Mentions)
+			if test.before == nil {
+				b.stored(plain)
+				messages := b.UserLogin.Bridge.DB.Message
+				row, err := messages.GetFirstPartByID(t.Context(), b.UserLogin.ID, makeMessageID(7, 13))
+				mustNoError(t)(err)
+				row.Metadata.(*MessageMetadata).MatrixContent = nil
+				mustNoError(t)(messages.Update(t.Context(), row))
 			}
-			if part.NewMentions.Has(login.UserMXID) != test.notify {
-				t.Fatalf("new mentions = %+v, want notify %v", part.NewMentions, test.notify)
+			b.matrix.out.take()
+			b.stored(test.edit)
+			sent := b.matrix.out.take()
+			if len(sent) != 1 || sent[0].message == nil || sent[0].message.NewContent == nil {
+				t.Fatalf("want one edit, got %+v", sent)
+			}
+			edit := sent[0].message
+			alice := []id.UserID{b.matrix.GhostIntent("8").GetMXID()}
+			var wantTop []id.UserID
+			if test.notify {
+				wantTop = alice
+			}
+			if !slices.Equal(edit.Mentions.UserIDs, wantTop) || !slices.Equal(edit.NewContent.Mentions.UserIDs, alice) {
+				t.Fatalf("top %v, inner %v, want top %v, inner %v", edit.Mentions.UserIDs, edit.NewContent.Mentions.UserIDs, wantTop, alice)
 			}
 		})
 	}

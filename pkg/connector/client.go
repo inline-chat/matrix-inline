@@ -4039,25 +4039,8 @@ func convertInlineMessageEdit(ctx context.Context, portal *bridgev2.Portal, inte
 	// Compare mentions before ToEditPart overwrites the saved content.
 	var added *event.Mentions
 	if metadata != nil && metadata.MatrixContent != nil {
-		mentions := converted.Parts[0].Content.Mentions
-		added = &event.Mentions{}
-		for _, userID := range mentions.UserIDs {
-			if !metadata.MatrixContent.Mentions.Has(userID) {
-				added.Add(userID)
-			}
-		}
-		// bridgev2 mentions the reply target's sender after we save the content.
-		if len(added.UserIDs) > 0 && existing[0].ReplyTo.MessageID != "" {
-			target, err := portal.Bridge.DB.Message.GetFirstOrSpecificPartByID(ctx, portal.Receiver, existing[0].ReplyTo)
-			if err != nil {
-				return nil, fmt.Errorf("get reply target for Inline edit: %w", err)
-			}
-			if target != nil {
-				added.UserIDs = slices.DeleteFunc(added.UserIDs, func(userID id.UserID) bool {
-					return userID == target.SenderMXID
-				})
-			}
-		}
+		users := slices.Clone(converted.Parts[0].Content.Mentions.UserIDs)
+		added = &event.Mentions{UserIDs: slices.DeleteFunc(users, metadata.MatrixContent.Mentions.Has)}
 	}
 	part := converted.Parts[0].ToEditPart(existing[0])
 	part.NewMentions = added
@@ -4072,7 +4055,12 @@ func setInlineMessageFingerprint(converted *bridgev2.ConvertedMessage, data side
 		if part == nil {
 			continue
 		}
-		part.DBMetadata = &MessageMetadata{InlineFingerprint: inlineMessageFingerprint(data), MediaHandled: data.Content.Type == "media", SourceRevision: data.Metadata.Revision, SourceEditTimestamp: data.Metadata.EditTimestamp, MatrixContent: cloneMatrixContent(part.Content), MediaIdentity: inlineMediaIdentity(data.Content), PreviewDigest: inlinePreviewDigest(data)}
+		saved := cloneMatrixContent(part.Content)
+		if saved != nil {
+			// Share mentions so the saved content includes the reply author bridgev2 adds at send time.
+			saved.Mentions = part.Content.Mentions
+		}
+		part.DBMetadata = &MessageMetadata{InlineFingerprint: inlineMessageFingerprint(data), MediaHandled: data.Content.Type == "media", SourceRevision: data.Metadata.Revision, SourceEditTimestamp: data.Metadata.EditTimestamp, MatrixContent: saved, MediaIdentity: inlineMediaIdentity(data.Content), PreviewDigest: inlinePreviewDigest(data)}
 	}
 }
 
