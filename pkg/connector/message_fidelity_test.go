@@ -108,6 +108,80 @@ func TestInlineMentionsDoNotEscalateBroadcastOrUnknownIdentities(t *testing.T) {
 	}
 }
 
+func TestInlineEditOnlyNotifiesNewMentions(t *testing.T) {
+	target := textMessage(7, 12, 101)
+	target.SenderID = 8
+	plain := textMessage(7, 13, 102)
+	mentioned := plain
+	mentioned.Content.Text = "Alice"
+	mentioned.Metadata.Entities = []sidecar.MessageEntityRecord{{Kind: "TYPE_MENTION", Length: 5, UserID: fidelityInt(8)}}
+	reply := plain
+	reply.ReplyToMessageID = &target.MessageID
+	mentionedReply := mentioned
+	mentionedReply.ReplyToMessageID = &target.MessageID
+	retained := mentioned
+	retained.Content.Text = "Alice!"
+	self := plain
+	self.Content.Text = "Me"
+	self.Metadata.Entities = []sidecar.MessageEntityRecord{{Kind: "TYPE_MENTION", Length: 2, UserID: fidelityInt(42)}}
+	both := self
+	both.Content.Text = "Me Alice"
+	both.Metadata.Entities = []sidecar.MessageEntityRecord{
+		self.Metadata.Entities[0],
+		{Kind: "TYPE_MENTION", Offset: 3, Length: 5, UserID: fidelityInt(8)},
+	}
+
+	for _, test := range []struct {
+		name   string
+		before []sidecar.MessageRecord
+		edit   sidecar.MessageRecord
+		notify bool
+	}{
+		{"added", []sidecar.MessageRecord{plain}, mentioned, true},
+		{"retained", []sidecar.MessageRecord{mentioned}, retained, false},
+		{"retained and added", []sidecar.MessageRecord{self}, both, true},
+		{"no saved content", nil, mentioned, false},
+		{"reply to mentioned person", []sidecar.MessageRecord{target, reply}, mentionedReply, false},
+		{"removed then re-added", []sidecar.MessageRecord{target, mentionedReply, reply}, mentionedReply, true},
+		{"reply bridged before its target", []sidecar.MessageRecord{reply, target}, mentionedReply, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b := newThreadBridge(t)
+			b.users = map[int64]sidecar.UserRecord{8: {UserID: 8}}
+			for _, msg := range test.before {
+				b.stored(msg)
+			}
+			if test.before == nil {
+				b.stored(plain)
+				messages := b.UserLogin.Bridge.DB.Message
+				row, err := messages.GetFirstPartByID(t.Context(), b.UserLogin.ID, makeMessageID(7, 13))
+				mustNoError(t)(err)
+				row.Metadata.(*MessageMetadata).MatrixContent = nil
+				mustNoError(t)(messages.Update(t.Context(), row))
+			}
+			b.matrix.out.take()
+			b.stored(test.edit)
+			sent := b.matrix.out.take()
+			if len(sent) != 1 || sent[0].message == nil || sent[0].message.NewContent == nil {
+				t.Fatalf("want one edit, got %+v", sent)
+			}
+			edit := sent[0].message
+			alice := []id.UserID{b.matrix.GhostIntent("8").GetMXID()}
+			var wantTop []id.UserID
+			if test.notify {
+				wantTop = alice
+			}
+			wantInner := alice
+			if len(test.edit.Metadata.Entities) == 2 {
+				wantInner = []id.UserID{b.UserLogin.UserMXID, alice[0]}
+			}
+			if !slices.Equal(edit.Mentions.UserIDs, wantTop) || !slices.Equal(edit.NewContent.Mentions.UserIDs, wantInner) {
+				t.Fatalf("top %v, inner %v, want top %v, inner %v", edit.Mentions.UserIDs, edit.NewContent.Mentions.UserIDs, wantTop, wantInner)
+			}
+		})
+	}
+}
+
 func TestFormattingOnlyEditAndStaleSourceRevision(t *testing.T) {
 	portal := testPortal("7")
 	original := sidecar.MessageRecord{ChatID: 7, MessageID: 11, SenderID: 42, Content: sidecar.MessageContent{Type: "text", Text: "same"}, Metadata: sidecar.MessageMetadata{Revision: fidelityInt(3), EditTimestamp: fidelityInt(100)}}

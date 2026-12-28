@@ -4072,7 +4072,8 @@ func convertInlineMessageEdit(ctx context.Context, portal *bridgev2.Portal, inte
 	if portal == nil || existing[0].Room != portal.PortalKey || existing[0].ID != makeMessageID(data.ChatID, data.MessageID) || (existing[0].ThreadRoot == "" && portalChatID(portal.PortalKey) != data.ChatID) {
 		return nil, fmt.Errorf("Inline edit target belongs to another chat or login")
 	}
-	if metadata, ok := existing[0].Metadata.(*MessageMetadata); ok && inlineRevisionIsStale(metadata, data) {
+	metadata, _ := existing[0].Metadata.(*MessageMetadata)
+	if inlineRevisionIsStale(metadata, data) {
 		return &bridgev2.ConvertedEdit{}, nil
 	}
 	converted := reuseInlineMedia(existing[0], data)
@@ -4092,7 +4093,11 @@ func convertInlineMessageEdit(ctx context.Context, portal *bridgev2.Portal, inte
 	actions := appendInlineActionsNotice(converted, portal, data.ChatID, data.MessageID, data.Metadata.Revision, data.Metadata.Actions)
 	applyInlineLinkPreviews(ctx, portal, intent, converted, data.Metadata.Attachments)
 	finalizeInlineMessage(converted, data, actions)
-	return &bridgev2.ConvertedEdit{ModifiedParts: []*bridgev2.ConvertedEditPart{converted.Parts[0].ToEditPart(existing[0])}}, nil
+	// Compare mentions before ToEditPart overwrites the saved content.
+	added := addedMentions(metadata, converted.Parts[0].Content.Mentions)
+	part := converted.Parts[0].ToEditPart(existing[0])
+	part.NewMentions = added
+	return &bridgev2.ConvertedEdit{ModifiedParts: []*bridgev2.ConvertedEditPart{part}}, nil
 }
 
 func finalizeInlineMessage(converted *bridgev2.ConvertedMessage, data sidecar.MessageRecord, actions string) {
@@ -4102,7 +4107,12 @@ func finalizeInlineMessage(converted *bridgev2.ConvertedMessage, data sidecar.Me
 	for _, part := range converted.Parts {
 		if part != nil {
 			cut := fitInlineTextForMatrix(part.Content, actions)
-			part.DBMetadata = &MessageMetadata{InlineFingerprint: inlineMessageFingerprint(data), MediaHandled: data.Content.Type == "media", SourceRevision: data.Metadata.Revision, SourceEditTimestamp: data.Metadata.EditTimestamp, MatrixContent: cloneMatrixContent(part.Content), MatrixBodyCut: &cut, MediaIdentity: inlineMediaIdentity(data.Content), PreviewDigest: inlinePreviewDigest(data)}
+			saved := cloneMatrixContent(part.Content)
+			if saved != nil {
+				// Share mentions so the saved content includes the reply author bridgev2 adds at send time.
+				saved.Mentions = part.Content.Mentions
+			}
+			part.DBMetadata = &MessageMetadata{InlineFingerprint: inlineMessageFingerprint(data), MediaHandled: data.Content.Type == "media", SourceRevision: data.Metadata.Revision, SourceEditTimestamp: data.Metadata.EditTimestamp, MatrixContent: saved, MatrixBodyCut: &cut, MediaIdentity: inlineMediaIdentity(data.Content), PreviewDigest: inlinePreviewDigest(data)}
 		}
 	}
 }
