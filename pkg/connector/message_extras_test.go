@@ -11,6 +11,21 @@ import (
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
 )
 
+func TestMatrixListParagraphsStayWithMarkers(t *testing.T) {
+	for html, want := range map[string]string{
+		`<ol><li><p>Pack</p></li><li><p>Ship</p></li></ol>`:               "1. Pack\n2. Ship",
+		"<ul>\n<li>\n<p>Pack</p>\n</li>\n<li>\n<p>Ship</p>\n</li>\n</ul>": "\n• Pack\n\n\n• Ship\n\n\n",
+		`<ol><li></li><li><p>Pack</p><p>Use tape.</p></li></ol>`:          "1. \n2. Pack\nUse tape.",
+		`<ol><li><ul><li><p>deep</p></li></ul></li></ol>`:                 "1. \n  • deep",
+	} {
+		content := &event.MessageEventContent{MsgType: event.MsgText, Format: event.FormatHTML, FormattedBody: html}
+		text, _, err := matrixTextToInline(content, false, nil, nil)
+		if err != nil || text != want {
+			t.Errorf("%s => %q (want %q), err=%v", html, text, want, err)
+		}
+	}
+}
+
 func TestMatrixListsHeadingsAndQuotesReachInline(t *testing.T) {
 	content := &event.MessageEventContent{MsgType: event.MsgText, Format: event.FormatHTML,
 		Body:          "fallback",
