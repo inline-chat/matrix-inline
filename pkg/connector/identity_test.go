@@ -18,6 +18,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/bridgev2/provisionutil"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
@@ -561,6 +562,52 @@ func TestSourceDirectoryRejectsCachedUsersAndAmbiguousNames(t *testing.T) {
 	}
 }
 
+func TestCreateGroupParticipants(t *testing.T) {
+	for _, test := range []struct {
+		kind         string
+		participants []networkid.UserID
+		wantError    string
+	}{
+		{"thread", []networkid.UserID{"7"}, ""},
+		{"thread", nil, "at least 1 member"},
+		{"private_channel", []networkid.UserID{"7"}, ""},
+		{"private_channel", nil, "at least 1 member"},
+		{"public_channel", []networkid.UserID{"7"}, "people"},
+		{"public_channel", nil, ""},
+	} {
+		t.Run(test.kind, func(t *testing.T) {
+			b := newThreadBridge(t)
+			b.loggedIn = true
+			b.UserLogin.Bridge.Network = &InlineConnector{}
+			people := b.UserLogin.Bridge.Network.GetCapabilities().Provisioning.GroupCreation[test.kind].Participants
+			wantPeople := test.kind != "public_channel"
+			if people.Allowed != wantPeople || people.Required != wantPeople {
+				t.Fatalf("unexpected participant capabilities: %+v", people)
+			}
+			params := &bridgev2.GroupCreateParams{
+				Type:         test.kind,
+				Name:         &event.RoomNameEventContent{Name: "Project"},
+				Participants: test.participants,
+			}
+			if test.kind != "thread" {
+				params.Parent = &networkid.PortalKey{ID: b.workspacePortalID(3), Receiver: b.UserLogin.ID}
+			}
+			_, err := provisionutil.CreateGroup(t.Context(), b.UserLogin, params)
+			calls := b.inline.takeCalls()
+			if test.wantError == "" {
+				if err != nil || len(calls) != 1 || calls[0] != "/rpc/chat/create-thread" {
+					t.Fatalf("create group: %v, calls: %v", err, calls)
+				}
+				return
+			}
+			var resp bridgev2.RespError
+			if !errors.As(err, &resp) || !strings.Contains(resp.Err, test.wantError) || len(calls) != 0 {
+				t.Fatalf("want error mentioning %q before contacting Inline, got %v, calls: %v", test.wantError, err, calls)
+			}
+		})
+	}
+}
+
 func TestCreateChannelPreservesWorkspaceVisibilityAndValidatesBeforeMutation(t *testing.T) {
 	var requests []sidecar.CreateThreadRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -577,7 +624,15 @@ func TestCreateChannelPreservesWorkspaceVisibilityAndValidatesBeforeMutation(t *
 	defer server.Close()
 	client := &InlineClient{AccountID: "1", UserLogin: &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: "1"}}, Sidecar: sidecar.NewClient(server.URL)}
 	for _, kind := range []string{"public_channel", "private_channel"} {
-		response, err := client.CreateGroup(t.Context(), &bridgev2.GroupCreateParams{Type: kind, Name: &event.RoomNameEventContent{Name: "Project"}, Parent: &networkid.PortalKey{ID: client.workspacePortalID(3), Receiver: "1"}, Participants: []networkid.UserID{"2"}})
+		params := &bridgev2.GroupCreateParams{
+			Type:   kind,
+			Name:   &event.RoomNameEventContent{Name: "Project"},
+			Parent: &networkid.PortalKey{ID: client.workspacePortalID(3), Receiver: "1"},
+		}
+		if kind == "private_channel" {
+			params.Participants = []networkid.UserID{"2"}
+		}
+		response, err := client.CreateGroup(t.Context(), params)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -176,6 +176,8 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	switch r.URL.Path {
+	case "/rpc/chat/create-thread":
+		writeConnectorSidecarResult(f.t, w, "created_chat", sidecar.CreatedChat{ChatID: 7})
 	case "/rpc/chat/participants":
 		var request sidecar.ChatParticipantsRequest
 		decode(&request)
