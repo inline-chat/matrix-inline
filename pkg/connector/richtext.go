@@ -127,6 +127,16 @@ func rewriteLinkLabel(node *xhtml.Node, link string, messageLink func(string) st
 	}
 }
 
+func startsWithSummary(node *xhtml.Node) bool {
+	if node.DataAtom == atom.Details {
+		node = node.FirstChild
+		for node != nil && node.Type == xhtml.TextNode && strings.TrimSpace(node.Data) == "" {
+			node = node.NextSibling
+		}
+	}
+	return node != nil && node.DataAtom == atom.Summary && node.FirstChild != nil
+}
+
 // matrixTextToInline walks the Matrix HTML tree directly. Markdown is not an
 // intermediate representation, so literal punctuation and nested entities survive.
 func matrixTextToInline(content *event.MessageEventContent, caption bool, resolve func(id.UserID) *int64, messageLink func(string) string) (string, []sidecar.MessageEntityRecord, error) {
@@ -354,7 +364,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 				}
 				cells++
 				cellStart, pendingBreak = units, false
-			} else if tag == "li" && units == entity.Offset && (child.DataAtom == atom.Details || child.DataAtom == atom.Summary) {
+			} else if tag == "li" && startsWithSummary(child) && strings.TrimSpace(body.String()[startByte:]) == "" {
 				cellStart = units
 			}
 			if err := walk(child, depth+1, inPre || tag == "pre", skipLinks || tag == "pre" || tag == "code" || tag == "a"); err != nil {
