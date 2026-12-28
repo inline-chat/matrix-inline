@@ -1327,6 +1327,24 @@ async fn press_button(
     }
 }
 
+fn login_error(mut error: ClientRequestError) -> ClientRequestError {
+    // The REST backend exposes the API error name only in "api error: NAME: description".
+    if let ClientRequestError::Backend(err) = &mut error
+        && err.category == ClientErrorCategory::Internal
+        && let Some((name, _)) = err
+            .message
+            .strip_prefix("api error: ")
+            .and_then(|rest| rest.split_once(": "))
+        && matches!(
+            name,
+            "EMAIL_INVALID" | "PHONE_INVALID" | "EMAIL_CODE_INVALID" | "SMS_CODE_INVALID"
+        )
+    {
+        err.category = ClientErrorCategory::InvalidInput;
+    }
+    error
+}
+
 async fn handle_command(
     client: &InlineClient,
     command: SidecarCommand,
@@ -1335,12 +1353,15 @@ async fn handle_command(
         SidecarCommand::Status => Ok(SidecarResult::Status(SidecarStatus::from_client(
             client.status_snapshot(),
         ))),
-        SidecarCommand::AuthStart(auth) => {
-            client.auth_start(auth).await.map(SidecarResult::AuthStart)
-        }
+        SidecarCommand::AuthStart(auth) => client
+            .auth_start(auth)
+            .await
+            .map_err(login_error)
+            .map(SidecarResult::AuthStart),
         SidecarCommand::AuthVerify(auth) => client
             .auth_verify(auth)
             .await
+            .map_err(login_error)
             .map(|result| SidecarResult::AuthVerify(result.into())),
         SidecarCommand::Resume => {
             let snapshot = client.status_snapshot();
@@ -2015,6 +2036,92 @@ mod tests {
     use crate::protocol::SidecarOutcome;
 
     use super::*;
+
+    #[tokio::test]
+    async fn login_rejections_are_invalid_input() {
+        use inline_client::{
+            AuthContactKind::{Email, Phone},
+            ClientErrorCategory::{Internal, InvalidInput},
+            SdkBackend,
+        };
+
+        let start = |kind, contact: &str| {
+            SidecarCommand::AuthStart(AuthStartRequest {
+                kind,
+                contact: contact.into(),
+                device_name: None,
+            })
+        };
+        let verify = |kind, contact: &str| {
+            SidecarCommand::AuthVerify(AuthVerifyRequest {
+                kind,
+                contact: contact.into(),
+                code: "123456".into(),
+                challenge_token: None,
+                device_name: None,
+                account_namespace: None,
+            })
+        };
+        let email = "alice@example.com";
+        let phone = "+12025550123";
+        for (command, name, description, expected) in [
+            (
+                verify(Email, email),
+                "EMAIL_CODE_INVALID",
+                "The email code is invalid",
+                InvalidInput,
+            ),
+            (
+                verify(Phone, phone),
+                "SMS_CODE_INVALID",
+                "The sms code is invalid",
+                InvalidInput,
+            ),
+            (
+                start(Email, email),
+                "EMAIL_INVALID",
+                "The email is invalid",
+                InvalidInput,
+            ),
+            (
+                start(Phone, phone),
+                "PHONE_INVALID",
+                "The phone number is invalid",
+                InvalidInput,
+            ),
+            (
+                verify(Email, email),
+                "INVITE_CODE_INVALID",
+                "Access invite code must be 8 letters or numbers.",
+                Internal,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = Router::new().fallback(move || async move {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false, "error": name, "errorCode": 400, "description": description
+                    })),
+                )
+            });
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let backend = SdkBackend::builder()
+                .api_base_url(format!("http://{addr}/v1"))
+                .realtime_url(format!("ws://{addr}"))
+                .build()
+                .unwrap();
+            let client = InlineClient::builder().backend(backend).build().spawn();
+            let err = handle_command(&client, command).await.unwrap_err();
+            client.shutdown().await.unwrap();
+            server.abort();
+            let ClientRequestError::Backend(err) = err else {
+                panic!("unexpected error for {name}: {err:?}");
+            };
+            assert_eq!(err.category, expected, "{name}");
+        }
+    }
 
     #[test]
     fn large_event_recovery_preserves_generation_sequence_and_target() {
