@@ -2512,8 +2512,8 @@ func (ic *InlineClient) reconcileBridgeStateSlice(ctx context.Context, afterChat
 		return false, err
 	}
 
-	// The first reconciliation page is a live dialogs RPC. Later pages, account
-	// state, chat state and cached history are served from the sidecar store.
+	// The first reconciliation page is a live dialogs RPC. The rest comes from the
+	// sidecar store, but reply threads can make live requests not counted here.
 	remainingRPCs := rpcBudget - 1
 	for _, dialog := range page.Dialogs {
 		if err := ctx.Err(); err != nil {
@@ -2614,7 +2614,7 @@ func (ic *InlineClient) reconcileSidecarState(ctx context.Context) error {
 			}
 		}
 	}
-	return nil
+	return ic.reconcileUnfollowedThreads(ctx, dialogs)
 }
 
 func (ic *InlineClient) reconcileDialogState(ctx context.Context, dialog sidecar.DialogRecord) error {
@@ -2667,7 +2667,13 @@ func (ic *InlineClient) reconcileChatContents(ctx context.Context, chatID int64)
 	if err := ic.reconcileMessageDeletes(ctx, chatID, state.DeletedMessageIDs); err != nil {
 		return err
 	}
-	if err := ic.reconcileCachedHistory(ctx, chatID, ic.queueInlineMessage); err != nil {
+	threaded, err := ic.isReplyThread(ctx, chatID)
+	if err != nil {
+		return err
+	}
+	if err := ic.reconcileCachedHistory(ctx, chatID, func(messages []sidecar.MessageRecord) error {
+		return ic.replayCachedPage(ctx, chatID, messages, threaded)
+	}); err != nil {
 		return err
 	}
 	if err := ic.reconcileReactions(ctx, state); err != nil {
@@ -2764,17 +2770,17 @@ func (ic *InlineClient) sendMissedEdits(ctx context.Context, chatID int64) error
 		}
 		return edit, err
 	}
-	err := ic.reconcileCachedHistory(ctx, chatID, func(ctx context.Context, msg sidecar.MessageRecord) bridgev2.EventHandlingResult {
+	compare := func(msg sidecar.MessageRecord) error {
 		existing, err := ic.bridgedMessage(ctx, makeMessageID(chatID, msg.MessageID))
 		if err != nil {
-			return bridgev2.EventHandlingResultFailed.WithError(err)
+			return err
 		}
 		if existing != nil && !savedBeforeRevisions(existing, msg) && ic.comparingEdits.Load() == chatID {
 			// A parent hide leaves the thread's comparison armed.
 			if visible, err := ic.shouldProjectChat(ctx, chatID, false); err != nil || !visible {
 				ic.comparingEdits.Store(0)
 				failed = cmp.Or(failed, err)
-				return bridgev2.EventHandlingResultIgnored
+				return nil
 			}
 			evt := ic.remoteMessageEvent(msg)
 			evt.HandleExistingFunc = func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data sidecar.MessageRecord) (bridgev2.UpsertResult, error) {
@@ -2787,7 +2793,15 @@ func (ic *InlineClient) sendMissedEdits(ctx context.Context, chatID int64) error
 			result, _ := ic.deliverInlineMessage(ctx, chatPlace{key: existing.Room, threadRoot: existing.ThreadRoot}, evt)
 			failed = cmp.Or(failed, eventHandlingResultError("missed edit", result))
 		}
-		return bridgev2.EventHandlingResultIgnored
+		return nil
+	}
+	err := ic.reconcileCachedHistory(ctx, chatID, func(messages []sidecar.MessageRecord) error {
+		for _, msg := range messages {
+			if err := compare(msg); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	ic.metadataSaveMu.Lock()
 	defer ic.metadataSaveMu.Unlock()
@@ -2802,15 +2816,16 @@ func (ic *InlineClient) sendMissedEdits(ctx context.Context, chatID int64) error
 
 // savedBeforeRevisions reports whether a row from before 0.3.0 has nothing to
 // show that Inline has since edited the message. Its fingerprint covers media
-// links, which Inline signs again, and leaves out formatting, so a difference
-// there would edit every old message after an upgrade.
+// links, which Inline signs again, and it holds no revision, so a message
+// fetched again since the upgrade looks edited when it isn't.
 func savedBeforeRevisions(existing *database.Message, now sidecar.MessageRecord) bool {
 	metadata, _ := existing.Metadata.(*MessageMetadata)
 	return now.Metadata.EditTimestamp == nil && (metadata == nil ||
 		(metadata.SourceRevision == nil && metadata.MatrixSentTextDigest == "" && !strings.HasPrefix(metadata.InlineFingerprint, "v2:")))
 }
 
-func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64, deliver func(context.Context, sidecar.MessageRecord) bridgev2.EventHandlingResult) error {
+// reconcileCachedHistory visits a chat's saved messages a page at a time.
+func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64, visit func([]sidecar.MessageRecord) error) error {
 	limit := uint32(reconciliationPageLimit)
 	after := int64(0)
 	for pageIndex := 0; pageIndex < reconciliationMaxPages; pageIndex++ {
@@ -2838,10 +2853,8 @@ func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64
 				return errors.New("cached history returned a foreign chat")
 			}
 		}
-		for _, message := range page.Messages {
-			if err := eventHandlingResultError("reconciled message upsert", deliver(ctx, message)); err != nil {
-				return err
-			}
+		if err := visit(page.Messages); err != nil {
+			return err
 		}
 		after = pageMax
 		if !page.HasMore {
@@ -2849,6 +2862,69 @@ func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64
 		}
 	}
 	return fmt.Errorf("cached Inline history reconciliation for chat %d exceeded %d pages", chatID, reconciliationMaxPages)
+}
+
+// replayCachedPage replays a page of the adapter's store in its stored order.
+func (ic *InlineClient) replayCachedPage(ctx context.Context, chatID int64, messages []sidecar.MessageRecord, threaded bool) error {
+	if threaded {
+		var err error
+		if messages, err = ic.currentReplies(ctx, chatID, messages); err != nil {
+			return err
+		}
+	}
+	for _, message := range messages {
+		if err := eventHandlingResultError("reconciled message upsert", ic.queueInlineMessage(ctx, message)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// currentReplies filters stored replies, since the store keeps ones that live
+// history has dropped. A reply that Matrix lacks was removed if the checkpoint
+// covers it. Otherwise it's kept only if Inline still has it.
+func (ic *InlineClient) currentReplies(ctx context.Context, chatID int64, stored []sidecar.MessageRecord) ([]sidecar.MessageRecord, error) {
+	checkpoint, err := ic.loadHistoryCheckpoint(ctx, chatID)
+	if err != nil {
+		return nil, err
+	}
+	var missed []int64
+	// lacked holds each reply Matrix lacks, with its live record if any.
+	lacked := map[int64]*sidecar.MessageRecord{}
+	for _, message := range stored {
+		existing, err := ic.bridgedMessage(ctx, makeMessageID(chatID, message.MessageID))
+		if err != nil {
+			return nil, err
+		}
+		if existing != nil {
+			continue
+		}
+		lacked[message.MessageID] = nil
+		if message.MessageID > checkpoint {
+			missed = append(missed, message.MessageID)
+		}
+	}
+	slices.Sort(missed)
+	err = ic.walkLiveReplies(ctx, chatID, missed, func(settled []int64, live map[int64]sidecar.MessageRecord) error {
+		for _, id := range settled {
+			if message, ok := live[id]; ok {
+				lacked[id] = &message
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	replay := make([]sidecar.MessageRecord, 0, len(stored))
+	for _, message := range stored {
+		if live, ok := lacked[message.MessageID]; !ok {
+			replay = append(replay, message)
+		} else if live != nil {
+			replay = append(replay, *live)
+		}
+	}
+	return replay, nil
 }
 
 func cachedHistoryPageMax(messages []sidecar.MessageRecord, previousAfter int64) (int64, error) {

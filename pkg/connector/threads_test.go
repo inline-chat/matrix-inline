@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -77,11 +78,12 @@ func (*threadIntent) DeleteRoom(context.Context, id.RoomID, bool) error         
 func (*threadIntent) MarkUnread(context.Context, id.RoomID, bool) error                { return nil }
 
 type sentEvent struct {
-	id      id.EventID
-	room    id.RoomID
-	kind    event.Type
-	message *event.MessageEventContent
-	redacts id.EventID
+	id       id.EventID
+	room     id.RoomID
+	kind     event.Type
+	message  *event.MessageEventContent
+	reaction *event.ReactionEventContent
+	redacts  id.EventID
 }
 
 type threadIntent struct {
@@ -125,6 +127,8 @@ func (i *threadIntent) SendMessage(_ context.Context, room id.RoomID, kind event
 	switch parsed := content.Parsed.(type) {
 	case *event.MessageEventContent:
 		sent.message = parsed
+	case *event.ReactionEventContent:
+		sent.reaction = parsed
 	case *event.RedactionEventContent:
 		sent.redacts = parsed.Redacts
 	}
@@ -153,6 +157,8 @@ type fakeInline struct {
 	mu          sync.Mutex
 	dialogs     map[int64]sidecar.DialogRecord
 	messages    map[int64][]sidecar.MessageRecord
+	cached      map[int64][]sidecar.MessageRecord
+	chatStates  map[int64]sidecar.ChatStateSnapshot
 	anchors     map[int64]sidecar.ReplyThreadAnchor
 	deleted     map[int64]bool
 
@@ -267,6 +273,14 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeConnectorSidecarResult(f.t, w, "empty", nil)
+	case "/rpc/state/account":
+		var account sidecar.AccountStateSnapshot
+		for chatID, deleted := range f.deleted {
+			if deleted {
+				account.DeletedChatIDs = append(account.DeletedChatIDs, chatID)
+			}
+		}
+		writeConnectorSidecarResult(f.t, w, "account_state", account)
 	case "/rpc/state/chat":
 		var request sidecar.ChatStateRequest
 		decode(&request)
@@ -275,7 +289,8 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeConnectorSidecarError(f.t, w, "Unavailable", "chat state unavailable")
 			return
 		}
-		state := sidecar.ChatStateSnapshot{ChatID: request.ChatID, Deleted: f.deleted[request.ChatID]}
+		state := f.chatStates[request.ChatID]
+		state.ChatID, state.Deleted = request.ChatID, f.deleted[request.ChatID]
 		if dialog, ok := f.dialogs[request.ChatID]; ok {
 			state.Dialog = &dialog
 		}
@@ -344,7 +359,7 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		writeConnectorSidecarResult(f.t, w, "history", f.history(request))
+		writeConnectorSidecarResult(f.t, w, "history", f.history(request, r.URL.Path == "/rpc/state/chat/history"))
 	case "/rpc/chat/reply-thread-anchor":
 		var request sidecar.ReplyThreadAnchorRequest
 		decode(&request)
@@ -392,13 +407,17 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (f *fakeInline) history(request sidecar.HistoryRequest) sidecar.HistoryPage {
+func (f *fakeInline) history(request sidecar.HistoryRequest, cached bool) sidecar.HistoryPage {
 	limit := 50
 	if request.Limit != nil {
 		limit = int(*request.Limit)
 	}
 	var matches []sidecar.MessageRecord
-	for _, message := range f.messages[request.ChatID] {
+	messages := f.messages[request.ChatID]
+	if stored, ok := f.cached[request.ChatID]; cached && ok {
+		messages = stored
+	}
+	for _, message := range messages {
 		if (request.BeforeMessageID == nil || message.MessageID < *request.BeforeMessageID) && (request.AfterMessageID == nil || message.MessageID > *request.AfterMessageID) {
 			matches = append(matches, message)
 		}
@@ -408,6 +427,18 @@ func (f *fakeInline) history(request sidecar.HistoryRequest) sidecar.HistoryPage
 		page.Messages = matches[:limit]
 	} else if page.HasMore {
 		page.Messages = matches[len(matches)-limit:]
+	}
+	// Live reads upsert returned messages but leave missing rows in the store.
+	if stored, ok := f.cached[request.ChatID]; ok && !cached {
+		for _, msg := range page.Messages {
+			i, found := slices.BinarySearchFunc(stored, msg.MessageID, func(m sidecar.MessageRecord, id int64) int { return cmp.Compare(m.MessageID, id) })
+			if found {
+				stored[i] = msg
+			} else {
+				stored = slices.Insert(stored, i, msg)
+			}
+		}
+		f.cached[request.ChatID] = stored
 	}
 	return page
 }
@@ -746,6 +777,280 @@ func loadedThread(t *testing.T, count int64) (*threadBridge, []int64) {
 	b.wantReplies(ids...)
 	b.wantCheckpoint(count)
 	return b, ids
+}
+
+func TestRecoverUnfollowedThread(t *testing.T) {
+	for _, row := range []string{"absent", "known", "hidden parent"} {
+		t.Run(row, func(t *testing.T) {
+			b, _ := loadedThread(t, 3)
+			b.restart()
+			if row == "known" {
+				b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70, LastMessageID: int64Ptr(3), StructureKnown: true, ParentChatID: int64Ptr(7), ParentMessageID: int64Ptr(11)}
+			}
+			b.changeReplies()
+			b.reply(4, 504)
+
+			ctx, must := t.Context(), mustNoError(t)
+			if row == "hidden parent" {
+				parent := b.inline.dialogs[7]
+				parent.ChatListHidden = boolPtr(true)
+				b.inline.dialogs[7] = parent
+				must(b.reconcileSidecarState(ctx))
+				if got := b.matrix.out.take(); len(got) != 1 || got[0].redacts != "$sent2" {
+					t.Fatalf("sent %+v, want only a redaction of $sent2", got)
+				}
+				return
+			}
+			must(b.reconcileSidecarState(ctx))
+			b.wantRecoveredReplies(b.room.MXID)
+			must(b.reconcileSidecarState(ctx))
+			b.wantReplies()
+			must(b.syncDialogs(ctx, true))
+			must(b.syncDialogs(ctx, false))
+			b.wantReplies(4)
+		})
+	}
+}
+
+// Edit the first reply and delete the second only in live history.
+func (b *threadBridge) changeReplies() {
+	old := b.inline.messages[70]
+	b.inline.cached = map[int64][]sidecar.MessageRecord{70: old}
+	edited := old[0]
+	edited.Content.Text, edited.Metadata.Revision = "changed", int64Ptr(2)
+	b.inline.messages[70] = append([]sidecar.MessageRecord{edited}, old[2:]...)
+}
+
+func (b *threadBridge) wantRecoveredReplies(room id.RoomID) {
+	b.t.Helper()
+	sent := b.matrix.out.take()
+	if len(sent) != 2 || sent[0].room != room || sent[1].room != room || sent[0].message == nil ||
+		sent[0].message.NewContent == nil || sent[0].message.NewContent.Body != "changed" ||
+		sent[0].message.RelatesTo.GetReplaceID() != "$sent1" || sent[1].redacts != "$sent2" {
+		b.t.Fatalf("sent %+v, want edit of $sent1 and redaction of $sent2 in %s", sent, room)
+	}
+}
+
+// Only the first three and last two replies made it to Matrix.
+func sparseThread(t *testing.T) *threadBridge {
+	t.Helper()
+	b, _ := loadedThread(t, 3)
+	b.stored(b.reply(600, 1100))
+	b.stored(b.reply(601, 1101))
+	b.wantReplies(600, 601)
+	b.inline.messages[70] = nil
+	b.reply(2, 502)
+	for id := int64(4); id <= 600; id++ {
+		b.reply(id, 500+id)
+	}
+	return b
+}
+
+func TestRecoverUnfollowedThreadHistoryError(t *testing.T) {
+	for _, category := range []string{"none", "NotFound", "InvalidInput", "Unavailable"} {
+		t.Run(category, func(t *testing.T) {
+			b := sparseThread(t)
+			var paged bool
+			b.inline.historyError = func(req sidecar.HistoryRequest) string {
+				if req.ChatID == 70 && req.BeforeMessageID != nil && *req.BeforeMessageID == 4 {
+					paged = true
+					if category != "none" {
+						return category
+					}
+				}
+				return ""
+			}
+			err := b.reconcileSidecarState(t.Context())
+			var sourceErr *sidecar.Error
+			if category != "Unavailable" {
+				mustNoError(t)(err)
+			} else if !errors.As(err, &sourceErr) || sourceErr.Category != category {
+				t.Fatalf("recovery returned %v, want %s", err, category)
+			}
+			if !paged {
+				t.Fatal("no second history request")
+			}
+			want := []id.EventID{"$sent5"}
+			if category == "none" {
+				want = []id.EventID{"$sent1", "$sent3", "$sent5"}
+			}
+			var got []id.EventID
+			for _, sent := range b.matrix.out.take() {
+				got = append(got, sent.redacts)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Fatalf("redacted %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestRecoverUnfollowedThreadLostAccess(t *testing.T) {
+	b, ids := loadedThread(t, 3)
+	b.inline.calls = nil
+	b.inline.deleted[70] = true
+	b.inline.chatStates = map[int64]sidecar.ChatStateSnapshot{70: {DeletedMessageIDs: ids}}
+	mustNoError(t)(b.reconcileSidecarState(t.Context()))
+	b.wantReplies()
+	if !slices.Contains(b.inline.calls, "/rpc/history") {
+		t.Fatal("did not exercise refused live history")
+	}
+}
+
+func TestRecoverUnfollowedThreadNotLoaded(t *testing.T) {
+	b := newThreadBridge(t)
+	ctx, must := t.Context(), mustNoError(t)
+	must(b.rememberReplyThread(ctx, b.inline.anchors[70]))
+	must(b.UserLogin.Bridge.DB.Message.DeleteAllParts(ctx, b.room.Receiver, makeMessageID(7, 11)))
+	b.inline.messages[7] = []sidecar.MessageRecord{b.original()}
+	b.inline.cached = map[int64][]sidecar.MessageRecord{7: nil}
+	must(b.reconcileSidecarState(ctx))
+	b.wantReplies()
+	b.restart()
+	b.inline.failChat = 70
+	must(b.reconcileSidecarState(ctx))
+	if b.inline.failChat == 0 {
+		t.Fatal("looked up a thread with no replies in Matrix")
+	}
+	b.wantReplies()
+}
+
+func (b *threadBridge) followThread() {
+	b.inline.dialogs[70] = sidecar.DialogRecord{
+		ChatID: 70, StructureKnown: true, ParentChatID: int64Ptr(7), ParentMessageID: int64Ptr(11),
+		Archived: boolPtr(false), Pinned: boolPtr(false),
+	}
+}
+
+func TestRecoverUnfollowedThreadStaysDeleted(t *testing.T) {
+	t.Run("live", func(t *testing.T) {
+		b, _ := loadedThread(t, 3)
+		ctx, must := t.Context(), mustNoError(t)
+		b.stored(b.reply(4, 504))
+		b.wantReplies(4)
+		b.wantCheckpoint(3)
+
+		// The deletion was missed. Only live history has dropped reply 4.
+		b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70}
+		b.inline.cached = map[int64][]sidecar.MessageRecord{70: b.inline.messages[70]}
+		b.inline.messages[70] = b.inline.messages[70][:3]
+		must(b.reconcileSidecarState(ctx))
+		if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].redacts != "$sent4" {
+			t.Fatalf("sent %+v, want redaction of $sent4", sent)
+		}
+		must(b.reconcileSidecarState(ctx))
+		b.wantReplies()
+		b.followThread()
+		must(b.reconcileSidecarState(ctx))
+		b.wantReplies()
+	})
+
+	t.Run("missed", func(t *testing.T) {
+		b, _ := loadedThread(t, 3)
+		ctx, must := t.Context(), mustNoError(t)
+		// Reply 4 never arrived. Reply 5 did, but its deletion was missed.
+		b.reply(4, 504)
+		b.stored(b.reply(5, 505))
+		b.wantReplies(5)
+
+		b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70}
+		b.inline.cached = map[int64][]sidecar.MessageRecord{70: slices.Delete(slices.Clone(b.inline.messages[70]), 3, 4)}
+		b.inline.messages[70] = b.inline.messages[70][:4]
+		must(b.reconcileSidecarState(ctx))
+		if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].redacts != "$sent4" {
+			t.Fatalf("sent %+v, want redaction of $sent4", sent)
+		}
+		b.inline.chatStates = map[int64]sidecar.ChatStateSnapshot{70: {
+			ReactionSnapshotMessageIDs: []int64{4},
+			Reactions:                  []sidecar.ReactionRecord{{ChatID: 70, MessageID: 4, UserID: 7, Reaction: "👍"}},
+		}}
+		b.followThread()
+		must(b.reconcileSidecarState(ctx))
+		sent := b.matrix.out.take()
+		if len(sent) != 2 || sent[0].room != b.room.MXID || sent[0].message == nil || sent[0].message.Body != "70/4" ||
+			sent[0].message.RelatesTo.GetThreadParent() != "$root" ||
+			sent[1].kind != event.EventReaction || sent[1].reaction == nil ||
+			sent[1].reaction.RelatesTo.EventID != sent[0].id || strings.TrimSuffix(sent[1].reaction.RelatesTo.Key, "\ufe0f") != "👍" {
+			t.Fatalf("sent %+v, want reply 4 and its reaction", sent)
+		}
+	})
+
+	t.Run("upgrade", func(t *testing.T) {
+		b, _ := loadedThread(t, 3)
+		b.changeReplies()
+		ctx, must := t.Context(), mustNoError(t)
+		must(b.reconcileSidecarState(ctx))
+		b.wantRecoveredReplies(b.room.MXID)
+		b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70}
+		done, err := b.reconcileBridgeStateSlice(ctx, 0, bridgeRecoveryRPCBudget)
+		must(err)
+		if !done {
+			t.Fatal("incomplete upgrade recovery")
+		}
+		b.wantReplies()
+	})
+}
+
+func TestRecoverFollowedThreadMissedReplies(t *testing.T) {
+	b, _ := loadedThread(t, 3)
+	var missed []int64
+	for id := int64(4); id <= 40; id++ {
+		b.reply(id, 500+id)
+		if id != 10 {
+			missed = append(missed, id)
+		}
+	}
+	b.inline.cached = map[int64][]sidecar.MessageRecord{70: b.inline.messages[70]}
+	b.inline.messages[70] = slices.DeleteFunc(slices.Clone(b.inline.messages[70]), func(m sidecar.MessageRecord) bool { return m.MessageID == 10 })
+	b.followThread()
+	b.inline.takeCalls()
+	mustNoError(t)(b.reconcileSidecarState(t.Context()))
+	b.wantReplies(missed...)
+	calls := slices.DeleteFunc(b.inline.takeCalls(), func(call string) bool { return call != "/rpc/history" })
+	if len(calls) != 1 {
+		t.Fatalf("made %d history requests, want 1", len(calls))
+	}
+}
+
+func TestRecoverUnfollowedThreadOwnRoom(t *testing.T) {
+	for _, row := range []string{"listed", "legacy"} {
+		t.Run(row, func(t *testing.T) {
+			b := newThreadBridge(t)
+			const room = "!thread:example.org"
+			ctx, must := t.Context(), mustNoError(t)
+			meta := &PortalMetadata{}
+			if row != "legacy" {
+				meta.InlineParentChatID, meta.InlineParentMessageID = int64Ptr(7), int64Ptr(11)
+			}
+			must(b.UserLogin.Bridge.DB.Portal.Insert(ctx, &database.Portal{PortalKey: b.portalKeyForChat(70), MXID: room, Metadata: meta}))
+			b.stored(b.reply(1, 501))
+			b.stored(b.reply(2, 502))
+			b.matrix.out.take()
+			b.restart()
+			b.changeReplies()
+			if row == "listed" {
+				b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70, Title: optionalString("Replies")}
+			} else {
+				// Only the adapter's cache saw reply 3 before it was deleted.
+				b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70}
+				b.inline.cached[70] = append(b.inline.cached[70], textMessage(70, 3, 503))
+			}
+			must(b.reconcileSidecarState(ctx))
+			b.wantRecoveredReplies(room)
+			if row == "listed" {
+				portal, err := b.UserLogin.Bridge.GetExistingPortalByKey(ctx, b.portalKeyForChat(70))
+				must(err)
+				if portal.Name != "Replies" {
+					t.Fatalf("room name %q, want Replies", portal.Name)
+				}
+			}
+			b.restart()
+			b.followThread()
+			must(b.reconcileSidecarState(ctx))
+			b.wantReplies()
+		})
+	}
 }
 
 func TestRecreatedParentRoomRestoresThreadOnOriginalSync(t *testing.T) {

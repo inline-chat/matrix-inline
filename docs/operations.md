@@ -98,6 +98,10 @@ authoritative reconciliation and atomically replaces its saved cursor before
 resuming replay. Protocol v8 requires the Go bridge and Rust sidecar to be
 upgraded together. Stored events replay under the current version.
 
+Reconciliation also corrects replies already in Matrix for threads the account
+never opened. If Inline refuses part of a thread's history, earlier corrections
+stay and the rest is unchanged.
+
 The adapter and bridge allow 8 MiB per live or replayed WebSocket event,
 including JSON escaping and metadata. For a larger message the adapter sends
 its chat and message IDs at the same sequence. The bridge fetches the message
