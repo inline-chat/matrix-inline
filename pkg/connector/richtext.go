@@ -127,6 +127,27 @@ func rewriteLinkLabel(node *xhtml.Node, link string, messageLink func(string) st
 	}
 }
 
+var superscript = map[rune]rune{
+	'0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴',
+	'5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹',
+	'+': '⁺', '-': '⁻', '−': '⁻', '=': '⁼', '(': '⁽', ')': '⁾',
+}
+
+// Check the whole exponent before rewriting any part of it, even across formatting.
+func rewriteSuperscript(node *xhtml.Node) bool {
+	for child := range node.Descendants() {
+		if child.Type == xhtml.TextNode && strings.ContainsFunc(child.Data, func(r rune) bool { return superscript[r] == 0 }) {
+			return false
+		}
+	}
+	for child := range node.Descendants() {
+		if child.Type == xhtml.TextNode {
+			child.Data = strings.Map(func(r rune) rune { return superscript[r] }, child.Data)
+		}
+	}
+	return true
+}
+
 // matrixTextToInline walks the Matrix HTML tree directly. Markdown is not an
 // intermediate representation, so literal punctuation and nested entities survive.
 func matrixTextToInline(content *event.MessageEventContent, caption bool, resolve func(id.UserID) *int64, messageLink func(string) string) (string, []sidecar.MessageEntityRecord, error) {
@@ -276,6 +297,10 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		switch tag {
 		case "blockquote":
 			entity.Kind = "TYPE_BLOCKQUOTE"
+		case "sup":
+			if !rewriteSuperscript(node) {
+				write("^")
+			}
 		case "b", "strong":
 			entity.Kind = "TYPE_BOLD"
 		case "i", "em":

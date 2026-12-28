@@ -402,6 +402,24 @@ func TestMatrixEmojiCaptionAndTableSections(t *testing.T) {
 	}
 }
 
+func TestMatrixSuperscriptsReachInline(t *testing.T) {
+	for _, tc := range []struct{ html, body, want string }{
+		{`2<sup>10</sup> rows`, "2^10 rows", "2¹⁰ rows"},
+		{`10<sup>-3</sup> g`, "10^-3 g", "10⁻³ g"},
+		{`4 m<sup>2</sup>`, "4 m²", "4 m²"},
+		{`CO<sub>2</sub>`, "CO2", "CO2"},
+		{`2<sup>n</sup>`, "2^n", "2^n"},
+		{`2<sup><b>1</b>0</sup>`, "2^10", "2¹⁰"},
+		{`2<sup>2<i>n</i></sup>`, "2^2n", "2^2n"},
+	} {
+		content := &event.MessageEventContent{MsgType: event.MsgText, Body: tc.body, Format: event.FormatHTML, FormattedBody: tc.html}
+		text, _, err := matrixTextToInline(content, false, nil, nil)
+		if err != nil || text != tc.want {
+			t.Errorf("%s => %q (want %q), err=%v", tc.html, text, tc.want, err)
+		}
+	}
+}
+
 func TestMatrixTableAndEmojiSentToInline(t *testing.T) {
 	b := newThreadBridge(t)
 	msg := b.matrixReply("$formatted", nil)

@@ -235,6 +235,8 @@ Blockquotes bridge both ways. Matrix lists become written markers (`•`, `1.`)
 indented by nesting, and headings become bold lines. Matrix tables become text
 with tabs between cells and line breaks between rows. Custom emoji keep their
 text label. The bridge never downloads an inline image to read its label.
+Matrix superscripts appear in Inline as raised digits and signs (`10⁻³`) or
+with a leading caret when the exponent contains other characters (`2^n`).
 A Matrix location is sent
 as an Apple Maps link with its description; a contact card keeps its file and
 gets a caption with the name, phone numbers and emails. Reactions use the
