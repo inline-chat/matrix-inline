@@ -152,10 +152,8 @@ reconciled. Excluding a dialog is non-destructive: an existing Matrix room is
 not left or deleted automatically, but new Inline events for the hidden dialog
 are no longer projected. The exception is removals: deleted messages, cleared
 history and removed reactions still reach a room that already exists, including
-deletions missed while the bridge was offline. When the dialog becomes visible again,
-the next dialog sync tries each missed edit once before filling in missing
-messages. If Matrix refuses an edit, the bridge tries it again after another
-hide and show cycle or during full recovery.
+deletions missed while the bridge was offline. Once the dialog is visible, missing history
+arrives. The next dialog sync applies missed edits. While visible, each later sync retries failures.
 
 To open replies to one message, send `inline-open-replies <message link>`
 in your private management room. You can also choose **Reply** on the exact

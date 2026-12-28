@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -112,7 +114,7 @@ type InlineClient struct {
 	hiddenDialogsDefault   hiddenDialogsPolicy
 	hiddenDialogsOverride  hiddenDialogsPolicy
 	metadataSaveMu         sync.Mutex
-	comparingEdits         int64 // chat being walked by dialog sync, guarded by metadataSaveMu
+	comparingEdits         atomic.Int64 // chat dialog sync is comparing; cleared if it is hidden
 	workspaceStateMu       sync.Mutex
 	navigationMu           sync.Mutex
 	identityRetryCursor    int64
@@ -2587,9 +2589,7 @@ func (ic *InlineClient) reconcileChatContents(ctx context.Context, chatID int64)
 	if err := ic.reconcileMessageDeletes(ctx, chatID, state.DeletedMessageIDs); err != nil {
 		return err
 	}
-	if err := ic.reconcileCachedHistory(ctx, chatID, func(ctx context.Context, msg sidecar.MessageRecord) error {
-		return eventHandlingResultError("reconciled message upsert", ic.queueInlineMessage(ctx, msg))
-	}); err != nil {
+	if err := ic.reconcileCachedHistory(ctx, chatID, ic.queueInlineMessage); err != nil {
 		return err
 	}
 	if err := ic.reconcileReactions(ctx, state); err != nil {
@@ -2638,110 +2638,79 @@ func (ic *InlineClient) invalidateEdits(ctx context.Context, chatID int64) error
 	}
 	ic.metadataSaveMu.Lock()
 	defer ic.metadataSaveMu.Unlock()
-	if ic.comparingEdits == chatID {
-		ic.comparingEdits = 0
-	}
+	ic.comparingEdits.CompareAndSwap(chatID, 0)
 	// Skipping a hidden event must never create a portal.
-	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(chatID))
-	if err != nil || portal == nil {
+	if portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(chatID)); err != nil || portal == nil {
 		return err
 	}
-	return saveEditsCurrent(ctx, portal, false)
+	return ic.updateThreadMetadata(ctx, chatID, func(meta *PortalMetadata) bool {
+		changed := meta.EditsCurrent
+		meta.EditsCurrent = false
+		return changed
+	})
 }
 
-func saveEditsCurrent(ctx context.Context, portal *bridgev2.Portal, current bool) error {
-	meta := portalIdentityMetadata(portal)
-	if meta.EditsCurrent == current {
+// sendMissedEdits compares a visible chat's saved messages with Matrix. A failed
+// edit doesn't stop the others, and leaves the chat to be compared again.
+func (ic *InlineClient) sendMissedEdits(ctx context.Context, chatID int64) error {
+	if !ic.bridgeReady() {
 		return nil
 	}
-	meta.EditsCurrent = current
-	if err := portal.Save(ctx); err != nil {
-		meta.EditsCurrent = !current
-		return err
-	}
-	return nil
-}
-
-func (ic *InlineClient) startEditComparison(ctx context.Context, chatID int64) (*bridgev2.Portal, error) {
-	if !ic.bridgeReady() {
-		return nil, nil
-	}
 	ic.metadataSaveMu.Lock()
-	defer ic.metadataSaveMu.Unlock()
-	key := ic.portalKeyForChat(chatID)
-	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, key)
-	if err != nil || (portal != nil && portalIdentityMetadata(portal).EditsCurrent) {
-		return nil, err
+	ic.comparingEdits.Store(chatID)
+	portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(chatID))
+	current := portal != nil && portalIdentityMetadata(portal).EditsCurrent
+	ic.metadataSaveMu.Unlock()
+	if err != nil || current {
+		return err
 	}
 	if portal == nil || portal.MXID == "" {
 		if found, err := ic.hasBridgedMessages(ctx, chatID); err != nil || !found {
-			return nil, err
-		}
-	}
-	if portal == nil {
-		portal, err = ic.UserLogin.Bridge.GetPortalByKey(ctx, key)
-		if err != nil {
-			return nil, err
-		}
-	}
-	// Other portal saves during the walk must still persist EditsCurrent=false.
-	ic.comparingEdits = chatID
-	return portal, nil
-}
-
-func (ic *InlineClient) sendMissedEdits(ctx context.Context, chatID int64) error {
-	portal, err := ic.startEditComparison(ctx, chatID)
-	if err != nil || portal == nil {
-		return err
-	}
-	var retry error
-	err = ic.reconcileCachedHistory(ctx, chatID, func(ctx context.Context, msg sidecar.MessageRecord) error {
-		existing, err := ic.bridgedMessage(ctx, makeMessageID(chatID, msg.MessageID))
-		if err != nil || existing == nil {
 			return err
 		}
-		if err := ic.deliverMissedEdit(ctx, existing, msg); retry == nil {
-			retry = err
+	}
+	var failed error
+	convertEdit := func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data sidecar.MessageRecord) (*bridgev2.ConvertedEdit, error) {
+		edit, err := convertInlineMessageEdit(ctx, portal, intent, existing, data)
+		if err != nil {
+			// Every retry would post mautrix's error notice. Ignoring the edit
+			// posts none but counts as success, so keep the error here.
+			failed = cmp.Or(failed, err)
+			err = bridgev2.ErrIgnoringRemoteEvent
 		}
-		return nil
+		return edit, err
+	}
+	err = ic.reconcileCachedHistory(ctx, chatID, func(ctx context.Context, msg sidecar.MessageRecord) bridgev2.EventHandlingResult {
+		existing, err := ic.bridgedMessage(ctx, makeMessageID(chatID, msg.MessageID))
+		if err != nil {
+			return bridgev2.EventHandlingResultFailed.WithError(err)
+		}
+		if existing != nil && ic.comparingEdits.Load() == chatID {
+			evt := ic.remoteMessageEvent(msg)
+			evt.HandleExistingFunc = func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data sidecar.MessageRecord) (bridgev2.UpsertResult, error) {
+				result, err := upsertExistingInlineMessage(ctx, portal, intent, existing, data)
+				for _, edit := range result.SubEvents {
+					edit.(*simplevent.Message[sidecar.MessageRecord]).ConvertEditFunc = convertEdit
+				}
+				return result, err
+			}
+			result, _ := ic.deliverInlineMessage(ctx, chatPlace{key: existing.Room, threadRoot: existing.ThreadRoot}, evt)
+			failed = cmp.Or(failed, eventHandlingResultError("missed edit", result))
+		}
+		return bridgev2.EventHandlingResultIgnored
 	})
 	ic.metadataSaveMu.Lock()
 	defer ic.metadataSaveMu.Unlock()
-	if ic.comparingEdits == chatID {
-		ic.comparingEdits = 0
-		if err == nil && retry == nil {
-			return saveEditsCurrent(ctx, portal, true)
-		}
+	if err != nil || failed != nil || ic.comparingEdits.Load() != chatID {
+		return errors.Join(err, failed)
 	}
-	return errors.Join(err, retry)
-}
-
-func (ic *InlineClient) deliverMissedEdit(ctx context.Context, existing *database.Message, msg sidecar.MessageRecord) error {
-	place := chatPlace{key: existing.Room, threadRoot: existing.ThreadRoot}
-	evt := ic.remoteMessageEvent(msg)
-	// Suppress mautrix's conversion notice on retries. Ignored subevents count
-	// as successful, so retain the error for the comparison.
-	var conversionErr error
-	convert := inlineEditConverter(func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, parts []*database.Message, data sidecar.MessageRecord) (*bridgev2.ConvertedEdit, error) {
-		edit, err := convertInlineMessageEdit(ctx, portal, intent, parts, data)
-		if err != nil {
-			conversionErr = err
-			return nil, bridgev2.ErrIgnoringRemoteEvent
-		}
-		return edit, nil
+	return ic.updateThreadMetadata(ctx, chatID, func(meta *PortalMetadata) bool {
+		meta.EditsCurrent = true
+		return true
 	})
-	evt.HandleExistingFunc = convert.upsert
-	ic.metadataSaveMu.Lock()
-	active := ic.comparingEdits == msg.ChatID
-	ic.metadataSaveMu.Unlock()
-	if !active {
-		return nil
-	}
-	result, _ := ic.deliverMessageEvent(ctx, place, evt)
-	return errors.Join(conversionErr, eventHandlingResultError("missed edit", result))
 }
 
-func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64, deliver func(context.Context, sidecar.MessageRecord) error) error {
+func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64, deliver func(context.Context, sidecar.MessageRecord) bridgev2.EventHandlingResult) error {
 	limit := uint32(reconciliationPageLimit)
 	after := int64(0)
 	for pageIndex := 0; pageIndex < reconciliationMaxPages; pageIndex++ {
@@ -2770,7 +2739,7 @@ func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64
 			}
 		}
 		for _, message := range page.Messages {
-			if err := deliver(ctx, message); err != nil {
+			if err := eventHandlingResultError("reconciled message upsert", deliver(ctx, message)); err != nil {
 				return err
 			}
 		}
@@ -3845,7 +3814,7 @@ func (ic *InlineClient) projectInlineMessage(ctx context.Context, msg sidecar.Me
 			}
 		}
 	}
-	result, echoPending := ic.deliverInlineMessage(ctx, place, msg)
+	result, echoPending := ic.deliverInlineMessage(ctx, place, ic.remoteMessageEvent(msg))
 	if !historyDeliveryAccepted(result) || echoPending {
 		return result, echoPending
 	}
@@ -3857,11 +3826,7 @@ func (ic *InlineClient) projectInlineMessage(ctx context.Context, msg sidecar.Me
 
 // deliverInlineMessage puts a message in its place and checks that it got there.
 // echoPending means it's a Matrix send whose own confirmation will place it.
-func (ic *InlineClient) deliverInlineMessage(ctx context.Context, place chatPlace, msg sidecar.MessageRecord) (result bridgev2.EventHandlingResult, echoPending bool) {
-	return ic.deliverMessageEvent(ctx, place, ic.remoteMessageEvent(msg))
-}
-
-func (ic *InlineClient) deliverMessageEvent(ctx context.Context, place chatPlace, evt *simplevent.Message[sidecar.MessageRecord]) (result bridgev2.EventHandlingResult, echoPending bool) {
+func (ic *InlineClient) deliverInlineMessage(ctx context.Context, place chatPlace, evt *simplevent.Message[sidecar.MessageRecord]) (result bridgev2.EventHandlingResult, echoPending bool) {
 	msg := evt.Data
 	evt.PortalKey = place.key
 	evt.TransactionID, _ = ic.pendingEcho(place, msg)
@@ -4045,12 +4010,6 @@ func (ic *InlineClient) remoteMessageEvent(msg sidecar.MessageRecord) *simpleven
 }
 
 func upsertExistingInlineMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data sidecar.MessageRecord) (bridgev2.UpsertResult, error) {
-	return inlineEditConverter(convertInlineMessageEdit).upsert(ctx, portal, intent, existing, data)
-}
-
-type inlineEditConverter func(context.Context, *bridgev2.Portal, bridgev2.MatrixAPI, []*database.Message, sidecar.MessageRecord) (*bridgev2.ConvertedEdit, error)
-
-func (convert inlineEditConverter) upsert(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data sidecar.MessageRecord) (bridgev2.UpsertResult, error) {
 	if len(existing) == 0 {
 		return bridgev2.UpsertResult{ContinueMessageHandling: true}, nil
 	}
@@ -4073,7 +4032,7 @@ func (convert inlineEditConverter) upsert(ctx context.Context, portal *bridgev2.
 	}
 	return bridgev2.UpsertResult{SubEvents: []bridgev2.RemoteEvent{&simplevent.Message[sidecar.MessageRecord]{
 		EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventEdit, PortalKey: portal.PortalKey, Sender: bridgev2.EventSender{Sender: makeUserID(strconv.FormatInt(data.SenderID, 10)), IsFromMe: data.IsOutgoing}, Timestamp: inlineTimestamp(inlineEditTimestamp(data))},
-		Data:      data, TargetMessage: makeMessageID(data.ChatID, data.MessageID), ConvertEditFunc: convert,
+		Data:      data, TargetMessage: makeMessageID(data.ChatID, data.MessageID), ConvertEditFunc: convertInlineMessageEdit,
 	}}}, nil
 }
 
