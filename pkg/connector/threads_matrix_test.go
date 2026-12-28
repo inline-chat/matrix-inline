@@ -89,9 +89,15 @@ func (b *threadBridge) enableMatrixEvents(t *testing.T) {
 }
 
 func (b *threadBridge) queueMatrixMessage(t *testing.T, eventID id.EventID, body string, relate *event.RelatesTo) bridgev2.EventHandlingResult {
+	return b.queueMatrixEvent(t, eventID, event.EventMessage, &event.MessageEventContent{
+		MsgType: event.MsgText, Body: body, RelatesTo: relate,
+	})
+}
+
+func (b *threadBridge) queueMatrixEvent(t *testing.T, eventID id.EventID, kind event.Type, content any) bridgev2.EventHandlingResult {
 	return b.UserLogin.Bridge.QueueMatrixEvent(t.Context(), &event.Event{
-		ID: eventID, Type: event.EventMessage, Sender: "@test:example.org", RoomID: "!room:example.org",
-		Content: event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgText, Body: body, RelatesTo: relate}},
+		ID: eventID, Type: kind, Sender: "@test:example.org", RoomID: b.room.MXID,
+		Content: event.Content{Parsed: content},
 	})
 }
 
@@ -100,10 +106,7 @@ func TestMatrixReactionsCanBeRemovedIndividually(t *testing.T) {
 	b.enableMatrixEvents(t)
 	queue := func(eventID id.EventID, kind event.Type, content any) {
 		t.Helper()
-		result := b.UserLogin.Bridge.QueueMatrixEvent(t.Context(), &event.Event{
-			ID: eventID, Type: kind, Sender: "@test:example.org", RoomID: b.room.MXID,
-			Content: event.Content{Parsed: content},
-		})
+		result := b.queueMatrixEvent(t, eventID, kind, content)
 		if !result.Success || result.Error != nil {
 			t.Fatalf("handling %s failed: %+v", eventID, result)
 		}
