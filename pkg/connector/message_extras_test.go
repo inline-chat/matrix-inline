@@ -111,33 +111,43 @@ func TestMatrixLocationBecomesAMapLink(t *testing.T) {
 }
 
 func TestMatrixLocationHandler(t *testing.T) {
-	var relay bridgeconfig.RelayConfig
-	mustNoError(t)(yaml.Unmarshal([]byte(`message_formats:
-  m.location: "<b>{{ .Sender.DisambiguatedName }}</b> sent a location{{ if .Caption }}: {{ .Caption }}{{ end }}"`), &relay))
-	for _, tc := range []struct {
-		sender *bridgev2.OrigSender
-		want   string
-	}{
-		{nil, "North gate"},
-		{&bridgev2.OrigSender{DisambiguatedName: "Alice"}, "**Alice** sent a location\nNorth gate"},
+	const defaultFormat = "<b>{{ .Sender.DisambiguatedName }}</b> sent a location{{ if .Caption }}: {{ .Caption }}{{ end }}"
+	const withMessage = "<b>{{ .Sender.DisambiguatedName }}</b>: {{ .Message }}"
+	for _, tc := range []struct{ body, description, format, want string }{
+		{"Location geo:1,2", "North gate", "", "North gate"},
+		{"Location geo:1,2", "North gate", defaultFormat, "**Alice** sent a location\nNorth gate"},
+		{"Pickup geo:1,2;closed today", "", "", "Pickup;closed today"},
+		{"Pickup at north gate (geo:1,2)", "", defaultFormat, "**Alice** sent a location\nPickup at north gate"},
+		{"North gate (geo:1,2)", "North gate", withMessage, "**Alice**: North gate"},
+		{"North gate (geo:1,2)", "", withMessage, "**Alice**: North gate"},
 	} {
 		b := newThreadBridge(t)
 		msg := b.matrixReply("$location", nil)
 		msg.ThreadRoot, msg.Content.RelatesTo = nil, nil
-		msg.Content.MsgType, msg.Content.GeoURI, msg.Content.Body = event.MsgLocation, "geo:1,2", "Location geo:1,2"
-		msg.Event.Content.Raw = map[string]any{"m.location": map[string]any{"description": "North gate"}}
-		if tc.sender != nil {
-			msg.OrigSender = tc.sender
-			var err error
-			msg.Content, err = relay.FormatMessage(msg.Content, tc.sender)
-			mustNoError(t)(err)
+		msg.Content.MsgType, msg.Content.GeoURI, msg.Content.Body = event.MsgLocation, "geo:1,2", tc.body
+		msg.Event.Content.Raw = map[string]any{"body": tc.body}
+		if tc.description != "" {
+			msg.Event.Content.Raw["m.location"] = map[string]any{"description": tc.description}
+		}
+		if tc.format != "" {
+			formatLocationRelay(t, msg, tc.format)
 		}
 		_, err := b.HandleMatrixMessage(t.Context(), msg)
 		mustNoError(t)(err)
 		if len(b.inline.sends) != 1 || b.inline.sends[0].Text != tc.want+"\nhttps://maps.apple.com/?ll=1.000000,2.000000" {
-			t.Fatalf("body %q: sent %+v", msg.Content.Body, b.inline.sends)
+			t.Errorf("body %q: sent %+v, want %q before link", tc.body, b.inline.sends, tc.want)
 		}
 	}
+}
+
+func formatLocationRelay(t *testing.T, msg *bridgev2.MatrixMessage, format string) {
+	t.Helper()
+	var relay bridgeconfig.RelayConfig
+	mustNoError(t)(yaml.Unmarshal([]byte("message_formats:\n  m.location: '"+format+"'"), &relay))
+	msg.OrigSender = &bridgev2.OrigSender{DisambiguatedName: "Alice"}
+	var err error
+	msg.Content, err = relay.FormatMessage(msg.Content, msg.OrigSender)
+	mustNoError(t)(err)
 }
 
 func TestVCardCaptionIsReadable(t *testing.T) {

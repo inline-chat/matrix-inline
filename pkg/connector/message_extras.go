@@ -40,25 +40,35 @@ func matrixLocationText(content *event.MessageEventContent, raw map[string]any, 
 	}
 	link := fmt.Sprintf("https://maps.apple.com/?ll=%.6f,%.6f", lat, lon)
 	uri := "geo:" + coordinates
-	body := locationBodyDescription(content.Body, uri)
+	body := content.Body
+	var relayLine string
+	if relayed {
+		body, _ = raw["body"].(string)
+		relayLine = locationBodyDescription(content.Body, uri)
+	}
+	text := link
+	if desc := locationDescription(raw, body, uri); desc != "" && !strings.Contains(relayLine, desc) {
+		text = desc + "\n" + text
+	}
+	if relayLine != "" {
+		text = relayLine + "\n" + text
+	}
+	return text, nil
+}
+
+func locationDescription(raw map[string]any, body, uri string) string {
 	for _, key := range []string{"m.location", "org.matrix.msc3488.location"} {
 		location, _ := raw[key].(map[string]any)
 		description, _ := location["description"].(string)
 		if desc := locationBodyDescription(description, uri); desc != "" {
-			if relayed && body != "" {
-				desc = body + "\n" + desc
-			}
-			return desc + "\n" + link, nil
+			return desc
 		}
 	}
-	if body == "" {
-		return link, nil
-	}
-	return body + "\n" + link, nil
+	return locationBodyDescription(body, uri)
 }
 
 // Match complete coordinates and parameters without swallowing adjacent prose.
-const geoToken = `\bgeo:-?\d+(?:\.\d+)?(?:,-?\d+(?:\.\d+)?){1,2}(?:;[A-Za-z0-9-]+(?:=[A-Za-z0-9_%+-]+(?:\.\d+)?)?)*`
+const geoToken = `\bgeo:-?\d+(?:\.\d+)?(?:,-?\d+(?:\.\d+)?){1,2}(?:;(?:u=\d+(?:\.\d+)?|crs=wgs84))*`
 const locationToken = `(?:\(` + geoToken + `\)|` + geoToken + `)`
 
 var locationURI = regexp.MustCompile(`(?m)^[ \t]*` + locationToken + `[ \t]*(?:\r?\n)?|[ \t]*` + locationToken)
