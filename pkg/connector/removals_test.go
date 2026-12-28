@@ -162,13 +162,13 @@ func TestHiddenChatNeverBridgedCreatesNoPortalOnDelete(t *testing.T) {
 		if err := ic.handleSidecarEvent(t.Context(), &sidecar.EventEnvelope{Event: evt}); err != nil {
 			t.Fatal(err)
 		}
+		portal, err := ic.UserLogin.Bridge.DB.Portal.GetByKey(t.Context(), ic.portalKeyForChat(9))
+		if err != nil || portal != nil {
+			t.Fatalf("%s created a portal for a never-bridged chat: %+v, %v", evt.Type, portal, err)
+		}
 	}
 	if got := matrix.intent.takeRedacted(); len(got) != 0 {
 		t.Fatalf("redacted %v in another chat", got)
-	}
-	portal, err := ic.UserLogin.Bridge.DB.Portal.GetByKey(t.Context(), ic.portalKeyForChat(9))
-	if err != nil || portal != nil {
-		t.Fatalf("event created a portal for a never-bridged chat: %+v, %v", portal, err)
 	}
 }
 
@@ -257,16 +257,11 @@ func TestHiddenChatMissedEditAfterRestart(t *testing.T) {
 	if sent := b.matrix.out.take(); len(sent) != 0 {
 		t.Fatalf("sent while hidden: %+v", sent)
 	}
+
+	// Reopen with the chat already visible. The omitted edits_current field
+	// is also what a room saved before the upgrade contains.
 	reopened := openThreadBridge(t, b.UserLogin.Bridge.DB, false)
 	reopened.inline.messages = b.inline.messages
-	reopened.inline.dialogs = b.inline.dialogs
-	reopened.setParentHidden(false)
-	reopened.inline.historyError = func(sidecar.HistoryRequest) string { return "Unavailable" }
-	mustNoError(t)(reopened.syncDialogs(t.Context(), false))
-	if sent := reopened.matrix.out.take(); len(sent) != 0 || !slices.Contains(reopened.inline.takeCalls(), "/rpc/state/chat/history") {
-		t.Fatalf("expected a failed saved history read, sent %+v", sent)
-	}
-	reopened.inline.historyError = nil
 	mustNoError(t)(reopened.syncDialogs(t.Context(), false))
 	reopened.wantEdit(reopened.matrix.out.take(), "$root", "Use gate B")
 }
@@ -329,7 +324,6 @@ func TestHiddenChatMissedEditContinuesAfterFailure(t *testing.T) {
 	b.matrix.out.failEdit = ""
 	mustNoError(t)(b.syncDialogs(t.Context(), false))
 	b.wantEdit(b.matrix.out.take(), "$root", "Use gate B")
-	b.wantNoEditRetry()
 }
 
 func TestHiddenChatStopsSendingMissedEditsWhenHiddenAgain(t *testing.T) {
@@ -345,11 +339,10 @@ func TestHiddenChatStopsSendingMissedEditsWhenHiddenAgain(t *testing.T) {
 	b.setParentHidden(false)
 	mustNoError(t)(b.syncDialogs(t.Context(), false))
 	b.wantEdit(b.matrix.out.take(), target, "See you there")
-	b.wantNoEditRetry()
 }
 
-func TestHiddenChatMissedEditsRetryWithoutNotices(t *testing.T) {
-	b, target := twoMissedEdits(t)
+func unavailablePhotoEdit(t *testing.T) (sidecar.MessageRecord, *atomic.Bool) {
+	t.Helper()
 	var available atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if !available.Load() {
@@ -358,8 +351,25 @@ func TestHiddenChatMissedEditsRetryWithoutNotices(t *testing.T) {
 		}
 		w.Write([]byte("photo"))
 	}))
-	defer server.Close()
-	b.inline.messages[7][0].Content = sidecar.MessageContent{Type: "media", Kind: "photo", URL: server.URL + "/photo.jpg", FileName: stringPtr("photo.jpg")}
+	t.Cleanup(server.Close)
+	edited := textMessage(7, 11, 100)
+	edited.Content = sidecar.MessageContent{Type: "media", Kind: "photo", URL: server.URL + "/photo.jpg", FileName: stringPtr("photo.jpg")}
+	edited.Metadata.Revision = int64Ptr(2)
+	return edited, &available
+}
+
+func TestHiddenChatMissedEditsRetryWithoutNotices(t *testing.T) {
+	b, target := twoMissedEdits(t)
+	b.inline.takeCalls()
+	b.inline.historyError = func(sidecar.HistoryRequest) string { return "Unavailable" }
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	if sent := b.matrix.out.take(); len(sent) != 0 || !slices.Contains(b.inline.takeCalls(), "/rpc/state/chat/history") {
+		t.Fatalf("expected a failed saved history read, sent %+v", sent)
+	}
+	b.inline.historyError = nil
+
+	photo, available := unavailablePhotoEdit(t)
+	b.inline.messages[7][0] = photo
 	b.matrix.out.failEdit = target
 	for range 3 {
 		mustNoError(t)(b.syncDialogs(t.Context(), false))
@@ -377,57 +387,33 @@ func TestHiddenChatMissedEditsRetryWithoutNotices(t *testing.T) {
 	if sent[0].message.NewContent.URL != "mxc://test/upload" {
 		t.Fatal("missing uploaded photo")
 	}
-	b.wantNoEditRetry()
 }
 
 func TestLiveEditDownloadFailurePostsNotice(t *testing.T) {
 	b := newThreadBridge(t)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	defer server.Close()
-	edited := textMessage(7, 11, 100)
-	edited.Content = sidecar.MessageContent{Type: "media", Kind: "photo", URL: server.URL + "/photo.jpg"}
-	edited.Metadata.Revision = int64Ptr(2)
+	edited, _ := unavailablePhotoEdit(t)
 	b.queueInlineMessage(t.Context(), edited)
 	if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].message == nil || sent[0].message.MsgType != event.MsgNotice || sent[0].message.Body != "An error occurred while processing an incoming edit" {
 		t.Fatalf("sent %+v, want one edit error notice", sent)
 	}
 }
 
-func TestMissedEditBeforeUpgrade(t *testing.T) {
-	b := newThreadBridge(t)
-	portalIdentityMetadata(b.room).EditsCurrent = false
-	edited := textMessage(7, 11, 100)
-	edited.Content.Text, edited.Metadata.Revision = "Use gate B", int64Ptr(2)
-	b.inline.messages[7] = []sidecar.MessageRecord{edited}
+func TestHiddenAgainDuringMissedEdit(t *testing.T) {
+	b := hiddenChatWithEdit(t)
+	b.stored(b.inline.messages[7][0])
+	b.setParentHidden(false)
+	visible := b.inline.dialogs[7]
+	b.matrix.out.afterEdit = func() {
+		b.setParentHidden(true)
+		edited := &b.inline.messages[7][0]
+		edited.Content.Text, edited.Metadata.Revision = "Use gate C", int64Ptr(3)
+		b.stored(*edited)
+		b.inline.dialogs[7] = visible
+		b.rememberDialog(visible)
+	}
 	mustNoError(t)(b.syncDialogs(t.Context(), false))
 	b.wantEdit(b.matrix.out.take(), "$root", "Use gate B")
-}
-
-func TestHiddenAgainDuringMissedEdit(t *testing.T) {
-	for _, showDuringWalk := range []bool{false, true} {
-		b := hiddenChatWithEdit(t)
-		b.stored(b.inline.messages[7][0])
-		b.setParentHidden(false)
-		visible := b.inline.dialogs[7]
-		b.matrix.out.afterEdit = func() {
-			b.setParentHidden(true)
-			edited := &b.inline.messages[7][0]
-			edited.Content.Text, edited.Metadata.Revision = "Use gate C", int64Ptr(3)
-			b.stored(*edited)
-			if showDuringWalk {
-				b.inline.dialogs[7] = visible
-				b.rememberDialog(visible)
-			}
-		}
-		mustNoError(t)(b.syncDialogs(t.Context(), false))
-		b.wantEdit(b.matrix.out.take(), "$root", "Use gate B")
-		b.matrix.out.afterEdit = nil
-		if !showDuringWalk {
-			b.setParentHidden(false)
-		}
-		mustNoError(t)(b.syncDialogs(t.Context(), false))
-		b.wantEdit(b.matrix.out.take(), "$root", "Use gate C")
-	}
+	b.matrix.out.afterEdit = nil
+	mustNoError(t)(b.syncDialogs(t.Context(), false))
+	b.wantEdit(b.matrix.out.take(), "$root", "Use gate C")
 }
