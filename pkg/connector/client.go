@@ -4013,7 +4013,8 @@ func convertInlineMessageEdit(ctx context.Context, portal *bridgev2.Portal, inte
 	if portal == nil || existing[0].Room != portal.PortalKey || existing[0].ID != makeMessageID(data.ChatID, data.MessageID) || (existing[0].ThreadRoot == "" && portalChatID(portal.PortalKey) != data.ChatID) {
 		return nil, fmt.Errorf("Inline edit target belongs to another chat or login")
 	}
-	if metadata, ok := existing[0].Metadata.(*MessageMetadata); ok && inlineRevisionIsStale(metadata, data) {
+	metadata, _ := existing[0].Metadata.(*MessageMetadata)
+	if metadata != nil && inlineRevisionIsStale(metadata, data) {
 		return &bridgev2.ConvertedEdit{}, nil
 	}
 	converted := reuseInlineMedia(existing[0], data)
@@ -4034,7 +4035,19 @@ func convertInlineMessageEdit(ctx context.Context, portal *bridgev2.Portal, inte
 	applyInlineLinkPreviews(ctx, portal, intent, converted, data.Metadata.Attachments)
 	fitInlineTextForMatrix(converted)
 	setInlineMessageFingerprint(converted, data)
-	return &bridgev2.ConvertedEdit{ModifiedParts: []*bridgev2.ConvertedEditPart{converted.Parts[0].ToEditPart(existing[0])}}, nil
+	// Compare mentions before ToEditPart overwrites the saved content.
+	var added *event.Mentions
+	if mentions := converted.Parts[0].Content.Mentions; metadata != nil && metadata.MatrixContent != nil && mentions != nil {
+		added = &event.Mentions{}
+		for _, userID := range mentions.UserIDs {
+			if !metadata.MatrixContent.Mentions.Has(userID) {
+				added.Add(userID)
+			}
+		}
+	}
+	part := converted.Parts[0].ToEditPart(existing[0])
+	part.NewMentions = added
+	return &bridgev2.ConvertedEdit{ModifiedParts: []*bridgev2.ConvertedEditPart{part}}, nil
 }
 
 func setInlineMessageFingerprint(converted *bridgev2.ConvertedMessage, data sidecar.MessageRecord) {

@@ -215,7 +215,8 @@ Supported formatting includes bold, italic, underline, strikethrough, code,
 preformatted text and safe links. Supported user mentions retain verified
 identity; unknown identities remain readable text. When Inline says a message
 mentions the logged-in user (a group mention, for one), the Matrix event
-mentions them too, never `@room`. A link to another Inline chat links to its
+mentions them too, never `@room`, and edits only notify them if the saved
+message didn't already mention them. A link to another Inline chat links to its
 room when that chat is bridged for the login. A link to an already bridged
 message in the same room opens it on the other side, keeping its label. Other
 Matrix message links are sent unchanged. Other `inline://` message links show as

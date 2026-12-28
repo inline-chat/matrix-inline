@@ -107,6 +107,42 @@ func TestInlineMentionsDoNotEscalateBroadcastOrUnknownIdentities(t *testing.T) {
 	}
 }
 
+func TestInlineEditOnlyNotifiesNewMentions(t *testing.T) {
+	br, login, _ := testBridgeLogin(t)
+	portal := testPortal("7")
+	portal.Bridge, portal.Receiver = br, login.ID
+	mentioned := true
+	source := sidecar.MessageRecord{
+		ChatID: 7, MessageID: 11, SenderID: 43,
+		Content:  sidecar.MessageContent{Type: "text", Text: "Please review @team"},
+		Metadata: sidecar.MessageMetadata{Mentioned: &mentioned},
+	}
+	for _, test := range []struct {
+		name     string
+		previous *event.MessageEventContent
+		notify   bool
+	}{
+		{"added", &event.MessageEventContent{Body: "Please review"}, true},
+		{"retained", &event.MessageEventContent{Body: "@team", Mentions: &event.Mentions{UserIDs: []id.UserID{login.UserMXID}}}, false},
+		{"no saved content", nil, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			row := &database.Message{ID: makeMessageID(7, 11), Room: portal.PortalKey, Metadata: &MessageMetadata{MatrixContent: test.previous}}
+			edit, err := convertInlineMessageEdit(t.Context(), portal, nil, []*database.Message{row}, source)
+			if err != nil || len(edit.ModifiedParts) != 1 {
+				t.Fatalf("converted edit = %+v, %v", edit, err)
+			}
+			part := edit.ModifiedParts[0]
+			if !part.Content.Mentions.Has(login.UserMXID) {
+				t.Fatalf("edited content mentions = %+v", part.Content.Mentions)
+			}
+			if part.NewMentions.Has(login.UserMXID) != test.notify {
+				t.Fatalf("new mentions = %+v, want notify %v", part.NewMentions, test.notify)
+			}
+		})
+	}
+}
+
 func TestFormattingOnlyEditAndStaleSourceRevision(t *testing.T) {
 	portal := testPortal("7")
 	original := sidecar.MessageRecord{ChatID: 7, MessageID: 11, SenderID: 42, Content: sidecar.MessageContent{Type: "text", Text: "same"}, Metadata: sidecar.MessageMetadata{Revision: fidelityInt(3), EditTimestamp: fidelityInt(100)}}
