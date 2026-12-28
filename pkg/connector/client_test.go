@@ -634,8 +634,8 @@ func (i *membershipIntent) EnsureJoined(_ context.Context, room id.RoomID, _ ...
 }
 
 func TestMatrixGroupMemberRemoval(t *testing.T) {
-	const design = "Nothing changed in Inline. Ava is here through the group Design. Remove them from the group in Inline. This room may still list them afterwards. Remove them here again only if Inline still lists them as a direct participant in this thread."
-	const both = "Nothing changed in Inline. Ava is here through the groups Design, Research. Remove them from those groups in Inline. This room may still list them afterwards. Remove them here again only if Inline still lists them as a direct participant in this thread."
+	const design = "Nothing changed in Inline. Ava is here through the group \"Design\". Remove them from the group in Inline. This room may still list them afterwards. Remove them here again only if Inline still lists them as a direct participant in this thread."
+	const both = "Nothing changed in Inline. Ava is here through the groups \"Design\", \"Research\". Remove them from those groups in Inline. This room may still list them afterwards. Remove them here again only if Inline still lists them as a direct participant in this thread."
 	const denied = "You don't have permission to do that in this Inline chat."
 	for _, tc := range []struct {
 		name    string
