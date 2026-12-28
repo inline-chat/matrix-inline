@@ -3,14 +3,13 @@ package connector
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/inline-chat/matrix-inline/pkg/sidecar"
+	"go.mau.fi/util/exslices"
 	"maunium.net/go/mautrix/bridgev2"
-	"maunium.net/go/mautrix/bridgev2/networkid"
 )
 
 const inlineDirectoryLimit uint32 = 50
@@ -99,25 +98,16 @@ func (ic *InlineClient) SearchUsers(ctx context.Context, query string) ([]*bridg
 		return nil, inlineRespError(fmt.Errorf("Inline people search failed: %w", err))
 	}
 	// Only source-account results are exposed. The shared ghost cache is never a directory.
-	unique := make(map[int64]sidecar.UserRecord)
-	for _, user := range page.Users {
-		if user.UserID > 0 {
-			unique[user.UserID] = user
+	users := exslices.DeduplicateUnsortedFunc(page.Users, func(user sidecar.UserRecord) int64 {
+		return user.UserID
+	})
+	result := make([]*bridgev2.ResolveIdentifierResponse, 0, len(users))
+	for _, user := range users {
+		if user.UserID <= 0 {
+			continue
 		}
-	}
-	ids := make([]int64, 0, len(unique))
-	for userID := range unique {
-		ids = append(ids, userID)
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	if len(ids) > int(inlineDirectoryLimit) {
-		ids = ids[:inlineDirectoryLimit]
-	}
-	result := make([]*bridgev2.ResolveIdentifierResponse, 0, len(ids))
-	for _, userID := range ids {
-		user := unique[userID]
 		ic.cacheUsers([]sidecar.UserRecord{user})
-		result = append(result, &bridgev2.ResolveIdentifierResponse{UserID: networkid.UserID(strconv.FormatInt(userID, 10)), UserInfo: ic.userInfoFromRecord(user)})
+		result = append(result, &bridgev2.ResolveIdentifierResponse{UserID: makeUserID(strconv.FormatInt(user.UserID, 10)), UserInfo: ic.userInfoFromRecord(user)})
 	}
 	return result, nil
 }
