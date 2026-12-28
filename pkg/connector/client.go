@@ -1378,10 +1378,6 @@ func (ic *InlineClient) hasMatrixCopy(ctx context.Context, chatID int64) (bool, 
 	if hasRoom, err := ic.hasMatrixRoom(ctx, chatID); err != nil || hasRoom || !ic.bridgeReady() {
 		return hasRoom, err
 	}
-	return ic.hasBridgedMessages(ctx, chatID)
-}
-
-func (ic *InlineClient) hasBridgedMessages(ctx context.Context, chatID int64) (bool, error) {
 	var found bool
 	err := ic.UserLogin.Bridge.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 `+chatMessageFilter+`)`,
 		ic.chatMessageArgs(chatID)...).Scan(&found)
