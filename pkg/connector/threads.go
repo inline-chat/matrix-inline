@@ -509,6 +509,25 @@ func (ic *InlineClient) reconcileLiveReplies(ctx context.Context, chatID int64, 
 	if err != nil {
 		return err
 	}
+	return ic.walkLiveReplies(ctx, chatID, ids, func(settled []int64, live map[int64]sidecar.MessageRecord) error {
+		for _, id := range settled {
+			var err error
+			if msg, ok := live[id]; !ok {
+				err = eventHandlingResultError("reconciled reply delete", ic.queueInlineMessageDelete(ctx, chatID, id))
+			} else if project {
+				err = eventHandlingResultError("reconciled reply", ic.queueInlineMessage(ctx, msg))
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// walkLiveReplies pages through live history until it has settled the sorted
+// ids, newest first. A refusal leaves the rest unsettled.
+func (ic *InlineClient) walkLiveReplies(ctx context.Context, chatID int64, ids []int64, visit func([]int64, map[int64]sidecar.MessageRecord) error) error {
 	limit := uint32(reconciliationPageLimit)
 	for len(ids) > 0 {
 		high := ids[len(ids)-1]
@@ -538,15 +557,8 @@ func (ic *InlineClient) reconcileLiveReplies(ctx context.Context, chatID int64, 
 		if page.HasMore {
 			start, _ = slices.BinarySearch(ids, oldest)
 		}
-		for _, id := range ids[start:] {
-			if msg, ok := live[id]; !ok {
-				err = eventHandlingResultError("reconciled reply delete", ic.queueInlineMessageDelete(ctx, chatID, id))
-			} else if project {
-				err = eventHandlingResultError("reconciled reply", ic.queueInlineMessage(ctx, msg))
-			}
-			if err != nil {
-				return err
-			}
+		if err := visit(ids[start:], live); err != nil {
+			return err
 		}
 		ids = ids[:start]
 	}

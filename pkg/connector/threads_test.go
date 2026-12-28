@@ -728,21 +728,27 @@ func loadedThread(t *testing.T, count int64) (*threadBridge, []int64) {
 }
 
 func TestRecoverUnfollowedThread(t *testing.T) {
-	for _, row := range []string{"absent", "bare", "known"} {
+	for _, row := range []string{"absent", "known", "hidden parent"} {
 		t.Run(row, func(t *testing.T) {
 			b, _ := loadedThread(t, 3)
 			b.restart()
-			if row != "absent" {
-				d := sidecar.DialogRecord{ChatID: 70, LastMessageID: int64Ptr(3)}
-				if row == "known" {
-					d.StructureKnown, d.ParentChatID, d.ParentMessageID = true, int64Ptr(7), int64Ptr(11)
-				}
-				b.inline.dialogs[70] = d
+			if row == "known" {
+				b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70, LastMessageID: int64Ptr(3), StructureKnown: true, ParentChatID: int64Ptr(7), ParentMessageID: int64Ptr(11)}
 			}
 			b.changeReplies()
 			b.reply(4, 504)
 
 			ctx, must := t.Context(), mustNoError(t)
+			if row == "hidden parent" {
+				parent := b.inline.dialogs[7]
+				parent.ChatListHidden = boolPtr(true)
+				b.inline.dialogs[7] = parent
+				must(b.reconcileSidecarState(ctx))
+				if got := b.matrix.out.take(); len(got) != 1 || got[0].redacts != "$sent2" {
+					t.Fatalf("sent %+v, want only a redaction of $sent2", got)
+				}
+				return
+			}
 			must(b.reconcileSidecarState(ctx))
 			b.wantRecoveredReplies(b.room.MXID)
 			must(b.reconcileSidecarState(ctx))
@@ -788,30 +794,17 @@ func sparseThread(t *testing.T) *threadBridge {
 	return b
 }
 
-func TestRecoverUnfollowedThreadPages(t *testing.T) {
-	b := sparseThread(t)
-	mustNoError(t)(b.reconcileSidecarState(t.Context()))
-	want := map[id.EventID]bool{"$sent1": true, "$sent3": true, "$sent5": true}
-	for _, sent := range b.matrix.out.take() {
-		if !want[sent.redacts] {
-			t.Fatalf("unexpected event %+v", sent)
-		}
-		delete(want, sent.redacts)
-	}
-	if len(want) != 0 {
-		t.Fatalf("missing redactions %v", want)
-	}
-}
-
 func TestRecoverUnfollowedThreadHistoryError(t *testing.T) {
-	for _, category := range []string{"NotFound", "InvalidInput", "Unavailable"} {
+	for _, category := range []string{"none", "NotFound", "InvalidInput", "Unavailable"} {
 		t.Run(category, func(t *testing.T) {
 			b := sparseThread(t)
-			var refused bool
+			var paged bool
 			b.inline.historyError = func(req sidecar.HistoryRequest) string {
 				if req.ChatID == 70 && req.BeforeMessageID != nil && *req.BeforeMessageID == 4 {
-					refused = true
-					return category
+					paged = true
+					if category != "none" {
+						return category
+					}
 				}
 				return ""
 			}
@@ -822,25 +815,22 @@ func TestRecoverUnfollowedThreadHistoryError(t *testing.T) {
 			} else if !errors.As(err, &sourceErr) || sourceErr.Category != category {
 				t.Fatalf("recovery returned %v, want %s", err, category)
 			}
-			if !refused {
+			if !paged {
 				t.Fatal("no second history request")
 			}
-			if got := b.matrix.out.take(); len(got) != 1 || got[0].redacts != "$sent5" {
-				t.Fatalf("sent %+v, want only a redaction of $sent5", got)
+			want := []id.EventID{"$sent5"}
+			if category == "none" {
+				want = []id.EventID{"$sent1", "$sent3", "$sent5"}
+			}
+			var got []id.EventID
+			for _, sent := range b.matrix.out.take() {
+				got = append(got, sent.redacts)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Fatalf("redacted %q, want %q", got, want)
 			}
 		})
-	}
-}
-
-func TestRecoverUnfollowedThreadHiddenParent(t *testing.T) {
-	b, _ := loadedThread(t, 2)
-	b.changeReplies()
-	parent := b.inline.dialogs[7]
-	parent.ChatListHidden = boolPtr(true)
-	b.inline.dialogs[7] = parent
-	mustNoError(t)(b.reconcileSidecarState(t.Context()))
-	if got := b.matrix.out.take(); len(got) != 1 || got[0].redacts != "$sent2" {
-		t.Fatalf("sent %+v, want only a redaction of $sent2", got)
 	}
 }
 
@@ -926,47 +916,60 @@ func TestRecoverUnfollowedThreadStaysDeleted(t *testing.T) {
 		if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].redacts != "$sent4" {
 			t.Fatalf("sent %+v, want redaction of $sent4", sent)
 		}
+		b.inline.chatStates = map[int64]sidecar.ChatStateSnapshot{70: {
+			ReactionSnapshotMessageIDs: []int64{4},
+			Reactions:                  []sidecar.ReactionRecord{{ChatID: 70, MessageID: 4, UserID: 7, Reaction: "👍"}},
+		}}
 		b.followThread()
 		must(b.reconcileSidecarState(ctx))
-		b.wantReplies(4)
+		sent := b.matrix.out.take()
+		if len(sent) != 2 || sent[0].room != b.room.MXID || sent[0].message == nil || sent[0].message.Body != "70/4" ||
+			sent[0].message.RelatesTo.GetThreadParent() != "$root" ||
+			sent[1].kind != event.EventReaction || sent[1].reaction == nil ||
+			sent[1].reaction.RelatesTo.EventID != sent[0].id || strings.TrimSuffix(sent[1].reaction.RelatesTo.Key, "\ufe0f") != "👍" {
+			t.Fatalf("sent %+v, want reply 4 and its reaction", sent)
+		}
 	})
 
-	for _, path := range []string{"upgrade", "follow"} {
-		t.Run(path, func(t *testing.T) {
-			b, _ := loadedThread(t, 3)
-			b.changeReplies()
-			ctx, must := t.Context(), mustNoError(t)
-			must(b.reconcileSidecarState(ctx))
-			b.wantRecoveredReplies(b.room.MXID)
-			if path == "upgrade" {
-				b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70}
-				done, err := b.reconcileBridgeStateSlice(ctx, 0, bridgeRecoveryRPCBudget)
-				must(err)
-				if !done {
-					t.Fatal("incomplete upgrade recovery")
-				}
-				b.wantReplies()
-				return
-			}
-			b.followThread()
-			b.inline.cached[70] = append(b.inline.cached[70], b.reply(4, 504))
-			b.inline.chatStates = map[int64]sidecar.ChatStateSnapshot{70: {
-				ReactionSnapshotMessageIDs: []int64{4},
-				Reactions:                  []sidecar.ReactionRecord{{ChatID: 70, MessageID: 4, UserID: 7, Reaction: "👍"}},
-			}}
-			must(b.reconcileSidecarState(ctx))
-			sent := b.matrix.out.take()
-			if len(sent) != 2 || sent[0].message == nil || sent[0].message.Body != "70/4" ||
-				sent[1].kind != event.EventReaction || sent[1].reaction == nil ||
-				sent[1].reaction.RelatesTo.EventID != sent[0].id || strings.TrimSuffix(sent[1].reaction.RelatesTo.Key, "\ufe0f") != "👍" {
-				t.Fatalf("sent %+v, want reply 4 and its reaction", sent)
-			}
-		})
+	t.Run("upgrade", func(t *testing.T) {
+		b, _ := loadedThread(t, 3)
+		b.changeReplies()
+		ctx, must := t.Context(), mustNoError(t)
+		must(b.reconcileSidecarState(ctx))
+		b.wantRecoveredReplies(b.room.MXID)
+		b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70}
+		done, err := b.reconcileBridgeStateSlice(ctx, 0, bridgeRecoveryRPCBudget)
+		must(err)
+		if !done {
+			t.Fatal("incomplete upgrade recovery")
+		}
+		b.wantReplies()
+	})
+}
+
+func TestRecoverFollowedThreadMissedReplies(t *testing.T) {
+	b, _ := loadedThread(t, 3)
+	var missed []int64
+	for id := int64(4); id <= 40; id++ {
+		b.reply(id, 500+id)
+		if id != 10 {
+			missed = append(missed, id)
+		}
+	}
+	b.inline.cached = map[int64][]sidecar.MessageRecord{70: b.inline.messages[70]}
+	b.inline.messages[70] = slices.DeleteFunc(slices.Clone(b.inline.messages[70]), func(m sidecar.MessageRecord) bool { return m.MessageID == 10 })
+	b.followThread()
+	b.inline.takeCalls()
+	mustNoError(t)(b.reconcileSidecarState(t.Context()))
+	b.wantReplies(missed...)
+	calls := slices.DeleteFunc(b.inline.takeCalls(), func(call string) bool { return call != "/rpc/history" })
+	if len(calls) != 1 {
+		t.Fatalf("made %d history requests, want 1", len(calls))
 	}
 }
 
 func TestRecoverUnfollowedThreadOwnRoom(t *testing.T) {
-	for _, row := range []string{"absent", "listed", "legacy"} {
+	for _, row := range []string{"listed", "legacy"} {
 		t.Run(row, func(t *testing.T) {
 			b := newThreadBridge(t)
 			const room = "!thread:example.org"

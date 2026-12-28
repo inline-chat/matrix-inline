@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2649,10 +2650,8 @@ func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64
 				return errors.New("cached history returned a foreign chat")
 			}
 		}
-		for _, message := range page.Messages {
-			if err := ic.replayCachedMessage(ctx, message, place.threaded()); err != nil {
-				return err
-			}
+		if err := ic.replayCachedPage(ctx, chatID, page.Messages, place.threaded()); err != nil {
+			return err
 		}
 		after = pageMax
 		if !page.HasMore {
@@ -2662,32 +2661,67 @@ func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64
 	return fmt.Errorf("cached Inline history reconciliation for chat %d exceeded %d pages", chatID, reconciliationMaxPages)
 }
 
-// replayCachedMessage replays one message from the adapter's store, which keeps
-// replies that live history has dropped. A reply that Matrix lacks was removed
-// if the checkpoint covers it. Otherwise it's posted only if Inline still has it.
-func (ic *InlineClient) replayCachedMessage(ctx context.Context, message sidecar.MessageRecord, threaded bool) error {
+// replayCachedPage replays a page of the adapter's store in its stored order.
+func (ic *InlineClient) replayCachedPage(ctx context.Context, chatID int64, messages []sidecar.MessageRecord, threaded bool) error {
 	if threaded {
-		existing, err := ic.bridgedMessage(ctx, makeMessageID(message.ChatID, message.MessageID))
-		if err != nil {
+		var err error
+		if messages, err = ic.currentReplies(ctx, chatID, messages); err != nil {
 			return err
 		}
-		if existing == nil {
-			checkpoint, err := ic.loadHistoryCheckpoint(ctx, message.ChatID)
-			if err != nil || message.MessageID <= checkpoint {
-				return err
-			}
-			live, err := ic.inlineMessage(ctx, message.ChatID, message.MessageID)
-			if err != nil {
-				return err
-			}
-			// live is nil if the message is gone or Inline refuses the thread.
-			if err := sleepWithContext(ctx, startupRPCThrottle); err != nil || live == nil {
-				return err
-			}
-			message = *live
+	}
+	for _, message := range messages {
+		if err := eventHandlingResultError("reconciled message upsert", ic.queueInlineMessage(ctx, message)); err != nil {
+			return err
 		}
 	}
-	return eventHandlingResultError("reconciled message upsert", ic.queueInlineMessage(ctx, message))
+	return nil
+}
+
+// currentReplies filters stored replies, since the store keeps ones that live
+// history has dropped. A reply that Matrix lacks was removed if the checkpoint
+// covers it. Otherwise it's kept only if Inline still has it.
+func (ic *InlineClient) currentReplies(ctx context.Context, chatID int64, stored []sidecar.MessageRecord) ([]sidecar.MessageRecord, error) {
+	checkpoint, err := ic.loadHistoryCheckpoint(ctx, chatID)
+	if err != nil {
+		return nil, err
+	}
+	var missed []int64
+	// lacked holds each reply Matrix lacks, with its live record if any.
+	lacked := map[int64]*sidecar.MessageRecord{}
+	for _, message := range stored {
+		existing, err := ic.bridgedMessage(ctx, makeMessageID(chatID, message.MessageID))
+		if err != nil {
+			return nil, err
+		}
+		if existing != nil {
+			continue
+		}
+		lacked[message.MessageID] = nil
+		if message.MessageID > checkpoint {
+			missed = append(missed, message.MessageID)
+		}
+	}
+	slices.Sort(missed)
+	err = ic.walkLiveReplies(ctx, chatID, missed, func(settled []int64, live map[int64]sidecar.MessageRecord) error {
+		for _, id := range settled {
+			if message, ok := live[id]; ok {
+				lacked[id] = &message
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	replay := make([]sidecar.MessageRecord, 0, len(stored))
+	for _, message := range stored {
+		if live, ok := lacked[message.MessageID]; !ok {
+			replay = append(replay, message)
+		} else if live != nil {
+			replay = append(replay, *live)
+		}
+	}
+	return replay, nil
 }
 
 func cachedHistoryPageMax(messages []sidecar.MessageRecord, previousAfter int64) (int64, error) {
