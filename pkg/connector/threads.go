@@ -464,7 +464,7 @@ func (ic *InlineClient) reconcileUnfollowedThreads(ctx context.Context, dialogs 
 	for _, portal := range portals {
 		chatID := portalChatID(portal.PortalKey)
 		dialog := byChat[chatID]
-		if chatID <= 0 || portal.PortalKey != ic.portalKeyForChat(chatID) || pinDialog(dialog) {
+		if portal.PortalKey != ic.portalKeyForChat(chatID) || pinDialog(dialog) {
 			continue
 		}
 		ids, err := ic.bridgedMessageIDs(ctx, chatID)
@@ -496,7 +496,7 @@ func (ic *InlineClient) bridgedMessageIDs(ctx context.Context, chatID int64) ([]
 	}
 	var replies []int64
 	for _, id := range ids {
-		if chat, msg, err := parseMessageID(id); err == nil && chat == chatID && msg > 0 {
+		if _, msg, err := parseMessageID(id); err == nil {
 			replies = append(replies, msg)
 		}
 	}
@@ -527,8 +527,8 @@ func (ic *InlineClient) reconcileLiveReplies(ctx context.Context, chatID int64, 
 		live := make(map[int64]sidecar.MessageRecord, len(page.Messages))
 		oldest := high
 		for _, msg := range page.Messages {
-			if msg.ChatID != chatID || msg.MessageID <= 0 || msg.MessageID > high {
-				return errors.New("unexpected message in thread history")
+			if msg.ChatID != chatID {
+				return errors.New("thread history returned a foreign message")
 			}
 			oldest = min(oldest, msg.MessageID)
 			live[msg.MessageID] = msg

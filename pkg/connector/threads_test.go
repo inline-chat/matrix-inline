@@ -883,15 +883,8 @@ func (b *threadBridge) followThread() {
 
 func (b *threadBridge) wantNoEvents(stage string) {
 	b.t.Helper()
-	for _, sent := range b.matrix.out.take() {
-		switch {
-		case sent.message != nil:
-			b.t.Errorf("%s posted %q as %s, want no events", stage, sent.message.Body, sent.id)
-		case sent.redacts != "":
-			b.t.Errorf("%s redacted %s, want no events", stage, sent.redacts)
-		default:
-			b.t.Errorf("%s sent %s, want no events", stage, sent.kind.Type)
-		}
+	if sent := b.matrix.out.take(); len(sent) != 0 {
+		b.t.Errorf("%s sent %+v, want no events", stage, sent)
 	}
 }
 

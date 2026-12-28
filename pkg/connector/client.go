@@ -2618,25 +2618,10 @@ func (ic *InlineClient) fetchAllDialogsForReconciliation(ctx context.Context, af
 }
 
 func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64) error {
-	// Live history leaves deleted replies in the adapter cache. Below the
-	// delivery checkpoint a missing Matrix mapping means we removed it.
-	var checkpoint int64
-	var threaded bool
-	if ic.bridgeReady() {
-		portal, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, ic.portalKeyForChat(chatID))
-		if err != nil {
-			return err
-		}
-		dialog, _ := ic.cachedDialog(chatID)
-		if thread, _ := knownReplyThread(chatID, dialog, portal); thread != nil {
-			threaded = true
-			checkpoint, err = ic.loadHistoryCheckpoint(ctx, chatID)
-			if err != nil {
-				return err
-			}
-		}
+	place, _, err := ic.savedThreadPlace(ctx, chatID)
+	if err != nil {
+		return err
 	}
-
 	limit := uint32(reconciliationPageLimit)
 	after := int64(0)
 	for pageIndex := 0; pageIndex < reconciliationMaxPages; pageIndex++ {
@@ -2665,7 +2650,7 @@ func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64
 			}
 		}
 		for _, message := range page.Messages {
-			if err := ic.replayCachedMessage(ctx, message, threaded, checkpoint); err != nil {
+			if err := ic.replayCachedMessage(ctx, message, place.threaded()); err != nil {
 				return err
 			}
 		}
@@ -2677,18 +2662,19 @@ func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64
 	return fmt.Errorf("cached Inline history reconciliation for chat %d exceeded %d pages", chatID, reconciliationMaxPages)
 }
 
-// replayCachedMessage replays one message from the adapter's store. A reply
-// thread's message that Matrix lacks is posted only if Inline still has it.
-func (ic *InlineClient) replayCachedMessage(ctx context.Context, message sidecar.MessageRecord, threaded bool, checkpoint int64) error {
+// replayCachedMessage replays one message from the adapter's store, which keeps
+// replies that live history has dropped. A reply that Matrix lacks was removed
+// if the checkpoint covers it. Otherwise it's posted only if Inline still has it.
+func (ic *InlineClient) replayCachedMessage(ctx context.Context, message sidecar.MessageRecord, threaded bool) error {
 	if threaded {
 		existing, err := ic.bridgedMessage(ctx, makeMessageID(message.ChatID, message.MessageID))
 		if err != nil {
 			return err
 		}
 		if existing == nil {
-			// Up to the checkpoint Matrix had it, so we removed it.
-			if message.MessageID <= checkpoint {
-				return nil
+			checkpoint, err := ic.loadHistoryCheckpoint(ctx, message.ChatID)
+			if err != nil || message.MessageID <= checkpoint {
+				return err
 			}
 			live, err := ic.inlineMessage(ctx, message.ChatID, message.MessageID)
 			if err != nil {
