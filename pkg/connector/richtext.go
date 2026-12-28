@@ -131,21 +131,41 @@ var superscript = map[rune]rune{
 	'0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴',
 	'5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹',
 	'+': '⁺', '-': '⁻', '−': '⁻', '=': '⁼', '(': '⁽', ')': '⁾',
+	' ': ' ', '™': '™', '®': '®',
+	'⁰': '⁰', '¹': '¹', '²': '²', '³': '³', '⁴': '⁴',
+	'⁵': '⁵', '⁶': '⁶', '⁷': '⁷', '⁸': '⁸', '⁹': '⁹',
+	'⁺': '⁺', '⁻': '⁻', '⁼': '⁼', '⁽': '⁽', '⁾': '⁾',
 }
 
-// Check the whole exponent before rewriting any part of it, even across formatting.
-func rewriteSuperscript(node *xhtml.Node) bool {
+// Choose one representation for the whole exponent, even across formatting.
+func superscriptPrefix(node *xhtml.Node) (prefix string, raise bool) {
+	var text strings.Builder
+	raise = true
 	for child := range node.Descendants() {
-		if child.Type == xhtml.TextNode && strings.ContainsFunc(child.Data, func(r rune) bool { return superscript[r] == 0 }) {
-			return false
+		// The walker renders image labels and nested powers independently.
+		if child.DataAtom == atom.Img || child.DataAtom == atom.Sup {
+			return "^(", false
 		}
-	}
-	for child := range node.Descendants() {
 		if child.Type == xhtml.TextNode {
-			child.Data = strings.Map(func(r rune) rune { return superscript[r] }, child.Data)
+			text.WriteString(child.Data)
+			if strings.ContainsFunc(child.Data, func(r rune) bool { return superscript[r] == 0 }) {
+				raise = false
+			}
 		}
 	}
-	return true
+	if raise {
+		return "", true
+	}
+	value := strings.TrimSpace(text.String())
+	switch value {
+	case "st", "nd", "rd", "th":
+		return "", false
+	}
+	first, size := utf8.DecodeRuneInString(value)
+	if size == len(value) || strings.ContainsRune("([{", first) {
+		return "^", false
+	}
+	return "^(", false
 }
 
 // matrixTextToInline walks the Matrix HTML tree directly. Markdown is not an
@@ -159,6 +179,7 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 	if caption {
 		text = content.GetCaption()
 	}
+	raiseText := false
 	nodes := []*xhtml.Node{{Type: xhtml.TextNode, Data: text}}
 	if content.Format == event.FormatHTML && content.FormattedBody != "" && (!caption || text != "") {
 		if len(content.FormattedBody) > 1<<20 {
@@ -195,6 +216,10 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 			return fmt.Errorf("Matrix formatted text nesting is too deep")
 		}
 		if node.Type == xhtml.TextNode {
+			if raiseText {
+				write(strings.Map(func(r rune) rune { return superscript[r] }, node.Data))
+				return nil
+			}
 			if node.Parent != nil && !inPre {
 				switch node.Parent.Data {
 				case "table", "thead", "tbody", "tfoot", "tr", "colgroup":
@@ -298,8 +323,15 @@ func matrixTextToInline(content *event.MessageEventContent, caption bool, resolv
 		case "blockquote":
 			entity.Kind = "TYPE_BLOCKQUOTE"
 		case "sup":
-			if !rewriteSuperscript(node) {
-				write("^")
+			prefix, raise := superscriptPrefix(node)
+			if raise {
+				raiseText = true
+				defer func() { raiseText = false }()
+			} else {
+				write(prefix)
+				if prefix == "^(" {
+					defer write(")")
+				}
 			}
 		case "b", "strong":
 			entity.Kind = "TYPE_BOLD"

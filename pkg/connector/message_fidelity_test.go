@@ -410,12 +410,24 @@ func TestMatrixSuperscriptsReachInline(t *testing.T) {
 		{`CO<sub>2</sub>`, "CO2", "CO2"},
 		{`2<sup>n</sup>`, "2^n", "2^n"},
 		{`2<sup><b>1</b>0</sup>`, "2^10", "2¹⁰"},
-		{`2<sup>2<i>n</i></sup>`, "2^2n", "2^2n"},
+		{`2<sup>2<i>n</i></sup>`, "2^2n", "2^(2n)"},
+		{`2<sup>n+1</sup>`, "2^(n+1)", "2^(n+1)"},
+		{`note<sup>[1]</sup>`, "note[1]", "note^[1]"},
+		{`m<sup>²</sup> Acme<sup>™</sup>`, "m² Acme™", "m² Acme™"},
+		{`1<sup>st</sup> 2<sup>nd</sup> 3<sup>rd</sup> 4<sup>th</sup>`, "1st 2nd 3rd 4th", "1st 2nd 3rd 4th"},
+		{`2<sup>2<sup>3</sup></sup>`, "2^(2^3)", "2^(2³)"},
+		{`2<sup><img alt="10"></sup>`, "2^10", "2^(10)"},
+		{`2<sup>1<img alt="0"></sup>`, "2^10", "2^(10)"},
+		{`2<sup></sup> rows`, "2 rows", "2 rows"},
+		{`2<sup> 1 0 </sup>rows`, "2 1 0 rows", "2 ¹ ⁰ rows"},
 	} {
 		content := &event.MessageEventContent{MsgType: event.MsgText, Body: tc.body, Format: event.FormatHTML, FormattedBody: tc.html}
-		text, _, err := matrixTextToInline(content, false, nil, nil)
+		text, entities, err := matrixTextToInline(content, false, nil, nil)
 		if err != nil || text != tc.want {
 			t.Errorf("%s => %q (want %q), err=%v", tc.html, text, tc.want, err)
+		}
+		if strings.Contains(tc.html, "<b>") && (len(entities) != 1 || entities[0].Kind != "TYPE_BOLD" || entities[0].Offset != 1 || entities[0].Length != 1) {
+			t.Errorf("bold exponent digit: %+v", entities)
 		}
 	}
 }
