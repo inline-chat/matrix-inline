@@ -65,8 +65,9 @@ a demotion. A room admin must review grants made before this upgrade, when the
 bridge didn't record who it promoted.
 
 In group chats, logged-in users get one Matrix power level above the room
-default (normally 1), enough to rename the room and remove ordinary members.
-Existing rooms get this at their next sync, hidden ones once bridged again.
+default (normally 1), enough to rename the room and remove ordinary members. A
+login muted by hand (a level below 0) stays muted. Existing rooms get this at
+their next sync, hidden ones once bridged again or when a workspace role changes.
 Syncs also reset hand-set levels for renaming and removing. A room where that
 level would also allow bans or other room settings keeps its levels. Workspace
 admins and owners listed as participants are at 50, so remove them in Inline.
