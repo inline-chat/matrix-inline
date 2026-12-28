@@ -211,6 +211,8 @@ cannot clear its parent room.
 
 ## Rich messages, edits and media
 
+Matrix `/me` messages and edits arrive in Inline as normal text.
+
 Supported formatting includes bold, italic, underline, strikethrough, code,
 preformatted text and safe links. Supported user mentions retain verified
 identity; unknown identities remain readable text. When Inline says a message

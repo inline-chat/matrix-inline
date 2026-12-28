@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -453,5 +454,33 @@ func TestMatrixTableAndEmojiSentToInline(t *testing.T) {
 	mustNoError(t)(err)
 	if len(b.inline.sends) != 1 || b.inline.sends[0].Text != "Build :failed:\nMon\tTue\n1\t20" {
 		t.Fatalf("sent %+v", b.inline.sends)
+	}
+}
+
+func TestMatrixEmotesSentToInline(t *testing.T) {
+	b := newThreadBridge(t)
+	msg := b.matrixReply("$wave", nil)
+	msg.ThreadRoot, msg.Content.RelatesTo = nil, nil
+	msg.Content.MsgType, msg.Content.Body = event.MsgEmote, "👋 waves @alice"
+	msg.Content.Format, msg.Content.FormattedBody = event.FormatHTML, "👋 <b>waves</b> @alice"
+	resp, err := b.HandleMatrixMessage(t.Context(), msg)
+	mustNoError(t)(err)
+	want := []sidecar.MessageEntityRecord{{Kind: "TYPE_BOLD", Offset: 3, Length: 5}}
+	if len(b.inline.sends) != 1 || b.inline.sends[0].Text != "👋 waves @alice" || !slices.Equal(b.inline.sends[0].Entities, want) {
+		t.Fatalf("sent %+v", b.inline.sends)
+	}
+	if resp.DB.Metadata.(*MessageMetadata).MediaHandled {
+		t.Fatal("text marked as media")
+	}
+}
+
+func TestMatrixEmoteEditSentToInline(t *testing.T) {
+	b := newThreadBridge(t)
+	edit := b.matrixReply("$edit", nil)
+	edit.Content = &event.MessageEventContent{MsgType: event.MsgEmote, Body: "smiles"}
+	edit.ThreadRoot.Metadata = &MessageMetadata{MatrixContent: &event.MessageEventContent{MsgType: event.MsgEmote, Body: "waves"}}
+	mustNoError(t)(b.HandleMatrixEdit(t.Context(), &bridgev2.MatrixEdit{MatrixEventBase: edit.MatrixEventBase, EditTarget: edit.ThreadRoot}))
+	if len(b.inline.edits) != 1 || b.inline.edits[0].Text != "smiles" || len(b.inline.edits[0].Entities) != 0 {
+		t.Fatalf("edits = %+v", b.inline.edits)
 	}
 }
