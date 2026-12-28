@@ -35,8 +35,10 @@ func TestDockerRegistrationFromConfig(t *testing.T) {
 		t.Errorf("%s unexpectedly matched @inlinealice:example.org", users)
 	}
 
-	if users = registrationUsers(t, "inline_{{ . }}", "example.org"); !users.MatchString("@inline_123:example.org") {
-		t.Errorf("%s did not match @inline_123:example.org", users)
+	for _, tpl := range []string{"inline_{{ . }}", "inline_{{- . -}}"} {
+		if users = registrationUsers(t, tpl, "example.org"); !users.MatchString("@inline_123:example.org") {
+			t.Errorf("%s did not match @inline_123:example.org", users)
+		}
 	}
 	if users = registrationUsers(t, "", "{{.}}"); users.MatchString("@inline_123:example.org") {
 		t.Errorf("%s unexpectedly matched @inline_123:example.org", users)
