@@ -47,7 +47,7 @@ func (ic *InlineClient) allowRoomActions(members *bridgev2.ChatMemberList) {
 			Kick:   &level,
 		}
 		changed = levels.Apply(bot, pl) || changed
-		if pl.GetUserLevel(user) < level {
+		if current := pl.GetUserLevel(user); current >= 0 && current < level {
 			changed = pl.EnsureUserLevelAs(bot, user, level) || changed
 		}
 		return changed

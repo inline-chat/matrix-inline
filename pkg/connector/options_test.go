@@ -207,6 +207,14 @@ func TestRoomActionLevels(t *testing.T) {
 					t.Errorf("demoted login = %d, want 1", got)
 				}
 			}
+			if tc.name == "home" {
+				t.Run("muted", func(t *testing.T) {
+					m.levels[existing.MXID].SetUserLevel(login.UserMXID, -1)
+					if got := syncLevels().GetUserLevel(login.UserMXID); got != -1 {
+						t.Errorf("muted login = %d, want -1", got)
+					}
+				})
+			}
 			m.levels[existing.MXID].SetUserLevel(login.UserMXID, 75)
 			if got := syncLevels().GetUserLevel(login.UserMXID); got != 75 {
 				t.Errorf("manual level = %d, want 75", got)
@@ -280,6 +288,17 @@ func TestRefusedRoomActionsAreUndone(t *testing.T) {
 	dialog.Emoji = stringPtr("🚀")
 	ic.dialogs[8] = dialog
 	portal.Name, portal.NameSet = "🚀 Launch", true
+	t.Run("state-request", func(t *testing.T) {
+		changed, err := ic.HandleMatrixRoomName(ctx, &bridgev2.MatrixRoomName{
+			MatrixEventBase: bridgev2.MatrixEventBase[*event.RoomNameEventContent]{
+				Portal: portal, Content: &event.RoomNameEventContent{Name: "Renamed"},
+			},
+			IsStateRequest: true,
+		})
+		if err == nil || changed || !portal.NameSet || m.name != "" {
+			t.Errorf("state request: changed = %v, err = %v, sent name = %q, name set = %v", changed, err, m.name, portal.NameSet)
+		}
+	})
 	for _, name := range []string{"Renamed", "", "🚀", "Lookup failed"} {
 		if name == "Lookup failed" {
 			delete(ic.dialogs, 8)

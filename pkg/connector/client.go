@@ -913,7 +913,7 @@ func (ic *InlineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.
 		return false, bridgev2.ErrRoomMetadataNotSupported
 	}
 	defer func() {
-		if err != nil {
+		if err != nil && !msg.IsStateRequest {
 			msg.Portal.NameSet = false
 			msg.Portal.UpdateInfo(ctx, &bridgev2.ChatInfo{Name: &msg.Portal.Name}, ic.UserLogin, nil, time.Time{})
 		}
