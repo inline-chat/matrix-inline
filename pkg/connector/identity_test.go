@@ -540,6 +540,38 @@ func TestWorkspaceMembershipIsAccountScopedAndIncompleteRefreshRetainsStructure(
 	}
 }
 
+func TestSearchUsersPreservesInlineOrder(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rpc/users/search" {
+			t.Errorf("unexpected %s", r.URL.Path)
+		}
+		writeConnectorSidecarResult(t, w, "users", sidecar.UsersPage{Users: []sidecar.UserRecord{
+			{UserID: 9002, Username: stringPtr("ada")},
+			{UserID: 55, Username: stringPtr("ada_lovelace")},
+			{UserID: 12, Username: stringPtr("ada_b")},
+			{UserID: 9002, Username: stringPtr("ada_duplicate")},
+		}})
+	}))
+	defer server.Close()
+	client := &InlineClient{Sidecar: sidecar.NewClient(server.URL)}
+	results, err := client.SearchUsers(t.Context(), "ada")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []networkid.UserID{"9002", "55", "12"}
+	if len(results) != len(want) {
+		t.Fatalf("got %d results, want %d", len(results), len(want))
+	}
+	for i, id := range want {
+		if results[i].UserID != id {
+			t.Errorf("result %d = %s, want %s", i, results[i].UserID, id)
+		}
+	}
+	if name := optionalStringValue(results[0].UserInfo.Name); name != "ada" {
+		t.Errorf("first match = %q, want ada", name)
+	}
+}
+
 func TestSourceDirectoryRejectsCachedUsersAndAmbiguousNames(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
