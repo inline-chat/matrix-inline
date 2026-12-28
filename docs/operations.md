@@ -338,6 +338,10 @@ migrates the bridge database from schema v29 to v33 on first start. Keep the
 backup until the update is verified; see
 [agent-update-v0.3.0.md](agent-update-v0.3.0.md).
 
+`v0.4.0` moves the adapter to protocol 8 and gives each client store a new file.
+Check the `network` settings before the first start; see
+[agent-update-v0.4.0.md](agent-update-v0.4.0.md).
+
 Docker image updates:
 
 ```sh
