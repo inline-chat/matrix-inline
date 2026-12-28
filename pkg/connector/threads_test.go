@@ -75,11 +75,12 @@ func (*threadIntent) DeleteRoom(context.Context, id.RoomID, bool) error         
 func (*threadIntent) MarkUnread(context.Context, id.RoomID, bool) error                { return nil }
 
 type sentEvent struct {
-	id      id.EventID
-	room    id.RoomID
-	kind    event.Type
-	message *event.MessageEventContent
-	redacts id.EventID
+	id       id.EventID
+	room     id.RoomID
+	kind     event.Type
+	message  *event.MessageEventContent
+	reaction *event.ReactionEventContent
+	redacts  id.EventID
 }
 
 type threadIntent struct {
@@ -118,6 +119,8 @@ func (i *threadIntent) SendMessage(_ context.Context, room id.RoomID, kind event
 	switch parsed := content.Parsed.(type) {
 	case *event.MessageEventContent:
 		sent.message = parsed
+	case *event.ReactionEventContent:
+		sent.reaction = parsed
 	case *event.RedactionEventContent:
 		sent.redacts = parsed.Redacts
 	}
@@ -878,7 +881,63 @@ func (b *threadBridge) followThread() {
 	}
 }
 
+func (b *threadBridge) wantNoEvents(stage string) {
+	b.t.Helper()
+	for _, sent := range b.matrix.out.take() {
+		switch {
+		case sent.message != nil:
+			b.t.Errorf("%s posted %q as %s, want no events", stage, sent.message.Body, sent.id)
+		case sent.redacts != "":
+			b.t.Errorf("%s redacted %s, want no events", stage, sent.redacts)
+		default:
+			b.t.Errorf("%s sent %s, want no events", stage, sent.kind.Type)
+		}
+	}
+}
+
 func TestRecoverUnfollowedThreadStaysDeleted(t *testing.T) {
+	t.Run("live", func(t *testing.T) {
+		b, _ := loadedThread(t, 3)
+		ctx, must := t.Context(), mustNoError(t)
+		b.stored(b.reply(4, 504))
+		b.wantReplies(4)
+		b.wantCheckpoint(3)
+
+		// The deletion was missed. Only live history has dropped reply 4.
+		b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70}
+		b.inline.cached = map[int64][]sidecar.MessageRecord{70: b.inline.messages[70]}
+		b.inline.messages[70] = b.inline.messages[70][:3]
+		must(b.reconcileSidecarState(ctx))
+		if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].redacts != "$sent4" {
+			t.Fatalf("sent %+v, want redaction of $sent4", sent)
+		}
+		must(b.reconcileSidecarState(ctx))
+		b.wantNoEvents("second recovery")
+		b.followThread()
+		must(b.reconcileSidecarState(ctx))
+		b.wantReplies()
+	})
+
+	t.Run("missed", func(t *testing.T) {
+		b, _ := loadedThread(t, 3)
+		ctx, must := t.Context(), mustNoError(t)
+		// Reply 4 never arrived. Reply 5 did, but its deletion was missed.
+		b.reply(4, 504)
+		b.stored(b.reply(5, 505))
+		b.wantReplies(5)
+
+		b.inline.dialogs[70] = sidecar.DialogRecord{ChatID: 70}
+		b.inline.cached = map[int64][]sidecar.MessageRecord{70: slices.Delete(slices.Clone(b.inline.messages[70]), 3, 4)}
+		b.inline.messages[70] = b.inline.messages[70][:4]
+		must(b.reconcileSidecarState(ctx))
+		if sent := b.matrix.out.take(); len(sent) != 1 || sent[0].redacts != "$sent4" {
+			t.Fatalf("sent %+v, want redaction of $sent4", sent)
+		}
+		b.followThread()
+		must(b.reconcileSidecarState(ctx))
+		b.wantReplies(4)
+	})
+
 	for _, path := range []string{"upgrade", "follow"} {
 		t.Run(path, func(t *testing.T) {
 			b, _ := loadedThread(t, 3)
@@ -904,7 +963,9 @@ func TestRecoverUnfollowedThreadStaysDeleted(t *testing.T) {
 			}}
 			must(b.reconcileSidecarState(ctx))
 			sent := b.matrix.out.take()
-			if len(sent) != 2 || sent[0].message == nil || sent[0].message.Body != "70/4" || sent[1].kind != event.EventReaction {
+			if len(sent) != 2 || sent[0].message == nil || sent[0].message.Body != "70/4" ||
+				sent[1].kind != event.EventReaction || sent[1].reaction == nil ||
+				sent[1].reaction.RelatesTo.EventID != sent[0].id || strings.TrimSuffix(sent[1].reaction.RelatesTo.Key, "\ufe0f") != "👍" {
 				t.Fatalf("sent %+v, want reply 4 and its reaction", sent)
 			}
 		})
@@ -939,11 +1000,10 @@ func TestRecoverUnfollowedThreadOwnRoom(t *testing.T) {
 					t.Fatalf("room name %q, want Replies", portal.Name)
 				}
 			}
-			must(b.persistHistoryCheckpoint(ctx, 70, 2))
 			b.restart()
 			b.followThread()
 			must(b.reconcileSidecarState(ctx))
-			b.wantReplies()
+			b.wantNoEvents("after follow")
 		})
 	}
 }

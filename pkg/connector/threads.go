@@ -512,11 +512,7 @@ func (ic *InlineClient) reconcileLiveReplies(ctx context.Context, chatID int64, 
 	limit := uint32(reconciliationPageLimit)
 	for len(ids) > 0 {
 		high := ids[len(ids)-1]
-		req := sidecar.HistoryRequest{ChatID: chatID, Limit: &limit}
-		if before := high + 1; before > 0 {
-			req.BeforeMessageID = &before
-		}
-		page, err := ic.Sidecar.History(ctx, req)
+		page, err := ic.Sidecar.History(ctx, sidecar.HistoryRequest{ChatID: chatID, Limit: &limit, BeforeMessageID: new(high + 1)})
 		if pauseErr := sleepWithContext(ctx, startupRPCThrottle); pauseErr != nil {
 			return pauseErr
 		}
@@ -526,9 +522,6 @@ func (ic *InlineClient) reconcileLiveReplies(ctx context.Context, chatID int64, 
 		}
 		if err != nil {
 			return err
-		}
-		if page.HasMore && len(page.Messages) == 0 {
-			return errors.New("empty nonterminal thread history page")
 		}
 		ic.cacheUsers(page.Users)
 		live := make(map[int64]sidecar.MessageRecord, len(page.Messages))
