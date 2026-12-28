@@ -329,6 +329,65 @@ func TestBoundedMatrixMediaNetworkFailureIsRetryable(t *testing.T) {
 	}
 }
 
+func TestMatrixEditOfConvertedInlineText(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		text string
+		cut  bool
+	}{
+		{"plain", strings.Repeat("x", 36_840), true},
+		{"escaped", strings.Repeat("<tag>", 3_848), true},
+		{"formatting dropped", strings.Repeat("x", 19_240), false},
+		{"literal notice", matrixTextCutOffNotice, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				writeConnectorSidecarResult(t, w, "empty", struct{}{})
+			}))
+			defer server.Close()
+			client := &InlineClient{UserLogin: &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: "42"}}, Sidecar: sidecar.NewClient(server.URL)}
+			portal := testPortal("7")
+			portal.Receiver = "42"
+			source := sidecar.MessageRecord{ChatID: 7, MessageID: 11, SenderID: 42, Content: sidecar.MessageContent{Type: "text", Text: "1" + test.text}}
+			if test.name == "formatting dropped" {
+				source.Metadata.Entities = []sidecar.MessageEntityRecord{{Kind: "TYPE_BOLD", Offset: 0, Length: 1}}
+			}
+			converted, err := convertInlineMessage(t.Context(), portal, nil, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			part := converted.Parts[0]
+			target := &database.Message{ID: makeMessageID(7, 11), Room: portal.PortalKey, Metadata: part.DBMetadata}
+			replacement := &event.MessageEventContent{MsgType: event.MsgText, Body: "2" + part.Content.Body[1:]}
+			err = client.HandleMatrixEdit(t.Context(), &bridgev2.MatrixEdit{MatrixEventBase: bridgev2.MatrixEventBase[*event.MessageEventContent]{Portal: portal, Content: replacement}, EditTarget: target})
+			if test.cut {
+				if err == nil || !strings.Contains(err.Error(), "edit it in Inline") || calls != 0 {
+					t.Fatalf("edit of cut message = %v, adapter calls = %d, want refusal directing user to Inline and no calls", err, calls)
+				}
+			} else if err != nil || calls != 1 {
+				t.Fatalf("edit of complete message = %v, adapter calls = %d, want success and one call", err, calls)
+			}
+		})
+	}
+}
+
+func TestInlineEditUpdatesMatrixBodyCut(t *testing.T) {
+	portal := testPortal("7")
+	row := &database.Message{ID: makeMessageID(7, 11), Room: portal.PortalKey, Metadata: &MessageMetadata{}}
+	for _, body := range []string{strings.Repeat("x", maxMatrixTextBytes+1), "short"} {
+		source := sidecar.MessageRecord{ChatID: 7, MessageID: 11, Content: sidecar.MessageContent{Type: "text", Text: body}}
+		edit, err := convertInlineMessageEdit(t.Context(), portal, nil, []*database.Message{row}, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := row.Metadata.(*MessageMetadata).MatrixBodyCut, edit.ModifiedParts[0].Content.Body != body; got != want {
+			t.Fatalf("after Inline edit to %d bytes, MatrixBodyCut = %v, want %v", len(body), got, want)
+		}
+	}
+}
+
 func TestMatrixEditRejectsAttachmentReplacementBeforeSourceMutation(t *testing.T) {
 	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
