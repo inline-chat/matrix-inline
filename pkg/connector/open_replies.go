@@ -104,7 +104,9 @@ func (ic *InlineClient) isReplyRoomMember(ctx context.Context, room id.RoomID) (
 }
 
 func (ic *InlineClient) openReplyRoom(ctx context.Context, child int64, exists bool) (id.RoomID, error) {
-	replies, more, err := ic.recentReplyHistory(ctx, child)
+	page, done := ic.copyHistory(ctx, child)
+	defer func() { done() }()
+	replies, more, err := ic.recentReplyHistory(page, child)
 	if err != nil {
 		return "", err
 	}
@@ -149,12 +151,14 @@ func (ic *InlineClient) openReplyRoom(ctx context.Context, child int64, exists b
 			return "", err
 		}
 		// Replies arriving during room creation were hidden until Opened was saved.
-		replies, more, err = ic.recentReplyHistory(ctx, child)
+		done()
+		page, done = ic.copyHistory(ctx, child)
+		replies, more, err = ic.recentReplyHistory(page, child)
 		if err != nil {
 			return "", err
 		}
 	}
-	if err := ic.deliverReplyHistory(ctx, child, replies, more); err != nil {
+	if err := ic.deliverReplyHistory(page, child, replies, more); err != nil {
 		return "", err
 	}
 	return room.MXID, nil
@@ -181,7 +185,8 @@ func (ic *InlineClient) deliverReplyHistory(ctx context.Context, child int64, re
 		}
 		// A recent window is not a continuous prefix. Leave the checkpoint
 		// alone so normal recovery walks earlier pages and reads stay safe.
-		if more {
+		// A history cleared meanwhile has to be fetched again too.
+		if more || ic.clearedDuringCopy(ctx) {
 			return nil
 		}
 		if err := ic.persistHistoryCheckpoint(ctx, child, newest); err != nil {

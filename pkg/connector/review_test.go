@@ -427,7 +427,7 @@ func TestCachedHistoryRejectsForeignChatBeforeQueueing(t *testing.T) {
 	}))
 	defer server.Close()
 	client := &InlineClient{Sidecar: sidecar.NewClient(server.URL)}
-	if err := client.reconcileCachedHistory(t.Context(), 7, func([]sidecar.MessageRecord) error {
+	if err := client.reconcileCachedHistory(t.Context(), 7, func(context.Context, []sidecar.MessageRecord) error {
 		t.Fatal("foreign cached row queued")
 		return nil
 	}); err == nil {

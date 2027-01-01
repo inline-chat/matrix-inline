@@ -130,6 +130,9 @@ type InlineClient struct {
 
 	refusedRooms sync.Map // Matrix room IDs with a refusal notice pending or sent for this login
 
+	copiesMu sync.Mutex
+	copies   map[*historyCopy]struct{} // history on its way to Matrix
+
 	pendingSendsMu sync.Mutex
 	pendingSends   map[networkid.TransactionID]pendingSend
 
@@ -1484,6 +1487,7 @@ func (ic *InlineClient) reconcileHiddenRemovals(ctx context.Context, chatID int6
 
 func (ic *InlineClient) reconcileMessageDeletes(ctx context.Context, chatID int64, messageIDs []int64) error {
 	for _, messageID := range messageIDs {
+		ic.noteDeleted(chatID, messageID)
 		if err := eventHandlingResultError("reconciled message delete", ic.queueInlineMessageDelete(ctx, chatID, messageID)); err != nil {
 			return err
 		}
@@ -1816,6 +1820,8 @@ func (ic *InlineClient) syncRecentHistory(ctx context.Context, dialog sidecar.Di
 	}
 	frontier := ic.historyCheckpoint(dialog.ChatID)
 	request := historyRequestForDelivery(dialog, frontier, startupHistoryLimit)
+	ctx, done := ic.copyHistory(ctx, dialog.ChatID)
+	defer done()
 	page, err := ic.Sidecar.History(ctx, request)
 	if err != nil {
 		return err
@@ -1849,6 +1855,9 @@ func (ic *InlineClient) syncRecentHistory(ctx context.Context, dialog sidecar.Di
 			return err
 		}
 		deferred = deferred || pending
+	}
+	if ic.clearedDuringCopy(ctx) {
+		return ic.syncRecentHistory(ctx, dialog)
 	}
 	if deferred {
 		// Retry this page after confirmation. Other messages on the page
@@ -2035,7 +2044,7 @@ func rateLimitRetryDelay(err error, fallback time.Duration) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
-func (ic *InlineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
+func (ic *InlineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMessagesParams) (resp *bridgev2.FetchMessagesResponse, err error) {
 	if params.ThreadRoot != "" {
 		return ic.fetchThreadMessages(ctx, params)
 	}
@@ -2044,7 +2053,10 @@ func (ic *InlineClient) FetchMessages(ctx context.Context, params bridgev2.Fetch
 	if err != nil {
 		return nil, err
 	}
-	page, err := ic.Sidecar.History(ctx, request)
+	var page *sidecar.HistoryPage
+	ctx, done := ic.copyHistory(ctx, request.ChatID)
+	defer func() { ic.handOverBackfill(ctx, done, params, page, resp) }()
+	page, err = ic.Sidecar.History(ctx, request)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch Inline history: %w", err)
 	}
@@ -2192,6 +2204,9 @@ func (ic *InlineClient) backfillChatMessages(ctx context.Context, portal *bridge
 
 	backfillMessages := make([]*bridgev2.BackfillMessage, 0, len(records))
 	for _, record := range records {
+		if ic.deletedDuringCopy(ctx, record) {
+			continue
+		}
 		messageID := makeMessageID(record.ChatID, record.MessageID)
 		withThread, err := false, error(nil)
 		if threadRoot == "" {
@@ -2660,7 +2675,7 @@ func (ic *InlineClient) reconcileChatContents(ctx context.Context, chatID int64)
 	if err != nil {
 		return err
 	}
-	if err := ic.reconcileCachedHistory(ctx, chatID, func(messages []sidecar.MessageRecord) error {
+	if err := ic.reconcileCachedHistory(ctx, chatID, func(ctx context.Context, messages []sidecar.MessageRecord) error {
 		return ic.replayCachedPage(ctx, chatID, messages, threaded)
 	}); err != nil {
 		return err
@@ -2793,7 +2808,7 @@ func (ic *InlineClient) sendMissedEdits(ctx context.Context, chatID int64) error
 		}
 		return nil
 	}
-	err := ic.reconcileCachedHistory(ctx, chatID, func(messages []sidecar.MessageRecord) error {
+	err := ic.reconcileCachedHistory(ctx, chatID, func(_ context.Context, messages []sidecar.MessageRecord) error {
 		for _, msg := range messages {
 			if err := compare(msg); err != nil {
 				return err
@@ -2825,7 +2840,9 @@ func savedBeforeRevisions(existing *database.Message, now sidecar.MessageRecord)
 }
 
 // reconcileCachedHistory visits a chat's saved messages a page at a time.
-func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64, visit func([]sidecar.MessageRecord) error) error {
+func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64, visit func(context.Context, []sidecar.MessageRecord) error) error {
+	ctx, done := ic.copyHistory(ctx, chatID)
+	defer done()
 	limit := uint32(reconciliationPageLimit)
 	after := int64(0)
 	for pageIndex := 0; pageIndex < reconciliationMaxPages; pageIndex++ {
@@ -2853,7 +2870,7 @@ func (ic *InlineClient) reconcileCachedHistory(ctx context.Context, chatID int64
 				return errors.New("cached history returned a foreign chat")
 			}
 		}
-		if err := visit(page.Messages); err != nil {
+		if err := visit(ctx, page.Messages); err != nil {
 			return err
 		}
 		after = pageMax
@@ -3223,6 +3240,7 @@ func (ic *InlineClient) handleSidecarEvent(ctx context.Context, envelope *sideca
 		if envelope.Event.MessageDeleted == nil {
 			return errors.New("malformed MessageDeleted sidecar event")
 		}
+		ic.noteDeleted(envelope.Event.MessageDeleted.ChatID, envelope.Event.MessageDeleted.MessageID)
 		if skip, err := ic.skipHiddenChatRemoval(ctx, envelope.Event.MessageDeleted.ChatID, envelope.Event.Type); err != nil {
 			return err
 		} else if skip {
@@ -3233,6 +3251,7 @@ func (ic *InlineClient) handleSidecarEvent(ctx context.Context, envelope *sideca
 		if envelope.Event.ChatHistoryCleared == nil {
 			return errors.New("malformed ChatHistoryCleared sidecar event")
 		}
+		ic.noteCleared(envelope.Event.ChatHistoryCleared.ChatID, envelope.Event.ChatHistoryCleared.BeforeDate)
 		if skip, err := ic.skipHiddenChatRemoval(ctx, envelope.Event.ChatHistoryCleared.ChatID, envelope.Event.Type); err != nil {
 			return err
 		} else if skip {
@@ -3536,6 +3555,7 @@ func (ic *InlineClient) removedFromChat(chatID int64) bool {
 
 func (ic *InlineClient) queueChatDelete(chatID int64, fromEvent bool) bridgev2.EventHandlingResult {
 	ctx := ic.UserLogin.Bridge.BackgroundCtx
+	ic.noteCleared(chatID, nil)
 	// A snapshot tombstone alone cannot distinguish deletion from lost access.
 	if fromEvent && !ic.removedFromChat(chatID) {
 		if err := ic.removeBridgedMessages(ctx, chatID, nil, ic.portalKeyForChat(chatID).ID); err != nil {
@@ -3999,7 +4019,7 @@ func (ic *InlineClient) projectInlineMessage(ctx context.Context, msg sidecar.Me
 		}
 	}
 	result, echoPending := ic.deliverInlineMessage(ctx, place, ic.remoteMessageEvent(msg))
-	if !historyDeliveryAccepted(result) || echoPending {
+	if !historyDeliveryAccepted(result) || echoPending || ic.deletedDuringCopy(ctx, msg) {
 		return result, echoPending
 	}
 	if err := ic.syncReplyThread(ctx, msg); err != nil {
@@ -4012,6 +4032,9 @@ func (ic *InlineClient) projectInlineMessage(ctx context.Context, msg sidecar.Me
 // echoPending means it's a Matrix send whose own confirmation will place it.
 func (ic *InlineClient) deliverInlineMessage(ctx context.Context, place chatPlace, evt *simplevent.Message[sidecar.MessageRecord]) (result bridgev2.EventHandlingResult, echoPending bool) {
 	msg := evt.Data
+	if ic.deletedDuringCopy(ctx, msg) {
+		return bridgev2.EventHandlingResultIgnored, false
+	}
 	evt.PortalKey = place.key
 	evt.TransactionID, _ = ic.pendingEcho(place, msg)
 	evt.CreatePortal = !place.threaded()
@@ -4054,11 +4077,18 @@ func (ic *InlineClient) deliverInlineMessage(ctx context.Context, place chatPlac
 	}
 	// Completion must have produced a durable, same-portal mapping. In particular,
 	// an ignored event can mean either an existing message or a missing room.
-	if err := ic.verifyMessageDelivery(ctx, msg.ChatID, msg.MessageID); err != nil {
+	err := ic.verifyMessageDelivery(ctx, msg.ChatID, msg.MessageID)
+	deleted := ic.deletedDuringCopy(ctx, msg)
+	if err != nil && !deleted {
 		return bridgev2.EventHandlingResultFailed.WithError(err), false
 	}
 	if evt.TransactionID != "" {
 		ic.takePendingSend(evt.TransactionID)
+	}
+	if deleted {
+		// The deletion may have looked for the message before it was saved.
+		// It won't come again, so finish this even if the bridge is stopping.
+		return ic.queueInlineMessageDelete(context.WithoutCancel(ctx), msg.ChatID, msg.MessageID), false
 	}
 	// Live delivery never advances the historical coverage frontier.
 	return result, false
@@ -4099,14 +4129,18 @@ func (ic *InlineClient) queueInlineMessageDelete(ctx context.Context, chatID, me
 	if err != nil {
 		return bridgev2.EventHandlingResultFailed.WithError(err)
 	}
-	return ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, &simplevent.MessageRemove{
+	return ic.UserLogin.Bridge.QueueRemoteEvent(ic.UserLogin, inlineMessageRemoval(room, chatID, messageID))
+}
+
+func inlineMessageRemoval(room networkid.PortalKey, chatID, messageID int64) *simplevent.MessageRemove {
+	return &simplevent.MessageRemove{
 		EventMeta: simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventMessageRemove,
 			PortalKey: room,
 			Timestamp: time.Now(),
 		},
 		TargetMessage: makeMessageID(chatID, messageID),
-	})
+	}
 }
 
 func (ic *InlineClient) queueChatHistoryClear(ctx context.Context, evt *sidecar.ChatHistoryClearedEvent) error {

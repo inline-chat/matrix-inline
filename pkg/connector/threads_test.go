@@ -47,6 +47,11 @@ func (*threadMatrix) GenerateDeterministicEventID(_ id.RoomID, _ networkid.Porta
 }
 
 func (m *threadMatrix) BatchSend(_ context.Context, room id.RoomID, req *mautrix.ReqBeeperBatchSend, _ []*bridgev2.MatrixSendExtra) (*mautrix.RespBeeperBatchSend, error) {
+	if m.out.beforeSend != nil {
+		for _, evt := range req.Events {
+			m.out.beforeSend(&evt.Content)
+		}
+	}
 	m.out.mu.Lock()
 	defer m.out.mu.Unlock()
 	for _, evt := range req.Events {
@@ -101,6 +106,7 @@ type threadIntent struct {
 	failEdit        id.EventID
 	afterEdit       func()
 	onRedact        func()
+	beforeSend      func(*event.Content)
 	invitedRoom     id.RoomID
 	invitedUser     id.UserID
 	commandSender   id.UserID
@@ -117,6 +123,9 @@ func (i *threadIntent) GetEvent(_ context.Context, room id.RoomID, eventID id.Ev
 func (i *threadIntent) SendMessage(_ context.Context, room id.RoomID, kind event.Type, content *event.Content, _ *bridgev2.MatrixSendExtra) (*mautrix.RespSendEvent, error) {
 	if kind == event.EventRedaction && i.onRedact != nil {
 		i.onRedact()
+	}
+	if i.beforeSend != nil {
+		i.beforeSend(content)
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -179,6 +188,7 @@ type fakeInline struct {
 	clears       []sidecar.ClearHistoryRequest
 	historyCalls []sidecar.HistoryRequest
 	historyError func(sidecar.HistoryRequest) string
+	afterHistory func() // runs once, before the bridge gets the page it asked for
 	calls        []string
 	sends        []sidecar.SendTextRequest
 	edits        []sidecar.EditMessageRequest
@@ -363,7 +373,14 @@ func (f *fakeInline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		writeConnectorSidecarResult(f.t, w, "history", f.history(request, r.URL.Path == "/rpc/state/chat/history"))
+		page := f.history(request, r.URL.Path == "/rpc/state/chat/history")
+		if after := f.afterHistory; after != nil {
+			f.afterHistory = nil
+			f.mu.Unlock()
+			after()
+			f.mu.Lock()
+		}
+		writeConnectorSidecarResult(f.t, w, "history", page)
 	case "/rpc/chat/reply-thread-anchor":
 		var request sidecar.ReplyThreadAnchorRequest
 		decode(&request)
