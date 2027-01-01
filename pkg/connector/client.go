@@ -1373,6 +1373,12 @@ func (ic *InlineClient) shouldProjectDialog(ctx context.Context, dialog sidecar.
 	if ic.effectiveHiddenDialogsPolicy() == hiddenDialogsInclude {
 		return true
 	}
+	// A rename can supply chat structure without a dialog. Topic updates
+	// bypass projectsTo and can invite the user back into a reply room.
+	if dialog.Archived == nil && dialog.ChatListHidden == nil && ic.bridgeReady() {
+		project, err := ic.projectsUnlisted(ctx, ic.portalKeyForChat(dialog.ChatID))
+		return err == nil && project
+	}
 	if dialog.ChatListHidden == nil || !*dialog.ChatListHidden {
 		return true
 	}
@@ -4270,7 +4276,9 @@ func upsertExistingInlineMessage(ctx context.Context, portal *bridgev2.Portal, i
 			fingerprintMatches = fingerprintMatches || metadata.InlineFingerprint == legacyInlineMessageFingerprint(data)
 		}
 		// Inline adds a link preview after the message, without a new revision.
-		previewsChanged := metadata.PreviewDigest != "" && metadata.PreviewDigest != inlinePreviewDigest(data)
+		// Only text shows one in Matrix, so a captioned file isn't edited for it.
+		showsPreviews := data.Content.Type == "" || data.Content.Type == "text"
+		previewsChanged := showsPreviews && metadata.PreviewDigest != "" && metadata.PreviewDigest != inlinePreviewDigest(data)
 		if fingerprintMatches && !previewsChanged && (data.Content.Type != "media" || metadata.MediaHandled) {
 			return bridgev2.UpsertResult{}, nil
 		}

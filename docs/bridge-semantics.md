@@ -303,7 +303,8 @@ A forwarded Inline message starts with "↷ Forwarded from <name>" (marked
 line isn't sent back when the message is edited in Matrix. Inline link preview
 cards arrive as Beeper link previews; a card Inline adds after the message
 edits it in. Messages bridged before this, and messages sent from Matrix, are
-not edited for previews.
+not edited for previews. A photo or file shows no preview card, so a link in its
+caption doesn't mark it as edited.
 
 Failed Matrix actions get a status by cause, with a fixed message: permission,
 rejected input, a missing message or an expired session are final; rate limits

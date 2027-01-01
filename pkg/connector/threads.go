@@ -84,13 +84,13 @@ func (ic *InlineClient) placeChat(ctx context.Context, chatID int64) (chatPlace,
 
 func (ic *InlineClient) placeReplyThread(ctx context.Context, own chatPlace, thread sidecar.ReplyThreadAnchor) (chatPlace, error) {
 	parentDialog, known, err := ic.dialogState(ctx, thread.ParentChatID)
-	if err != nil {
+	if err != nil || !known {
 		return own, err
 	}
-	if !known || !ic.shouldProjectDialog(ctx, parentDialog) {
-		return own, nil
-	}
 	parentKey := ic.portalKeyForChat(thread.ParentChatID)
+	if project, err := ic.projectsTo(ctx, chatPlace{key: parentKey}, &parentDialog); err != nil || !project {
+		return own, err
+	}
 	parent, err := ic.UserLogin.Bridge.GetExistingPortalByKey(ctx, parentKey)
 	if err != nil {
 		return own, fmt.Errorf("look up the room of Inline reply thread %d: %w", thread.ChatID, err)
@@ -320,7 +320,7 @@ func (ic *InlineClient) projectsTo(ctx context.Context, place chatPlace, dialog 
 		return false, nil
 	case place.unlisted && ic.effectiveHiddenDialogsPolicy() != hiddenDialogsInclude:
 		return false, nil
-	case dialog == nil:
+	case dialog == nil || (!ic.dmOnly && dialog.Archived == nil && dialog.ChatListHidden == nil):
 		return ic.projectsUnlisted(ctx, place.key)
 	default:
 		return ic.shouldProjectDialog(ctx, *dialog), nil

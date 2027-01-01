@@ -648,3 +648,55 @@ func TestMatrixEmoteEditSentToInline(t *testing.T) {
 		t.Fatalf("edits = %+v", b.inline.edits)
 	}
 }
+
+// Inline signs a file's link again each time it sends the message, and adds a
+// preview for a link in the caption later. Neither shows in Matrix.
+func TestFileIsEditedOnlyWhenItsCaptionChanges(t *testing.T) {
+	portal := testPortal("7")
+	file := sidecar.MessageRecord{ChatID: 7, MessageID: 11, SenderID: 42, Metadata: sidecar.MessageMetadata{Revision: fidelityInt(0)}, Content: sidecar.MessageContent{
+		Type: "media", Kind: "document", FileID: "5", FileName: stringPtr("plan.pdf"), Caption: stringPtr("see https://inline.chat"), URL: "https://r2.example/plan.pdf?X-Amz-Signature=a",
+	}}
+	existing := func() []*database.Message {
+		return []*database.Message{{ID: makeMessageID(7, 11), Room: portal.PortalKey, Metadata: &MessageMetadata{
+			InlineFingerprint: inlineMessageFingerprint(file), MediaHandled: true, SourceRevision: fidelityInt(0), MediaIdentity: inlineMediaIdentity(file.Content), PreviewDigest: inlinePreviewDigest(file),
+			MatrixContent: &event.MessageEventContent{MsgType: event.MsgFile, Body: "see https://inline.chat", FileName: "plan.pdf", URL: "mxc://example.org/plan"},
+		}}}
+	}
+	signAgain := func(now *sidecar.MessageRecord) { now.Content.URL = "https://r2.example/plan.pdf?X-Amz-Signature=b" }
+	addPreview := func(now *sidecar.MessageRecord) {
+		now.Metadata.Attachments = []sidecar.MessageAttachmentRecord{{Kind: "url_preview", URL: stringPtr("https://inline.chat"), Title: stringPtr("Inline")}}
+	}
+	for _, tc := range []struct {
+		name    string
+		changes []func(*sidecar.MessageRecord)
+		edited  bool
+	}{
+		{"link signed again", []func(*sidecar.MessageRecord){signAgain}, false},
+		{"preview added", []func(*sidecar.MessageRecord){addPreview}, false},
+		{"both", []func(*sidecar.MessageRecord){signAgain, addPreview}, false},
+		{"caption edited", []func(*sidecar.MessageRecord){signAgain, addPreview, func(now *sidecar.MessageRecord) {
+			now.Content.Caption, now.Metadata.Revision = stringPtr("new plan"), fidelityInt(1)
+		}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := file
+			for _, change := range tc.changes {
+				change(&now)
+			}
+			result, err := upsertExistingInlineMessage(t.Context(), portal, nil, existing(), now)
+			if err != nil || (len(result.SubEvents) == 1) != tc.edited {
+				t.Fatalf("edits = %d, want an edit: %t, %v", len(result.SubEvents), tc.edited, err)
+			}
+			if !tc.edited {
+				return
+			}
+			edit, err := convertInlineMessageEdit(t.Context(), portal, nil, existing(), now)
+			if err != nil || len(edit.ModifiedParts) != 1 {
+				t.Fatalf("edit = %+v, %v", edit, err)
+			}
+			if content := edit.ModifiedParts[0].Content; content.URL != "mxc://example.org/plan" || content.Body != "new plan" {
+				t.Fatalf("edit sent %q with %q", content.URL, content.Body)
+			}
+		})
+	}
+}
