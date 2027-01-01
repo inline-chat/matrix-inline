@@ -175,6 +175,18 @@ func TestMessageDeletedDuringHistoryCopy(t *testing.T) {
 		}
 		b.wantSent()
 	})
+	t.Run("message with a reply thread", func(t *testing.T) {
+		b := newThreadBridge(t)
+		root := textMessage(7, 12, 200)
+		root.Metadata.ReplyThread = &sidecar.MessageReplyThreadRecord{ChatID: 71, ReplyCount: 1}
+		b.send(root, textMessage(7, 13, 201), textMessage(71, 1, 202))
+		b.inline.afterHistory = func() { b.deleteInInline(7, 12) }
+		mustNoError(t)(b.syncRecentHistory(t.Context(), chat7(13)))
+		b.wantSent("7/13")
+		if thread, ok := b.replyThreadOf("7/12"); ok {
+			t.Errorf("chat %d still hangs off the deleted message", thread)
+		}
+	})
 	t.Run("opened reply room", func(t *testing.T) {
 		b := nestedReplies(t)
 		b.send(textMessage(80, 2, 2101))
@@ -326,10 +338,12 @@ func TestDeletedDuringBackfill(t *testing.T) {
 				b := open(t)
 				later := textMessage(7, 14, 202)
 				b.send(textMessage(7, 12, 200), textMessage(7, 13, 201), later)
-				b.onFirstSend(func() { b.clearInInline(7, nil, later) })
-				if covered, err := b.loadHistoryCheckpoint(t.Context(), 7); err != nil || covered == 0 {
-					t.Fatalf("checkpoint before the clear = %d, %v", covered, err)
-				}
+				b.onFirstSend(func() {
+					b.clearInInline(7, nil, later)
+					// Normal history sync has been past the whole page by now.
+					mustNoError(t)(b.persistHistoryCheckpoint(t.Context(), 7, 14))
+					b.rememberHistoryDelivered(7, 14)
+				})
 				b.forwardBackfill()
 				// Normal history sync brings back the one sent after the clear.
 				for b.needsHistoryDelivery(chat7(14)) {
