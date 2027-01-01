@@ -414,6 +414,8 @@ not skip an older history page. Failed backfill conversion returns an error so
 its cursor does not silently advance. Older history and reply threads are
 matched against Matrix by message ID, not by time, so a message isn't left out
 because its sender's clock is off. Backfill itself does not mark the room read.
+A message deleted in Inline while its history is being copied is left out, or
+removed again if it was already on its way to Matrix.
 
 A send that Inline hasn't confirmed when the request returns stays pending
 until Inline's copy of the message arrives or the transaction fails, for at most

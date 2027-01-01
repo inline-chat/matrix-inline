@@ -135,6 +135,8 @@ func (ic *InlineClient) placeReplyThread(ctx context.Context, own chatPlace, thr
 // bridgeThreadRoot bridges an original message Matrix should have by now. It
 // returns nil if the message is gone from Inline.
 func (ic *InlineClient) bridgeThreadRoot(ctx context.Context, parentKey networkid.PortalKey, thread sidecar.ReplyThreadAnchor) (*database.Message, error) {
+	ctx, done := ic.copyHistory(ctx, thread.ParentChatID)
+	defer done()
 	message, err := ic.inlineMessage(ctx, thread.ParentChatID, thread.ParentMessageID)
 	if err != nil || message == nil {
 		return nil, err
@@ -624,6 +626,8 @@ func (ic *InlineClient) catchUpThread(ctx context.Context, place chatPlace, chat
 	if err != nil {
 		return err
 	}
+	ctx, done := ic.copyHistory(ctx, chatID)
+	defer done()
 	for *budget > 0 {
 		limit := uint32(threadHistoryPage)
 		req := sidecar.HistoryRequest{ChatID: chatID, Limit: &limit, AfterMessageID: &after}
@@ -660,6 +664,9 @@ func (ic *InlineClient) catchUpThread(ctx context.Context, place chatPlace, chat
 					return err
 				}
 			}
+		}
+		if ic.clearedDuringCopy(ctx) {
+			return nil // The thread stays behind, so the next pass fetches it again.
 		}
 		if first && high == 0 {
 			high = 1 // ID 1 was deleted. Continue with after=1.
@@ -900,7 +907,7 @@ func (ic *InlineClient) quotedMessage(msg *bridgev2.MatrixMessage, chatID int64)
 }
 
 // fetchThreadMessages serves mautrix's backfill of one thread.
-func (ic *InlineClient) fetchThreadMessages(ctx context.Context, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
+func (ic *InlineClient) fetchThreadMessages(ctx context.Context, params bridgev2.FetchMessagesParams) (resp *bridgev2.FetchMessagesResponse, err error) {
 	empty := &bridgev2.FetchMessagesResponse{Forward: params.Forward}
 	parent, err := ic.validateMessagePortal(params.Portal)
 	if err != nil {
@@ -939,7 +946,10 @@ func (ic *InlineClient) fetchThreadMessages(ctx context.Context, params bridgev2
 	if request.AfterMessageID == nil {
 		request.BeforeMessageID = new(int64(*request.Limit) + 1)
 	}
-	page, err := ic.Sidecar.History(ctx, request)
+	var page *sidecar.HistoryPage
+	ctx, done := ic.copyHistory(ctx, chatID)
+	defer func() { ic.handOverBackfill(ctx, done, params, page, resp) }()
+	page, err = ic.Sidecar.History(ctx, request)
 	if err != nil {
 		return nil, fmt.Errorf("fetch Inline reply thread %d: %w", chatID, err)
 	}
