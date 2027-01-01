@@ -1373,6 +1373,12 @@ func (ic *InlineClient) shouldProjectDialog(ctx context.Context, dialog sidecar.
 	if ic.effectiveHiddenDialogsPolicy() == hiddenDialogsInclude {
 		return true
 	}
+	// A rename can supply chat structure without a dialog. Topic updates
+	// bypass projectsTo and can invite the user back into a reply room.
+	if dialog.Archived == nil && dialog.ChatListHidden == nil && ic.bridgeReady() {
+		project, err := ic.projectsUnlisted(ctx, ic.portalKeyForChat(dialog.ChatID))
+		return err == nil && project
+	}
 	if dialog.ChatListHidden == nil || !*dialog.ChatListHidden {
 		return true
 	}
