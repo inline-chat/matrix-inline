@@ -4276,7 +4276,9 @@ func upsertExistingInlineMessage(ctx context.Context, portal *bridgev2.Portal, i
 			fingerprintMatches = fingerprintMatches || metadata.InlineFingerprint == legacyInlineMessageFingerprint(data)
 		}
 		// Inline adds a link preview after the message, without a new revision.
-		previewsChanged := metadata.PreviewDigest != "" && metadata.PreviewDigest != inlinePreviewDigest(data)
+		// Only text shows one in Matrix, so a captioned file isn't edited for it.
+		showsPreviews := data.Content.Type == "" || data.Content.Type == "text"
+		previewsChanged := showsPreviews && metadata.PreviewDigest != "" && metadata.PreviewDigest != inlinePreviewDigest(data)
 		if fingerprintMatches && !previewsChanged && (data.Content.Type != "media" || metadata.MediaHandled) {
 			return bridgev2.UpsertResult{}, nil
 		}
