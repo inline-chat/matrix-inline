@@ -239,6 +239,7 @@ func TestHistoryClearedDuringHistoryCopy(t *testing.T) {
 	})
 	t.Run("opened reply room", func(t *testing.T) {
 		b := nestedReplies(t)
+		b.commandMembers(b.UserLogin.UserMXID)
 		later := textMessage(80, 2, 2101)
 		b.send(later)
 		b.matrix.out.onCreate = func() {
